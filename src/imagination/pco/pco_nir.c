@@ -461,6 +461,9 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    if (bit_size > 32 || hole_size > 0)
       return false;
 
+   if (bit_size == 32 && ((align_mul | align_offset) & 3))
+      return false;
+
    if (!nir_num_components_valid(num_components))
       return false;
 
@@ -1149,12 +1152,10 @@ pco_mem_access_size(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size,
                     bool offset_is_const, enum gl_access_qualifier access,
                     const void *data)
 {
-   const unsigned align = align_offset ? MIN2(align_mul, align_offset & -align_offset)
-                                       : align_mul;
    return (nir_mem_access_size_align){
       .num_components = bit_size < 32 ? 1 : MIN2(4, bytes / (bit_size / 8)),
       .bit_size = MAX2(bit_size, 32),
-      .align = bit_size < 32 ? 4 : MIN2(align, 4),
+      .align = 4,
       .shift = nir_mem_access_shift_method_scalar,
    };
 }
