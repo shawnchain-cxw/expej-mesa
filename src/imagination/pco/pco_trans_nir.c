@@ -456,6 +456,12 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
          pco_ref xy_p[] = { pco_ref_hwreg(PCO_SR_X_P, PCO_REG_CLASS_SPEC),
                             pco_ref_hwreg(PCO_SR_Y_P, PCO_REG_CLASS_SPEC) };
 
+         /* Pixel-rate shaders use pixel-center coordinates even when the
+          * hardware launches an invocation for each covered sample.
+          */
+         if (fs_data->frag_coord_pixel_center && !fs_data->uses.sample_shading)
+            return pco_mov(&tctx->b, dest, xy_p[component]);
+
          return pco_csel(&tctx->b,
                          dest,
                          fs_is_single_sampled(tctx),

@@ -3039,6 +3039,9 @@ pvr_preprocess_shader_data(pco_data *data,
           !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES))
          data->fs.rasterization_samples = state->ms->rasterization_samples;
 
+      if (!nir->info.internal && state->ms)
+         data->fs.frag_coord_pixel_center = !state->ms->sample_shading_enable;
+
       data->fs.uses.alpha_to_coverage = false;
       if (state->ms)
          data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;

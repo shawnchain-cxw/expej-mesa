@@ -113,6 +113,7 @@ typedef struct _pco_fs_data {
    uint8_t blend_consts_needed;
 
    uint16_t rasterization_samples;
+   bool frag_coord_pixel_center;
    unsigned uniform_preamble_offset; /** Zero when no fragment preamble. */
 
    /* Unspecified state remains dynamic, including non-Vulkan callers. */
