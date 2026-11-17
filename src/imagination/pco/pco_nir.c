@@ -565,11 +565,7 @@ lower_rounding_signed_zero(nir_builder *b, nir_instr *instr, void *data)
 {
    nir_alu_instr *alu = nir_instr_as_alu(instr);
    nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
-   unsigned saved_math_ctrl = b->fp_math_ctrl;
-
-   b->fp_math_ctrl = alu->fp_math_ctrl;
-   nir_def *result = nir_build_alu1(b, alu->op, src);
-   b->fp_math_ctrl = saved_math_ctrl;
+   nir_def *result = &alu->def;
 
    /* Use the bit pattern since a USC float comparison can discard the sign
     * of zero. Floor, ceil and trunc retain the input sign for a zero result.
