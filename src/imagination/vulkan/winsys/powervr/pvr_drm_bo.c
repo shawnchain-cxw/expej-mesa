@@ -309,19 +309,23 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
 
    assert(!bo->map);
 
-   result = pvr_drm_get_bo_mmap_offset(drm_ws, drm_bo->handle, &offset);
+   int map_fd = drm_ws->base.render_fd;
+   /* Imported objects are mapped by their DMA-BUF exporter. The local
+    * PowerVR GEM mmap path requires a CPU-visible allocation flag.
+    */
+   if (bo->is_imported)
+      result = pvr_drm_winsys_buffer_get_fd(bo, &map_fd);
+   else
+      result = pvr_drm_get_bo_mmap_offset(drm_ws, drm_bo->handle, &offset);
    if (result != VK_SUCCESS)
-      goto err_out;
+      return result;
 
-   result = pvr_mmap(addr,
-                     bo->size,
-                     PROT_READ | PROT_WRITE,
-                     MAP_SHARED,
-                     drm_ws->base.render_fd,
-                     offset,
-                     &map);
+   result = pvr_mmap(addr, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                     map_fd, offset, &map);
+   if (bo->is_imported)
+      close(map_fd);
    if (result != VK_SUCCESS)
-      goto err_out;
+      return result;
 
    VG(VALGRIND_MALLOCLIKE_BLOCK(map, bo->size, 0, true));
 
@@ -329,9 +333,6 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
    bo->map = map;
 
    return VK_SUCCESS;
-
-err_out:
-   return result;
 }
 
 VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)

@@ -193,6 +193,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_map_memory_placed = true,
       .EXT_non_seamless_cube_map = true,
       .EXT_physical_device_drm = true,
+      .EXT_pipeline_creation_cache_control = true,
       .EXT_private_data = true,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
@@ -335,6 +336,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.3 / VK_KHR_maintenance4 */
       .maintenance4 = true,
+
+      /* Vulkan 1.3 / VK_EXT_pipeline_creation_cache_control */
+      .pipelineCreationCacheControl = true,
 
       /* Vulkan 1.1 / VK_KHR_shader_draw_parameters */
       .shaderDrawParameters = true,
@@ -589,7 +593,6 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageDescriptorSampledImages = 16,
       .maxPerStageDescriptorStorageImages = 4,
       .maxPerStageDescriptorInputAttachments = 4,
-      .maxPerStageResources = 48,
       .maxDescriptorSetSamplers = 3U * 16U,
       .maxDescriptorSetUniformBuffers = 3U * 12U,
       .maxDescriptorSetUniformBuffersDynamic = 8U,
@@ -895,6 +898,13 @@ static bool pvr_physical_device_get_properties(
       /* VK_KHR_line_rasterization */
       .lineSubPixelPrecisionBits = line_sub_pixel_precision_bits,
    };
+
+   /* The combined limit includes fragment color outputs as well as the
+    * descriptors that consume a shader-stage resource. */
+   properties->maxPerStageResources = properties->maxPerStageDescriptorUniformBuffers +
+      properties->maxPerStageDescriptorStorageBuffers + properties->maxPerStageDescriptorSampledImages +
+      properties->maxPerStageDescriptorStorageImages + properties->maxPerStageDescriptorInputAttachments +
+      properties->maxColorAttachments;
 
    if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support)) {
       snprintf(properties->deviceName,

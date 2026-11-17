@@ -1110,6 +1110,12 @@ static inline uint32_t pvr_stride_from_pitch(uint32_t pitch, VkFormat vk_format)
    return pitch / cpp;
 }
 
+static bool pvr_resolve_uses_3d_slice(const struct pvr_image_view *iview)
+{
+   return iview->vk.image->image_type == VK_IMAGE_TYPE_3D &&
+          iview->vk.storage.z_slice_offset != 0;
+}
+
 static void pvr_setup_pbe_state(
    const struct pvr_device_info *dev_info,
    const struct pvr_render_state *rstate,
@@ -1557,6 +1563,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
          const struct usc_mrt_resource *mrt_resource =
             &hw_render->eot_setup.mrt_resources[surface->mrt_idx];
          uint32_t samples = 1;
+         bool down_scale = false;
 
          if (mrt_resource->type != resource_type)
             continue;
@@ -1574,7 +1581,16 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             if (surface->resolve_type != PVR_RESOLVE_TYPE_PBE)
                continue;
 
-            samples = (uint32_t)resolve_src->vk.image->samples;
+            /* PBE downscaling into a nonzero 3D slice can fault.
+             * Store the multisample source and resolve it with the
+             * transfer queue after the render.
+             */
+            if (pvr_resolve_uses_3d_slice(iview)) {
+               iview = resolve_src;
+            } else {
+               down_scale = true;
+               samples = (uint32_t)resolve_src->vk.image->samples;
+            }
          }
 
          assert(emit_state->emit_count < ARRAY_SIZE(emit_state->pbe_cs_words));
@@ -1591,7 +1607,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                              mrt_resource,
                              iview,
                              &render_pass_info->render_area,
-                             surface->need_resolve,
+                             down_scale,
                              samples,
                              emit_state->pbe_cs_words[emit_state->emit_count],
                              emit_state->pbe_reg_words[emit_state->emit_count],
@@ -4078,15 +4094,24 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
       VkImageCopy2 region;
       VkResult result;
 
-      if (!surface->need_resolve ||
-          surface->resolve_type != PVR_RESOLVE_TYPE_TRANSFER) {
+      if (!surface->need_resolve)
          continue;
-      }
 
       dst_view = info->attachments[resolve_attach_idx];
+      if (surface->resolve_type != PVR_RESOLVE_TYPE_TRANSFER &&
+          !pvr_resolve_uses_3d_slice(dst_view))
+         continue;
+
       src_view = info->attachments[color_attach_idx];
 
       pvr_resolve_image_copy_region_init(src_view, dst_view, info, &region);
+      if (dst_view->vk.image->image_type == VK_IMAGE_TYPE_3D) {
+         region.dstOffset.z = dst_view->vk.storage.z_slice_offset;
+         region.extent.depth = MIN2(region.srcSubresource.layerCount, info->rstate->layers);
+         region.srcSubresource.layerCount = region.extent.depth;
+         region.dstSubresource.baseArrayLayer = 0;
+         region.dstSubresource.layerCount = 1;
+      }
       region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
       region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 
@@ -4896,7 +4921,10 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
 
       image = pvr_image_view_get_image(iview);
 
-      ds_attach->vk_format = iview->vk.view_format;
+      /* Dynamic rendering uses the attachment roles for depth and stencil.
+       * The aspect mask used to create the view does not select either role.
+       */
+      ds_attach->vk_format = iview->vk.format;
       ds_attach->sample_count = image->vk.samples;
       ds_attach->resolve_target = VK_ATTACHMENT_UNUSED;
 
@@ -4960,7 +4988,7 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
          dr_info->hw_render.ds_attach_resolve_idx = attach_idx;
          dr_info->hw_render.has_side_effects = true;
 
-         assert(iview->vk.view_format == resolve_iview->vk.view_format);
+         assert(iview->vk.format == resolve_iview->vk.format);
 
          resolve_ds_attach->vk_format = ds_attach->vk_format;
          resolve_ds_attach->sample_count = 1;
@@ -7889,14 +7917,20 @@ static void pvr_setup_viewport(struct pvr_cmd_buffer *const cmd_buffer)
       return;
    }
 
+   /* There is no hardware cull-both mode. Collapse triangle viewports
+    * outside the render area. Points and lines have no polygon facing.
+    */
+   const bool cull_triangles =
+      dynamic_state->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
+      pvr_ta_objtype(dynamic_state->ia.primitive_topology) == ROGUE_TA_OBJTYPE_TRIANGLE;
    for (uint32_t i = 0; i < ppp_state->viewport_count; i++) {
-      VkViewport *viewport = &dynamic_state->vp.viewports[i];
-      uint32_t x_scale = fui(viewport->width * 0.5f);
-      uint32_t y_scale = fui(viewport->height * 0.5f);
-      uint32_t z_scale = fui(viewport->maxDepth - viewport->minDepth);
-      uint32_t x_center = fui(viewport->x + viewport->width * 0.5f);
-      uint32_t y_center = fui(viewport->y + viewport->height * 0.5f);
-      uint32_t z_center = fui(viewport->minDepth);
+      const VkViewport *viewport = &dynamic_state->vp.viewports[i];
+      uint32_t x_scale = cull_triangles ? 0 : fui(viewport->width * 0.5f);
+      uint32_t y_scale = cull_triangles ? 0 : fui(viewport->height * 0.5f);
+      uint32_t z_scale = cull_triangles ? 0 : fui(viewport->maxDepth - viewport->minDepth);
+      uint32_t x_center = fui(cull_triangles ? -2.0f : viewport->x + viewport->width * 0.5f);
+      uint32_t y_center = fui(cull_triangles ? -2.0f : viewport->y + viewport->height * 0.5f);
+      uint32_t z_center = fui(cull_triangles ? -2.0f : viewport->minDepth);
 
       if (ppp_state->viewports[i].a0 != x_center ||
           ppp_state->viewports[i].m0 != x_scale ||
@@ -8501,29 +8535,12 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
    pvr_setup_isp_depth_bias_scissor_state(cmd_buffer);
 
    if (BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
-       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT))
+       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT) ||
+       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE) ||
+       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY))
       pvr_setup_viewport(cmd_buffer);
 
    pvr_setup_ppp_control(cmd_buffer);
-
-   /* The hardware doesn't have an explicit mode for this so we use a
-    * negative viewport to make sure all objects are culled out early.
-    */
-   if (dynamic_state->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK) {
-      /* Shift the viewport out of the guard-band culling everything. */
-      const uint32_t negative_vp_val = fui(-2.0f);
-
-      state->ppp_state.viewports[0].a0 = negative_vp_val;
-      state->ppp_state.viewports[0].m0 = 0;
-      state->ppp_state.viewports[0].a1 = negative_vp_val;
-      state->ppp_state.viewports[0].m1 = 0;
-      state->ppp_state.viewports[0].a2 = negative_vp_val;
-      state->ppp_state.viewports[0].m2 = 0;
-
-      state->ppp_state.viewport_count = 1;
-
-      state->emit_header.pres_viewport = true;
-   }
 
    pvr_arch_set_xfb_main_program_ppp_state(cmd_buffer);
 

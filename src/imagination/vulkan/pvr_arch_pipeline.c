@@ -35,6 +35,7 @@
 #include "compiler/shader_enums.h"
 #include "hwdef/rogue_hw_utils.h"
 #include "nir/nir.h"
+#include "nir/nir_builder.h"
 #include "nir/nir_lower_blend.h"
 #include "pco/pco.h"
 #include "pco/pco_data.h"
@@ -1369,18 +1370,30 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
    VK_FROM_HANDLE(pvr_device, device, _device);
    VkResult result = VK_SUCCESS;
 
-   for (uint32_t i = 0; i < createInfoCount; i++) {
-      const VkResult local_result =
-         pvr_compute_pipeline_create(device,
-                                     cache,
-                                     &pCreateInfos[i],
-                                     pAllocator,
-                                     &pPipelines[i]);
+   uint32_t i = 0;
+
+   for (; i < createInfoCount; i++) {
+      const VkPipelineCreateFlags2 flags =
+         vk_compute_pipeline_create_flags(&pCreateInfos[i]);
+      /* PowerVR compiles every pipeline, even with an application cache. */
+      VkResult local_result = VK_PIPELINE_COMPILE_REQUIRED;
+      if (!(flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT))
+         local_result = pvr_compute_pipeline_create(device,
+                                                     cache,
+                                                     &pCreateInfos[i],
+                                                     pAllocator,
+                                                     &pPipelines[i]);
+
       if (local_result != VK_SUCCESS) {
          result = local_result;
          pPipelines[i] = VK_NULL_HANDLE;
+         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT)
+            break;
       }
    }
+
+   for (; i < createInfoCount; i++)
+      pPipelines[i] = VK_NULL_HANDLE;
 
    return result;
 }
@@ -1489,12 +1502,17 @@ static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
 
    /* TODO: add selection for other values of pass type and sample rate. */
 
+   bool preserves_color = false;
+   for (unsigned loc = FRAG_RESULT_DATA0; loc < ARRAY_SIZE(shader_data->fs.outputs); loc++)
+      preserves_color |= shader_data->fs.output_formats[loc] != PIPE_FORMAT_NONE &&
+                         !shader_data->fs.outputs[loc].count;
+
    /* TODO: do this dynamically as well */
    if (shader_data->fs.uses.depth_feedback && !shader_data->fs.uses.early_frag)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
    else if (shader_data->fs.uses.discard)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_PUNCH_THROUGH;
-   else if (shader_data->fs.uses.fbfetch)
+   else if (shader_data->fs.uses.fbfetch || preserves_color)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_TRANSLUCENT;
    else
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_OPAQUE;
@@ -3426,9 +3444,21 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       pvr_early_init_shader_data(&shader_data[stage],
                                  nir_shaders[stage],
                                  pCreateInfo);
-      if (stage == MESA_SHADER_VERTEX)
+      if (stage == MESA_SHADER_VERTEX) {
+         nir_shader *vertex = nir_shaders[stage];
          shader_data[stage].vs.omit_default_point_size =
-            pvr_can_omit_default_point_size(nir_shaders[stage], pCreateInfo, state);
+            pvr_can_omit_default_point_size(vertex, pCreateInfo, state);
+         if (!(vertex->info.outputs_written & VARYING_BIT_POS)) {
+            /* Run the vertex stage's side effects while keeping its
+             * primitives outside the clip volume.
+             */
+            nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(vertex)));
+            nir_variable *position = nir_get_variable_with_location(vertex, nir_var_shader_out,
+                                                                    VARYING_SLOT_POS, glsl_vec4_type());
+            nir_store_var(&b, position, nir_imm_vec4(&b, 2.0f, 0.0f, 0.0f, 1.0f), 0xf);
+            vertex->info.outputs_written |= VARYING_BIT_POS;
+         }
+      }
       pco_preprocess_nir(pco_ctx, nir_shaders[stage]);
    }
 
@@ -3573,7 +3603,18 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
 
    if (*fs) {
       pvr_fragment_state_save(gfx_pipeline, *fs);
-      fragment_state->is_passthrough = build_fs_passthrough;
+      const shader_info *info = &nir_shaders[MESA_SHADER_FRAGMENT]->info;
+      /* Color write masks can remove every export after blend lowering.
+       * Let the ISP perform depth/stencil tests without running an empty
+       * shader, just as for a pipeline with no fragment stage.
+       */
+      fragment_state->is_passthrough = build_fs_passthrough ||
+         (!info->outputs_written && !info->writes_memory &&
+          !gfx_pipeline->fs_data.fs.uses.discard &&
+          !gfx_pipeline->fs_data.fs.uses.depth_feedback &&
+          !gfx_pipeline->fs_data.fs.uses.alpha_to_coverage &&
+          !gfx_pipeline->fs_data.common.uses.side_effects &&
+          !gfx_pipeline->fs_data.common.uses.atomics);
 
       if (pCreateInfo->flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) {
          struct pvr_stats stats = pco_get_pvr_stats(*fs);
@@ -3943,18 +3984,30 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
    VK_FROM_HANDLE(pvr_device, device, _device);
    VkResult result = VK_SUCCESS;
 
-   for (uint32_t i = 0; i < createInfoCount; i++) {
-      const VkResult local_result =
-         pvr_graphics_pipeline_create(device,
-                                      cache,
-                                      &pCreateInfos[i],
-                                      pAllocator,
-                                      &pPipelines[i]);
+   uint32_t i = 0;
+
+   for (; i < createInfoCount; i++) {
+      const VkPipelineCreateFlags2 flags =
+         vk_graphics_pipeline_create_flags(&pCreateInfos[i]);
+      /* PowerVR compiles every pipeline, even with an application cache. */
+      VkResult local_result = VK_PIPELINE_COMPILE_REQUIRED;
+      if (!(flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT))
+         local_result = pvr_graphics_pipeline_create(device,
+                                                     cache,
+                                                     &pCreateInfos[i],
+                                                     pAllocator,
+                                                     &pPipelines[i]);
+
       if (local_result != VK_SUCCESS) {
          result = local_result;
          pPipelines[i] = VK_NULL_HANDLE;
+         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT)
+            break;
       }
    }
+
+   for (; i < createInfoCount; i++)
+      pPipelines[i] = VK_NULL_HANDLE;
 
    return result;
 }

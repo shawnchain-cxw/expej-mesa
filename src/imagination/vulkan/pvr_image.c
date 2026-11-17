@@ -381,8 +381,8 @@ void pvr_image_init(struct pvr_device *device,
    image->fbc = pvr_device_supports_fbc(dev_info) &&
                 image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
                 /* Whole 8x8 blocks: each takes a full slot in place. */
-                image->planes[0].physical_extent.width >= 8 &&
-                image->planes[0].physical_extent.height >= 8 &&
+                image->vk.extent.width >= 8 &&
+                image->vk.extent.height >= 8 &&
                 image->vk.image_type == VK_IMAGE_TYPE_2D &&
                 image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
                 image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
