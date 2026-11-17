@@ -58,6 +58,7 @@
 #include "pvr_pipeline.h"
 #include "pvr_query.h"
 #include "pvr_rt_dataset.h"
+#include "pvr_sampler.h"
 #include "pvr_tex_state.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
@@ -77,6 +78,7 @@
 #include "vk_command_buffer.h"
 #include "vk_command_pool.h"
 #include "vk_common_entrypoints.h"
+#include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 #include "vk_graphics_state.h"
 #include "vk_log.h"
@@ -201,6 +203,15 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
 
    pvr_cmd_buffer_free_sub_cmds(cmd_buffer);
 
+   list_for_each_entry_safe (struct pvr_descriptor_set,
+                             set,
+                             &cmd_buffer->push_descriptor_sets,
+                             link) {
+      list_del(&set->link);
+      vk_pipeline_layout_unref(&cmd_buffer->device->vk, set->push_layout);
+      vk_object_free(&cmd_buffer->device->vk, &cmd_buffer->vk.pool->alloc, set);
+   }
+
    list_for_each_entry_safe (struct pvr_suballoc_bo,
                              suballoc_bo,
                              &cmd_buffer->bo_list,
@@ -282,6 +293,7 @@ static VkResult pvr_cmd_buffer_create(struct pvr_device *device,
    list_inithead(&cmd_buffer->deferred_clears);
    list_inithead(&cmd_buffer->sub_cmds);
    list_inithead(&cmd_buffer->bo_list);
+   list_inithead(&cmd_buffer->push_descriptor_sets);
 
    *pCommandBuffer = pvr_cmd_buffer_to_handle(cmd_buffer);
 
@@ -3328,6 +3340,215 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(
 
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
       cmd_buffer->state.dirty.compute_desc_dirty = true;
+}
+
+static bool
+pvr_descriptor_layout_equal(const struct vk_descriptor_set_layout *lhs,
+                            const struct vk_descriptor_set_layout *rhs)
+{
+   if (lhs == rhs)
+      return true;
+   if (!lhs || !rhs)
+      return false;
+
+   const struct pvr_descriptor_set_layout *a =
+      vk_to_pvr_descriptor_set_layout((struct vk_descriptor_set_layout *)lhs);
+   const struct pvr_descriptor_set_layout *b =
+      vk_to_pvr_descriptor_set_layout((struct vk_descriptor_set_layout *)rhs);
+
+   if (a->flags != b->flags || a->binding_count != b->binding_count ||
+       a->size != b->size)
+      return false;
+
+   for (uint32_t i = 0; i < a->binding_count; i++) {
+      const struct pvr_descriptor_set_layout_binding *x = &a->bindings[i];
+      const struct pvr_descriptor_set_layout_binding *y = &b->bindings[i];
+
+      if (x->descriptor_count != y->descriptor_count)
+         return false;
+      if (!x->descriptor_count)
+         continue;
+
+      if (x->type != y->type || x->flags != y->flags ||
+          x->stage_flags != y->stage_flags ||
+          x->offset != y->offset || x->stride != y->stride ||
+          x->immutable_sampler_count != y->immutable_sampler_count)
+         return false;
+
+      for (uint32_t j = 0; j < x->immutable_sampler_count; j++) {
+         const struct pvr_sampler *s = x->immutable_samplers[j];
+         const struct pvr_sampler *t = y->immutable_samplers[j];
+         if (s != t && memcmp(&s->descriptor, &t->descriptor,
+                             sizeof(s->descriptor)))
+            return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+pvr_push_layout_compatible(const struct vk_pipeline_layout *old,
+                            const struct vk_pipeline_layout *layout,
+                            uint32_t set_idx)
+{
+   if (old == layout)
+      return true;
+   if (!old || old->set_count <= set_idx ||
+       old->push_range_count != layout->push_range_count ||
+       ((old->create_flags ^ layout->create_flags) &
+        VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT))
+      return false;
+
+   for (uint32_t i = 0; i <= set_idx; i++) {
+      if (!pvr_descriptor_layout_equal(old->set_layouts[i],
+                                       layout->set_layouts[i]))
+         return false;
+   }
+
+   for (uint32_t i = 0; i < old->push_range_count; i++) {
+      const VkPushConstantRange *range = &old->push_ranges[i];
+      bool found = false;
+
+      for (uint32_t j = 0; j < layout->push_range_count; j++) {
+         const VkPushConstantRange *other = &layout->push_ranges[j];
+         if (range->stageFlags == other->stageFlags &&
+             range->offset == other->offset && range->size == other->size) {
+            found = true;
+            break;
+         }
+      }
+      if (!found)
+         return false;
+   }
+
+   return true;
+}
+
+static struct pvr_descriptor_set *
+pvr_cmd_push_descriptor_set(struct pvr_cmd_buffer *cmd_buffer,
+                            struct pvr_descriptor_state *state,
+                            struct vk_pipeline_layout *layout,
+                            uint32_t set_idx)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const VkAllocationCallbacks *alloc = &cmd_buffer->vk.pool->alloc;
+   struct pvr_descriptor_set *old = state->sets[set_idx];
+   struct pvr_descriptor_set_layout *set_layout =
+      vk_to_pvr_descriptor_set_layout(layout->set_layouts[set_idx]);
+   struct pvr_descriptor_set *set =
+      vk_object_zalloc(&device->vk, alloc, sizeof(*set),
+                        VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   if (!set) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+
+   assert(!set_layout->dynamic_buffer_count && !set_layout->inline_size);
+   set->size = set_layout->size;
+   set->layout = set_layout;
+
+   /* Recorded draws may still use the previous GPU address. Allocate new
+    * backing storage before applying writes to the descriptor table.
+    */
+   if (set->size) {
+      struct pvr_suballoc_bo *bo;
+      VkResult result =
+         pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, device->heaps.general_heap,
+                                       set->size, &bo);
+      if (result != VK_SUCCESS) {
+         vk_object_free(&device->vk, alloc, set);
+         return NULL;
+      }
+
+      set->dev_addr = bo->dev_addr;
+      set->mapping = pvr_bo_suballoc_get_map_addr(bo);
+      if (old && pvr_push_layout_compatible(old->push_layout, layout, set_idx))
+         memcpy(set->mapping, old->mapping, set->size);
+      else
+         memset(set->mapping, 0, set->size);
+   }
+
+   PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(set_layout, set);
+
+   set->push_layout = vk_pipeline_layout_ref(layout);
+   list_addtail(&set->link, &cmd_buffer->push_descriptor_sets);
+   state->sets[set_idx] = set;
+   state->dirty_sets |= BITFIELD_BIT(set_idx);
+
+   return set;
+}
+
+static void pvr_cmd_push_descriptor_writes(
+   struct pvr_cmd_buffer *cmd_buffer,
+   struct pvr_descriptor_state *state,
+   const VkPushDescriptorSetInfoKHR *info)
+{
+   VK_FROM_HANDLE(vk_pipeline_layout, layout, info->layout);
+   struct pvr_descriptor_set *set =
+      pvr_cmd_push_descriptor_set(cmd_buffer, state, layout, info->set);
+   if (!set)
+      return;
+
+   VkDevice device = pvr_device_to_handle(cmd_buffer->device);
+   for (uint32_t i = 0; i < info->descriptorWriteCount; i++) {
+      VkWriteDescriptorSet write = info->pDescriptorWrites[i];
+      write.dstSet = pvr_descriptor_set_to_handle(set);
+      PVR_PER_ARCH(UpdateDescriptorSets)(device, 1, &write, 0, NULL);
+   }
+}
+
+void PVR_PER_ARCH(CmdPushDescriptorSet2KHR)(
+   VkCommandBuffer commandBuffer, const VkPushDescriptorSetInfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (pInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+      pvr_cmd_push_descriptor_writes(cmd_buffer, &state->gfx_desc_state, pInfo);
+      state->dirty.gfx_desc_dirty = true;
+   }
+
+   if ((pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) &&
+       !vk_command_buffer_has_error(&cmd_buffer->vk)) {
+      pvr_cmd_push_descriptor_writes(cmd_buffer, &state->compute_desc_state,
+                                     pInfo);
+      state->dirty.compute_desc_dirty = true;
+   }
+}
+
+void PVR_PER_ARCH(CmdPushDescriptorSetWithTemplate2KHR)(
+   VkCommandBuffer commandBuffer,
+   const VkPushDescriptorSetWithTemplateInfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(vk_pipeline_layout, layout, pInfo->layout);
+   VK_FROM_HANDLE(vk_descriptor_update_template, update,
+                  pInfo->descriptorUpdateTemplate);
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const bool compute = update->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE;
+   struct pvr_descriptor_state *desc_state =
+      compute ? &state->compute_desc_state : &state->gfx_desc_state;
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   struct pvr_descriptor_set *set =
+      pvr_cmd_push_descriptor_set(cmd_buffer, desc_state, layout, pInfo->set);
+   if (!set)
+      return;
+
+   PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
+      pvr_device_to_handle(cmd_buffer->device),
+      pvr_descriptor_set_to_handle(set),
+      pInfo->descriptorUpdateTemplate,
+      pInfo->pData);
+
+   if (compute)
+      state->dirty.compute_desc_dirty = true;
+   else
+      state->dirty.gfx_desc_dirty = true;
 }
 
 void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,

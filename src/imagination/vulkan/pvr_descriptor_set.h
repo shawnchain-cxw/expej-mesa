@@ -98,6 +98,7 @@ struct pvr_descriptor_set {
 
    struct pvr_descriptor_set_layout *layout;
    struct pvr_descriptor_pool *pool;
+   struct vk_pipeline_layout *push_layout;
 
    unsigned size; /** Descriptor set size. */
    pvr_dev_addr_t dev_addr; /** Descriptor set device address. */

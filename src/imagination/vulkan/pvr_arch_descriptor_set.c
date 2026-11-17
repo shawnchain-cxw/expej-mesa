@@ -512,8 +512,8 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
 
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
 
-   assert(template->type !=
-          VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS);
+   assert((template->type == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS) ==
+          (set->push_layout != NULL));
 
    for (uint32_t i = 0; i < template->entry_count; i++) {
       const struct vk_descriptor_template_entry *entry = &template->entries[i];

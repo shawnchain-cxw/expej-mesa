@@ -154,6 +154,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_executable_properties = true,
+      .KHR_push_descriptor = true,
       .KHR_present_id2 = PVR_USE_WSI_PLATFORM,
       .KHR_present_wait2 = PVR_USE_WSI_PLATFORM,
       .KHR_relaxed_block_layout = true,
@@ -334,6 +335,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_KHR_index_type_uint8 */
       .indexTypeUint8 = true,
+      .pushDescriptor = true,
 
       /* Vulkan 1.2 / VK_KHR_imageless_framebuffer */
       .imagelessFramebuffer = true,
@@ -608,6 +610,7 @@ static bool pvr_physical_device_get_properties(
       .maxUniformBufferRange = 64U * 1024U,
       .maxStorageBufferRange = 128U * 1024U * 1024U,
       .maxPushConstantsSize = PVR_MAX_PUSH_CONSTANTS_SIZE,
+      .maxPushDescriptors = PVR_MAX_PUSH_DESCRIPTORS,
       .maxMemoryAllocationCount = 4096U,
       .maxSamplerAllocationCount = 4000U,
       .bufferImageGranularity = 1U,

@@ -563,5 +563,9 @@ void pvr_GetDescriptorSetLayoutSupport(
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
       descriptor_count += binding_descriptor_count(&pCreateInfo->pBindings[i]);
 
-   pSupport->supported = descriptor_count <= PVR_MAX_DESCRIPTORS_PER_SET;
+   const uint32_t limit =
+      (pCreateInfo->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR)
+         ? PVR_MAX_PUSH_DESCRIPTORS
+         : PVR_MAX_DESCRIPTORS_PER_SET;
+   pSupport->supported = descriptor_count <= limit;
 }

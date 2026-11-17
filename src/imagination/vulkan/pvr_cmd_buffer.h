@@ -608,6 +608,7 @@ struct pvr_cmd_buffer {
 
    /* List of pvr_bo structs associated with this cmd buffer. */
    struct list_head bo_list;
+   struct list_head push_descriptor_sets;
 
    struct list_head sub_cmds;
 };
