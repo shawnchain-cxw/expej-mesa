@@ -5527,7 +5527,12 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
       unsigned alpha = native_sampler_swizzle(texture->format, texture->swizzle_a);
       if (alpha == PIPE_SWIZZLE_0 || alpha == PIPE_SWIZZLE_1)
          texture_alpha = alpha == PIPE_SWIZZLE_1;
-      else if (native_samples_opaque_alpha(texture, ctx->fragment_samplers.samplers[0]))
+      /* A shader image store could change the sampled texels within this
+       * draw. Inspecting the preceding resource revision alone is not enough.
+       */
+      else if (!ctx->gs && !ctx->tcs && !ctx->tes &&
+               !ctx->vs->info.writes_memory && !ctx->fs->info.writes_memory &&
+               native_samples_opaque_alpha(texture, ctx->fragment_samplers.samplers[0]))
          texture_alpha = 1;
    }
    const uint32_t single_level_filter = native_single_level_filter_mask(&ctx->fragment_samplers);
