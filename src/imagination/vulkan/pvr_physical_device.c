@@ -623,7 +623,7 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageDescriptorStorageBuffers = 8,
       .maxPerStageDescriptorSampledImages = 16,
       .maxPerStageDescriptorStorageImages = 4,
-      .maxPerStageDescriptorInputAttachments = 4,
+      .maxPerStageDescriptorInputAttachments = 8U,
       .maxPerStageResources = 200U,
       .maxDescriptorSetSamplers = 3U * 16U,
       .maxDescriptorSetUniformBuffers = 90U,
@@ -632,7 +632,7 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetStorageBuffersDynamic = 4U,
       .maxDescriptorSetSampledImages = 3U * 16U,
       .maxDescriptorSetStorageImages = 144U,
-      .maxDescriptorSetInputAttachments = 4U,
+      .maxDescriptorSetInputAttachments = 8U,
 
       /* Vertex Shader Limits */
       .maxVertexInputAttributes = 16U,
