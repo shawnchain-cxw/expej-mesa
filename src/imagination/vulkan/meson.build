@@ -40,6 +40,7 @@ pvr_files = files(
   'pvr_image.c',
   'pvr_instance.c',
   'pvr_nir_lower_ycbcr.c',
+  'pvr_nir_pointer.c',
   'pvr_physical_device.c',
   'pvr_transfer_frag_store.c',
   'pvr_query.c',
@@ -190,6 +191,7 @@ libvulkan_powervr_mesa = shared_library(
   c_args : pvr_flags,
   link_args : [
     vulkan_icd_link_args,
+    '-Wl,--wrap=nir_build_addr_ieq',
     ld_args_build_id,
     ld_args_bsymbolic,
     ld_args_gc_sections
