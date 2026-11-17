@@ -78,6 +78,7 @@ struct loader_dri3_buffer {
    uint32_t     flags;
    uint32_t     width, height;
    uint64_t     last_swap;
+   struct dri3_present_fence *acquire;
 };
 
 
@@ -186,6 +187,7 @@ struct loader_dri3_drawable {
    cnd_t event_cnd;
    unsigned last_special_event_sequence;
    bool has_event_waiter;
+   struct util_queue *present_queue;
 };
 
 PUBLIC void
@@ -237,6 +239,10 @@ loader_dri3_copy_sub_buffer(struct loader_dri3_drawable *draw,
                             int width, int height,
                             bool flush);
 
+PUBLIC bool
+loader_dri3_post_sub_buffer(struct loader_dri3_drawable *draw,
+                           int x, int y, int width, int height);
+
 PUBLIC void
 loader_dri3_copy_drawable(struct loader_dri3_drawable *draw,
                           xcb_drawable_t dest,
@@ -270,7 +276,7 @@ loader_dri3_get_buffers(struct dri_drawable *driDrawable,
                         uint32_t buffer_mask,
                         struct __DRIimageList *buffers);
 
-PUBLIC void
+PUBLIC bool
 loader_dri3_update_drawable_geometry(struct loader_dri3_drawable *draw);
 
 PUBLIC void

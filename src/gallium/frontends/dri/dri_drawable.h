@@ -62,6 +62,10 @@ struct dri_drawable
    int swap_interval;
 
    struct pipe_fence_handle *throttle_fence;
+   /* Borrowed from the current back attachment until the next validation.
+    * Present already owns a completion fence for its contents.
+    */
+   struct pipe_resource *fenced_back;
    bool flushing; /* prevents recursion in dri_flush */
 
    /**
@@ -151,6 +155,13 @@ dri_flush(struct dri_context *ctx,
           struct dri_drawable *drawable,
           unsigned flags,
           enum __DRI2throttleReason reason);
+
+bool
+dri_can_flush_for_present(struct dri_context *ctx);
+
+int
+dri_flush_for_present(struct dri_context *ctx, struct dri_drawable *drawable,
+                      unsigned flags, struct pipe_resource *target, bool implicit_sync);
 
 void
 dri_flush_drawable(struct dri_drawable *dPriv);
