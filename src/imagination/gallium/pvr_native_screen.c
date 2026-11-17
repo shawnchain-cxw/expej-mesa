@@ -116,6 +116,8 @@ enum {
    /* Keep 32 fence lifetimes while fitting medium batches in a single
     * slot. Splitting a batch can require reloading its attachments. */
    short_render_slots = 30, short_render_draws = 40,
+   client_slot_draws = 100,
+   client_slot_count = full_render_slots + short_render_slots * short_render_draws / client_slot_draws,
    render_slots = full_render_slots + short_render_slots,
    render_draws = full_render_slots * full_render_draws + short_render_slots * short_render_draws,
    usc_cache_offset = render_draws * usc_slot_size, usc_cache_slots = 64,
@@ -129,6 +131,8 @@ enum {
 static_assert(render_usc + usc_cache_offset + usc_cache_slots * shader_slot <= large_usc_offset,
               "The draw USC arena must end before the large shader arena.");
 
+static_assert(client_slot_draws <= full_render_draws,
+              "Client scissors must fit in the existing table.");
 static_assert(full_render_draws * 2 * sizeof(uint32_t) <= page_size,
               "Scissor table must fit in a render slot page.");
 
@@ -237,7 +241,7 @@ struct native_render {
       struct pvr_native_eot_template program;
    } mrt_eot[PVR_NATIVE_COLOR_ATTACHMENTS + 1][PVR_NATIVE_TILE_BUFFERS + 1];
    uint64_t va, contexts_va, rt_start, rt_sequence;
-   unsigned next_slot;
+   unsigned next_slot, slot_count, short_slot_draws;
 };
 
 struct native_vertex_cache {
@@ -2285,7 +2289,8 @@ static int native_submit_transfer_locked(struct native_screen *screen, struct dr
 
 static unsigned native_last_render_slot(const struct native_render *render)
 {
-   return (render->next_slot + render_slots - 1) % render_slots;
+   unsigned count = render->slot_count ? render->slot_count : render_slots;
+   return (render->next_slot + count - 1) % count;
 }
 
 static unsigned native_last_copy_slot(const struct native_screen *screen)
@@ -3962,6 +3967,18 @@ static bool native_render_init(struct native_screen *screen)
    struct native_render *render = &screen->render;
    if (render->contexts[NATIVE_PRIORITY_NORMAL].handle)
       return true;
+
+   /* Render-node clients can use the same command arena for fewer, longer
+    * batches. Display screens keep the full set of short fence lifetimes.
+    */
+   render->slot_count = render_slots;
+   render->short_slot_draws = short_render_draws;
+#ifdef HAVE_POWERVR
+   if (!screen->ro) {
+      render->slot_count = client_slot_count;
+      render->short_slot_draws = client_slot_draws;
+   }
+#endif
    render->va = util_vma_heap_alloc(&screen->general, render_va_size, page_size);
    if (!render->va)
       return false;
@@ -3999,7 +4016,7 @@ static bool native_render_init(struct native_screen *screen)
       goto fail;
    render->rt_start = next;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(render->slots); i++) {
+   for (unsigned i = 0; i < render->slot_count; i++) {
       struct drm_syncobj_create geometry = {0}, fragment = {0};
       if (pvr_native_ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &geometry))
          goto fail;
@@ -6048,7 +6065,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    slot->external_shader_writes = batch->external_shader_writes;
    slot->large_usc_used = 0;
    /* CPU command storage is reusable after its own fragment fence. */
-   render->next_slot = (render->next_slot + 1) % render_slots;
+   render->next_slot = (render->next_slot + 1) % render->slot_count;
    render->target->index ^= 1;
    for (unsigned i = 0; i < ARRAY_SIZE(batch->colors); i++) {
       struct native_resource *color = batch->colors[i];
@@ -7692,7 +7709,7 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
                          memcmp(&batch->depth_bias, &depth_bias, sizeof(depth_bias)))) ||
                         (depth_test && batch->samples_depth) ||
                         batch->count == (render->next_slot < full_render_slots ?
-                                         full_render_draws : short_render_draws) ||
+                                         full_render_draws : render->short_slot_draws) ||
                         native_samples_attachment(&ctx->vertex_samplers, batch) ||
                         native_samples_attachment(&ctx->geometry_samplers, batch) ||
                         native_samples_attachment(&ctx->fragment_samplers, batch)) &&
@@ -8052,7 +8069,7 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
    unsigned table_offset = scissor_offset + render->next_slot * page_size;
    unsigned slot = (render->next_slot < full_render_slots ?
       render->next_slot * full_render_draws :
-      full_render_slots * full_render_draws + (render->next_slot - full_render_slots) * short_render_draws)
+      full_render_slots * full_render_draws + (render->next_slot - full_render_slots) * render->short_slot_draws)
       + batch->count;
    uint64_t state = render->commands.address + slot * render_command_stride;
    uint8_t *code = (uint8_t *)render->usc.map + slot * usc_slot_size;
