@@ -1693,14 +1693,18 @@ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
 
          free(mod_reply);
       }
+      unsigned use = __DRI_IMAGE_USE_SHARE | __DRI_IMAGE_USE_BACKBUFFER;
+      /* Use the layouts advertised by Xwayland for its own pixmap import.
+       * A separate scanout constraint would override those modifiers.
+       */
+      if (!count || draw->type != LOADER_DRI3_DRAWABLE_WINDOW ||
+          !dri3_is_xwayland(draw))
+         use |= __DRI_IMAGE_USE_SCANOUT;
+      if (draw->is_protected_content)
+         use |= __DRI_IMAGE_USE_PROTECTED;
       buffer->image = dri_create_image_with_modifiers(draw->dri_screen_render_gpu,
-                                              width, height, format,
-                                              __DRI_IMAGE_USE_SHARE |
-                                              __DRI_IMAGE_USE_SCANOUT |
-                                              __DRI_IMAGE_USE_BACKBUFFER |
-                                              (draw->is_protected_content ?
-                                               __DRI_IMAGE_USE_PROTECTED : 0),
-                                              modifiers, count, buffer);
+                                                      width, height, format, use,
+                                                      modifiers, count, buffer);
       free(modifiers);
 
       pixmap_buffer = buffer->image;
