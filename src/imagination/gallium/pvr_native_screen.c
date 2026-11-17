@@ -6038,10 +6038,21 @@ static bool native_import_shared_access(struct native_screen *screen, const stru
    return native_wait_shared_fd(shared->dma_fd, access == DMA_BUF_SYNC_WRITE ? POLLOUT : POLLIN);
 }
 
-static struct native_shared_bo *native_scanout_writer(const struct native_resource *color)
+static struct native_shared_bo *native_shared_color_writer(const struct native_resource *color)
 {
-   if (!color || !color->scanout_fbc || !color->shared || color->shared->dma_fd < 0)
+   if (!color || !color->shared || color->shared->dma_fd < 0)
       return NULL;
+
+   /* Linear exported color attachments use the same DMA-BUF reservation
+    * ordering as compressed scanout. Restrict this to the whole BO.
+    */
+   if (!color->scanout_fbc &&
+       (color->twiddled || color->base.target != PIPE_TEXTURE_2D ||
+        color->base.last_level || color->base.array_size != 1 ||
+        color->base.nr_samples > 1 || color->base.nr_storage_samples > 1 ||
+        !native_shareable_color_format(color->base.format)))
+      return NULL;
+
    return color->shared;
 }
 
@@ -6155,7 +6166,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    unsigned wait_count = 0;
    bool ready = true;
 #ifdef HAVE_POWERVR
-   struct native_shared_bo *writer = native_scanout_writer(batch->colors[0]);
+   struct native_shared_bo *writer = native_shared_color_writer(batch->colors[0]);
    screen->unpublished_writes |= batch->external_shader_writes ||
                                  (batch->depth && batch->depth->shared);
    for (unsigned i = 0; i < ARRAY_SIZE(batch->colors); i++) {
@@ -7908,7 +7919,7 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
          color_layout.dwords += dwords;
       }
 #ifdef HAVE_POWERVR
-      if ((i != 0 || !native_scanout_writer(target)) && !native_wait_shared(target, POLLOUT))
+      if ((i != 0 || !native_shared_color_writer(target)) && !native_wait_shared(target, POLLOUT))
          return native_draw_failure("shared color attachment fence");
 #endif
    }
