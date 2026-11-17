@@ -32,6 +32,14 @@ extern "C" {
 #include <vulkan/vulkan_core.h>
 
 VkResult
+vk_create_sorted_bindings_alloc(
+   const VkDescriptorSetLayoutBinding *bindings, unsigned count,
+   VkDescriptorSetLayoutBinding **sorted_bindings,
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo *binding_flags_info,
+   VkDescriptorBindingFlags **sorted_binding_flags,
+   const VkAllocationCallbacks *alloc);
+
+VkResult
 vk_create_sorted_bindings(const VkDescriptorSetLayoutBinding *bindings, unsigned count,
                           VkDescriptorSetLayoutBinding **sorted_bindings,
                           const VkDescriptorSetLayoutBindingFlagsCreateInfo *binding_flags_info,

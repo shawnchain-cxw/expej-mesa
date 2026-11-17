@@ -116,6 +116,7 @@ VkResult pvr_CreateDescriptorSetLayout(
    VkDescriptorSetLayout *pSetLayout)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
+   const VkAllocationCallbacks *alloc = pAllocator ? pAllocator : &device->vk.alloc;
    VkDescriptorSetLayoutBinding *bindings;
    uint32_t binding_count = 0;
    uint32_t immutable_sampler_count = 0;
@@ -151,11 +152,12 @@ VkResult pvr_CreateDescriptorSetLayout(
          dynamic_buffer_count += binding->descriptorCount;
    }
 
-   result = vk_create_sorted_bindings(pCreateInfo->pBindings,
-                                      pCreateInfo->bindingCount,
-                                      &bindings,
-                                      binding_flags_create_info,
-                                      &binding_flags);
+   result = vk_create_sorted_bindings_alloc(pCreateInfo->pBindings,
+                                            pCreateInfo->bindingCount,
+                                            &bindings,
+                                            binding_flags_create_info,
+                                            &binding_flags,
+                                            alloc);
 
    if (result != VK_SUCCESS)
       return vk_error(device, result);
@@ -176,7 +178,7 @@ VkResult pvr_CreateDescriptorSetLayout(
 
    if (!vk_descriptor_set_layout_multizalloc(&device->vk, &ma, pCreateInfo)) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      goto err_free_bindings;
+      goto free_bindings;
    }
 
    layout->flags = pCreateInfo->flags;
@@ -239,15 +241,11 @@ VkResult pvr_CreateDescriptorSetLayout(
 
    assert(dynamic_buffer_count == dynamic_buffer_idx);
 
-   free(bindings);
-   free(binding_flags);
-
    *pSetLayout = pvr_descriptor_set_layout_to_handle(layout);
 
-   return VK_SUCCESS;
-
-err_free_bindings:
-   free(bindings);
+free_bindings:
+   vk_free(alloc, binding_flags);
+   vk_free(alloc, bindings);
 
    return result;
 }

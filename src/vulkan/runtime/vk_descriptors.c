@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "vk_descriptors.h"
+#include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "util/macros.h"
 
@@ -44,68 +45,76 @@ binding_compare(const void* av, const void *bv)
 }
  
 VkResult
+vk_create_sorted_bindings_alloc(
+   const VkDescriptorSetLayoutBinding *bindings, unsigned count,
+   VkDescriptorSetLayoutBinding **sorted_bindings,
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo *binding_flags_info,
+   VkDescriptorBindingFlags **sorted_binding_flags,
+   const VkAllocationCallbacks *alloc)
+{
+   *sorted_bindings = NULL;
+   if (sorted_binding_flags)
+      *sorted_binding_flags = NULL;
+   if (!count)
+      return VK_SUCCESS;
+
+   const bool has_flags = binding_flags_info && binding_flags_info->bindingCount;
+   assert(!has_flags || (sorted_binding_flags && binding_flags_info->bindingCount == count));
+
+   VkDescriptorSetLayoutBinding *sorted =
+      vk_alloc(alloc, count * sizeof(*sorted), _Alignof(VkDescriptorSetLayoutBinding),
+               VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!sorted)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   VkDescriptorBindingFlags *flags = NULL;
+   if (has_flags) {
+      flags = vk_alloc(alloc, count * sizeof(*flags), _Alignof(VkDescriptorBindingFlags),
+                       VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      if (!flags)
+         goto fail;
+   }
+
+   struct binding_with_flags *bwfs =
+      vk_alloc(alloc, count * sizeof(*bwfs), _Alignof(struct binding_with_flags),
+               VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!bwfs)
+      goto fail;
+
+   for (unsigned i = 0; i < count; i++) {
+      bwfs[i].binding = bindings[i];
+      bwfs[i].flags = has_flags ? binding_flags_info->pBindingFlags[i] : 0;
+   }
+
+   qsort(bwfs, count, sizeof(*bwfs), binding_compare);
+
+   for (unsigned i = 0; i < count; i++) {
+      sorted[i] = bwfs[i].binding;
+      if (flags)
+         flags[i] = bwfs[i].flags;
+   }
+
+   vk_free(alloc, bwfs);
+   *sorted_bindings = sorted;
+   if (sorted_binding_flags)
+      *sorted_binding_flags = flags;
+   return VK_SUCCESS;
+
+fail:
+   vk_free(alloc, flags);
+   vk_free(alloc, sorted);
+   return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+VkResult
 vk_create_sorted_bindings(const VkDescriptorSetLayoutBinding *bindings, unsigned count,
                           VkDescriptorSetLayoutBinding **sorted_bindings,
                           const VkDescriptorSetLayoutBindingFlagsCreateInfo *binding_flags_info,
                           VkDescriptorBindingFlags **sorted_binding_flags)
 {
-   struct binding_with_flags *bwfs;
-   unsigned index;
-
-   if (!count) {
-      *sorted_bindings = NULL;
-      if (sorted_binding_flags)
-         *sorted_binding_flags = NULL;
-      return VK_SUCCESS;
-   }
-
-   *sorted_bindings = malloc(count * sizeof(VkDescriptorSetLayoutBinding));
-   if (!*sorted_bindings)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-   if (binding_flags_info && !binding_flags_info->bindingCount)
-      binding_flags_info = NULL;
-
-   if (binding_flags_info) {
-      assert(sorted_binding_flags);
-      assert(binding_flags_info->bindingCount == count);
-
-      *sorted_binding_flags = malloc(count * sizeof(VkDescriptorBindingFlags));
-      if (!*sorted_binding_flags) {
-         free(*sorted_bindings);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
-      }
-   }
-
-   bwfs = malloc(count * sizeof(struct binding_with_flags));
-   if (!bwfs) {
-      if (binding_flags_info)
-         free(*sorted_binding_flags);
-      free(*sorted_bindings);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
-
-   for (index = 0; index < count; index++) {
-      memcpy(&bwfs[index].binding, &bindings[index],
-             sizeof(VkDescriptorSetLayoutBinding));
-      if (binding_flags_info)
-         bwfs[index].flags = binding_flags_info->pBindingFlags[index];
-      else
-         bwfs[index].flags = 0;
-   }
-
-   qsort(bwfs, count, sizeof(struct binding_with_flags), binding_compare);
-
-   for (index = 0; index < count; index++) {
-      memcpy(&(*sorted_bindings)[index], &bwfs[index].binding,
-             sizeof(VkDescriptorSetLayoutBinding));
-      if (binding_flags_info)
-         (*sorted_binding_flags)[index] = bwfs[index].flags;
-   }
-
-   free(bwfs);
- 
-   return VK_SUCCESS;
+   return vk_create_sorted_bindings_alloc(bindings, count, sorted_bindings,
+                                         binding_flags_info, sorted_binding_flags,
+                                         vk_default_allocator());
 }
 
 /*
