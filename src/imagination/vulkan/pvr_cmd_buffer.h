@@ -63,7 +63,7 @@ struct pvr_transfer_cmd_surface {
    uint32_t sample_count;
 
    /* Lossless TFBC compressed. */
-   bool fbc;
+   enum pvr_fbc_layout fbc;
 };
 
 struct pvr_rect_mapping {

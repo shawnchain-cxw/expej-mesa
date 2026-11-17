@@ -267,6 +267,9 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
              vk_format_is_compressed(info->format))
             word1.tpu_image_state_v2_compression_mode =
                ROGUE_TEXSTATE_COMPRESSION_MODE_TPU;
+         if (info->fbc == PVR_FBC_16X4)
+            word1.tpu_image_state_v2_compression_mode =
+               ROGUE_TEXSTATE_COMPRESSION_MODE_FB_DIRECT_16X4;
       }
    } else {
       pvr_csb_pack (&state->words[1], TEXSTATE_IMAGE_WORD1, word1) {
@@ -312,8 +315,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
              vk_format_is_compressed(info->format))
             word1.tpu_image_state_v2_compression_mode =
                ROGUE_TEXSTATE_COMPRESSION_MODE_TPU;
-         if (PVR_HAS_FEATURE(dev_info, tpu_image_state_v2) &&
-             (info->flags & PVR_TEXFLAGS_FBC))
+         if (info->fbc == PVR_FBC_8X8)
             word1.tpu_image_state_v2_compression_mode =
                ROGUE_TEXSTATE_COMPRESSION_MODE_FB_DIRECT_8X8;
       }

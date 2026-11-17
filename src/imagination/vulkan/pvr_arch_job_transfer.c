@@ -1689,8 +1689,7 @@ static inline VkResult pvr_image_state_set_codegen_defaults(
    }
 
    info.tex_state_type = PVR_TEXTURE_STATE_SAMPLE;
-   if (surface->fbc)
-      info.flags |= PVR_TEXFLAGS_FBC;
+   info.fbc = surface->fbc;
 
    if (dst_vk_format == VK_FORMAT_A8_UNORM) {
       /* Route source alpha to the only channel the transfer program keeps. */
@@ -5961,7 +5960,7 @@ static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
                                                 signal_sync);
 }
 
-/* A TFBC destination is stored in whole 8x8 blocks and the PBE zeroes the
+/* A TFBC destination is stored in whole blocks and the PBE zeroes the
  * pixels outside its clip. For a rect that doesn't cover whole blocks, widen
  * the clip to blocks and use the clip blit, whose background loads the
  * destination.
@@ -5973,11 +5972,13 @@ static bool pvr_fbc_widen_scissor(const struct pvr_transfer_cmd *transfer_cmd,
       return false;
 
    const VkRect2D *rect = &transfer_cmd->scissor;
-   const uint32_t x0 = rect->offset.x & ~7;
-   const uint32_t y0 = rect->offset.y & ~7;
-   const uint32_t x1 = MIN2(ALIGN_POT(rect->offset.x + rect->extent.width, 8),
+   const uint32_t block_w = pvr_fbc_block_width(transfer_cmd->dst.fbc);
+   const uint32_t block_h = pvr_fbc_block_height(transfer_cmd->dst.fbc);
+   const uint32_t x0 = rect->offset.x & ~(block_w - 1);
+   const uint32_t y0 = rect->offset.y & ~(block_h - 1);
+   const uint32_t x1 = MIN2(ALIGN_POT(rect->offset.x + rect->extent.width, block_w),
                             transfer_cmd->dst.width);
-   const uint32_t y1 = MIN2(ALIGN_POT(rect->offset.y + rect->extent.height, 8),
+   const uint32_t y1 = MIN2(ALIGN_POT(rect->offset.y + rect->extent.height, block_h),
                             transfer_cmd->dst.height);
 
    if (x0 == rect->offset.x && y0 == rect->offset.y &&

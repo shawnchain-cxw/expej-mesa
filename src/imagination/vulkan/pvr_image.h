@@ -65,12 +65,12 @@ struct pvr_image {
 
    enum pvr_memlayout memlayout;
 
-   /* Lossless TFBC frame buffer compression (direct addressing, 8x8). The
-    * hardware keeps an 8-byte header per 8x8 block just below the data
+   /* Lossless TFBC frame buffer compression with direct addressing. The
+    * hardware keeps an 8-byte header per 64-pixel block just below the data
     * address, growing down, so the first fbc_header_size bytes of the image
     * hold headers and dev_addr points past them.
     */
-   bool fbc;
+   enum pvr_fbc_layout fbc;
    VkDeviceSize fbc_header_size;
 
    VkDeviceSize alignment;
@@ -143,6 +143,22 @@ pvr_plane_from_aspect_const(const struct pvr_image *image,
    }
 }
 
+/* PowerVR DRM ABI: one plane, leading header, lossless V13 direct 16x4. */
+#define PVR_FORMAT_MOD_FBCDC_16X4_V13 UINT64_C(0x920000000000001c)
+
+#define PVR_FBC_MODIFIER_USAGE (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | \
+                                VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | \
+                                VK_IMAGE_USAGE_SAMPLED_BIT | \
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | \
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+
+#define PVR_FBC_MODIFIER_FLAGS (VK_IMAGE_CREATE_ALIAS_BIT | \
+                                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | \
+                                VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
+
+bool pvr_fbc_modifier_supported(const struct pvr_device_info *dev_info,
+                                VkFormat format);
+
 /* Formats that may be TFBC compressed (see pvr_image_init()). */
 static inline bool pvr_image_format_may_fbc(VkFormat format)
 {
@@ -190,7 +206,7 @@ void pvr_get_image_subresource_layout(const struct pvr_image *image,
                                       const VkImageSubresource *subresource,
                                       VkSubresourceLayout *layout);
 
-void pvr_image_init(struct pvr_device *device,
+VkResult pvr_image_init(struct pvr_device *device,
                     const VkImageCreateInfo *pCreateInfo,
                     struct pvr_image *image);
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);

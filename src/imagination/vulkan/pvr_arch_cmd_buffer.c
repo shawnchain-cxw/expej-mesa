@@ -1250,17 +1250,19 @@ static void pvr_setup_pbe_state(
 
 #undef PVR_DEC_IF_NOT_ZERO
 
-   /* TFBC stores whole 8x8 blocks and zeroes the pixels outside the clip, so
+   /* TFBC stores whole blocks and zeroes the pixels outside the clip, so
     * clip to whole blocks: pvr_render_needs_fbc_load() has loaded the pixels
     * around a partial render area into the tile buffer.
     */
    if (surface_params.fbc && !down_scale) {
-      render_params.min_x_clip &= ~7u;
-      render_params.min_y_clip &= ~7u;
+      const uint32_t x_mask = pvr_fbc_block_width(surface_params.fbc) - 1;
+      const uint32_t y_mask = pvr_fbc_block_height(surface_params.fbc) - 1;
+      render_params.min_x_clip &= ~x_mask;
+      render_params.min_y_clip &= ~y_mask;
       render_params.max_x_clip =
-         MIN2(render_params.max_x_clip | 7u, iview->vk.extent.width - 1);
+         MIN2(render_params.max_x_clip | x_mask, iview->vk.extent.width - 1);
       render_params.max_y_clip =
-         MIN2(render_params.max_y_clip | 7u, iview->vk.extent.height - 1);
+         MIN2(render_params.max_y_clip | y_mask, iview->vk.extent.height - 1);
    }
    render_params.slice = iview->vk.storage.z_slice_offset;
 
@@ -4709,7 +4711,7 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
       attachment->store_op = attachment_info->storeOp;
       attachment->resolve_mode = attachment_info->resolveMode;
 
-      /* A TFBC image's PBE store writes whole 8x8 blocks, so with a partial
+      /* A TFBC image's PBE store writes whole blocks, so with a partial
        * render area the pixels around it must be loaded, whatever the loadOp
        * (see pvr_render_needs_fbc_load()).
        */

@@ -73,6 +73,22 @@ enum pvr_memlayout {
    PVR_MEMLAYOUT_3DTWIDDLED,
 };
 
+enum pvr_fbc_layout {
+   PVR_FBC_NONE,
+   PVR_FBC_8X8,
+   PVR_FBC_16X4,
+};
+
+static inline uint32_t pvr_fbc_block_width(enum pvr_fbc_layout layout)
+{
+   return layout == PVR_FBC_16X4 ? 16 : 8;
+}
+
+static inline uint32_t pvr_fbc_block_height(enum pvr_fbc_layout layout)
+{
+   return 64 / pvr_fbc_block_width(layout);
+}
+
 enum pvr_texture_state {
    PVR_TEXTURE_STATE_SAMPLE,
    PVR_TEXTURE_STATE_STORAGE,

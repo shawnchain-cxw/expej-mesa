@@ -66,8 +66,6 @@ static void pvr_image_init_memlayout(struct pvr_image *image)
       image->memlayout = PVR_MEMLAYOUT_LINEAR;
       break;
    case VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT:
-      /* Support only LINEAR now */
-      assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
       image->memlayout = PVR_MEMLAYOUT_LINEAR;
       break;
    }
@@ -97,6 +95,8 @@ static void pvr_image_plane_init_physical_extent(
       plane->physical_extent = image->vk.extent;
 
       /* Align the image for being rendered to (written by the PBE). */
+      if (image->fbc == PVR_FBC_16X4)
+         pbe_stride_align = MAX2(pbe_stride_align, pvr_fbc_block_width(image->fbc));
       plane->physical_extent.width =
          align(plane->physical_extent.width, pbe_stride_align);
 
@@ -216,48 +216,61 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
 
 static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info);
 
-static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
-                                  unsigned pbe_stride_align,
+static bool pvr_image_view_formats_may_fbc(const VkImageCreateInfo *info);
+
+static VkResult pvr_pick_modifier(const struct pvr_device_info *dev_info,
+                                  const VkImageCreateInfo *info,
+                                  unsigned stride_align,
                                   uint64_t *modifier)
 {
-   const VkImageDrmFormatModifierListCreateInfoEXT *mod_list =
-         vk_find_struct_const(pCreateInfo->pNext,
-                              IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
-
+   const VkImageDrmFormatModifierListCreateInfoEXT *list =
+      vk_find_struct_const(info->pNext, IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
    const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
-      vk_find_struct_const(
-         pCreateInfo->pNext,
-         IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+      vk_find_struct_const(info->pNext, IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+   const bool can_compress =
+      pvr_fbc_modifier_supported(dev_info, info->format) &&
+      info->imageType == VK_IMAGE_TYPE_2D &&
+      info->extent.width % 16 == 0 && info->extent.width % stride_align == 0 &&
+      info->extent.height % 4 == 0 &&
+      info->samples == VK_SAMPLE_COUNT_1_BIT &&
+      info->mipLevels == 1 && info->arrayLayers == 1 &&
+      !(info->usage & ~PVR_FBC_MODIFIER_USAGE) &&
+      !(info->flags & ~PVR_FBC_MODIFIER_FLAGS) &&
+      pvr_image_view_formats_may_fbc(info);
 
-   /* Only support LINEAR now */
    *modifier = DRM_FORMAT_MOD_INVALID;
-
-   if (mod_list)
-      for (unsigned i = 0; i < mod_list->drmFormatModifierCount; i++)
-         if (mod_list->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_LINEAR)
-            *modifier = DRM_FORMAT_MOD_LINEAR;
-
-   if (explicit_mod) {
-      const uint32_t bpp = vk_format_get_blocksize(pCreateInfo->format);
-      assert(explicit_mod->drmFormatModifier == DRM_FORMAT_MOD_LINEAR &&
-             explicit_mod->drmFormatModifierPlaneCount == 1);
-      *modifier = explicit_mod->drmFormatModifier;
-
-      if (explicit_mod->pPlaneLayouts[0].offset != 0)
-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
-
-      if (explicit_mod->pPlaneLayouts[0].rowPitch %
-          (bpp * pbe_stride_align) != 0) {
-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
-      }
-
-      if (explicit_mod->pPlaneLayouts[0].rowPitch <
-          pCreateInfo->extent.width * bpp) {
-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+   if (list) {
+      for (uint32_t i = 0; i < list->drmFormatModifierCount; i++) {
+         const uint64_t candidate = list->pDrmFormatModifiers[i];
+         if (candidate == PVR_FORMAT_MOD_FBCDC_16X4_V13 && can_compress) {
+            *modifier = candidate;
+            break;
+         }
+         if (candidate == DRM_FORMAT_MOD_LINEAR)
+            *modifier = candidate;
       }
    }
 
-   return VK_SUCCESS;
+   if (explicit_mod) {
+      const VkSubresourceLayout *plane = explicit_mod->pPlaneLayouts;
+      const uint64_t candidate = explicit_mod->drmFormatModifier;
+      const bool fbc = candidate == PVR_FORMAT_MOD_FBCDC_16X4_V13;
+      const uint32_t bpp = vk_format_get_blocksize(info->format);
+      const VkDeviceSize pitch = (VkDeviceSize)info->extent.width * bpp;
+
+      if (candidate != DRM_FORMAT_MOD_LINEAR && !(fbc && can_compress))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+      if (explicit_mod->drmFormatModifierPlaneCount != 1 || plane->offset ||
+          plane->rowPitch < pitch || plane->rowPitch % (bpp * stride_align) ||
+          (fbc && plane->rowPitch != pitch))
+         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+
+      *modifier = candidate;
+   }
+
+   return *modifier == DRM_FORMAT_MOD_INVALID ?
+      VK_ERROR_FORMAT_NOT_SUPPORTED : VK_SUCCESS;
 }
 
 VkResult pvr_CreateImage(VkDevice _device,
@@ -279,7 +292,11 @@ VkResult pvr_CreateImage(VkDevice _device,
    if (!image)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   pvr_image_init(device, pCreateInfo, image);
+   VkResult result = pvr_image_init(device, pCreateInfo, image);
+   if (result != VK_SUCCESS) {
+      vk_image_destroy(&device->vk, pAllocator, &image->vk);
+      return vk_error(device, result);
+   }
 
    *pImage = pvr_image_to_handle(image);
 
@@ -336,40 +353,37 @@ bool pvr_device_supports_fbc(const struct pvr_device_info *dev_info)
    return !PVR_IS_DEBUG_SET(NO_FBC) && pvr_device_has_fbc(dev_info);
 }
 
-void pvr_image_init(struct pvr_device *device,
+bool pvr_fbc_modifier_supported(const struct pvr_device_info *dev_info,
+                                VkFormat format)
+{
+   return pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(36, 56, 104, 183) &&
+          pvr_device_supports_fbc(dev_info) && pvr_image_format_may_fbc(format);
+}
+
+VkResult pvr_image_init(struct pvr_device *device,
                     const VkImageCreateInfo *pCreateInfo,
                     struct pvr_image *image)
 {
-   unsigned pbe_stride_align = get_pbe_stride_align(&device->pdevice->dev_info);
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   const unsigned pbe_stride_align = get_pbe_stride_align(dev_info);
 
    image->plane_count = vk_format_get_plane_count(image->vk.format);
    image->alignment = device->pdevice->ws->page_size;
 
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
-      VkResult res = pvr_pick_modifier(pCreateInfo,
-                                       pbe_stride_align,
-                                       &image->vk.drm_format_mod);
-      if (res != VK_SUCCESS)
-         assert(res == VK_SUCCESS);
-
-      assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
+      VkResult result = pvr_pick_modifier(dev_info, pCreateInfo, pbe_stride_align,
+                                          &image->vk.drm_format_mod);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    pvr_image_init_memlayout(image);
-   pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
-   pvr_image_setup_mip_levels(image);
 
-   /* Lossless TFBC for plain colour targets: the PBE compresses 8x8 blocks in
+   /* Lossless TFBC for plain colour targets: the PBE compresses blocks in
     * place and the TPU decompresses them. Writers other than the PBE (host
     * copies, storage, ...) can't keep the headers in step, hence the usage
     * limit; transfers write through the PBE.
     */
-   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
-   const VkImageUsageFlags fbc_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
-                                       VK_IMAGE_USAGE_SAMPLED_BIT |
-                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    VkImageCreateFlags fbc_flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
    const struct wsi_image_create_info *wsi =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
@@ -378,9 +392,8 @@ void pvr_image_init(struct pvr_device *device,
    if (wsi && wsi->headless_private)
       fbc_flags |= VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
 
-   image->fbc = pvr_device_supports_fbc(dev_info) &&
+   const bool can_compress = pvr_device_supports_fbc(dev_info) &&
                 image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
-                /* Whole 8x8 blocks: each takes a full slot in place. */
                 image->vk.extent.width >= 8 &&
                 image->vk.extent.height >= 8 &&
                 image->vk.image_type == VK_IMAGE_TYPE_2D &&
@@ -391,13 +404,25 @@ void pvr_image_init(struct pvr_device *device,
                 pvr_image_view_formats_may_fbc(pCreateInfo) &&
                 !image->vk.external_handle_types &&
                 (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
-                !(pCreateInfo->usage & ~fbc_usage) &&
+                !(pCreateInfo->usage & ~PVR_FBC_MODIFIER_USAGE) &&
                 pvr_image_format_may_fbc(image->vk.format);
+   if (image->vk.drm_format_mod == PVR_FORMAT_MOD_FBCDC_16X4_V13)
+      image->fbc = PVR_FBC_16X4;
+   else
+      image->fbc = can_compress ? PVR_FBC_8X8 : PVR_FBC_NONE;
+
+   pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
+   pvr_image_setup_mip_levels(image);
+
    if (image->fbc) {
       /* 8 header bytes per 256-byte block of 32bpp data. */
-      image->fbc_header_size = align64(image->total_size / 32, image->alignment);
+      const VkDeviceSize alignment =
+         image->fbc == PVR_FBC_16X4 ? 256 : image->alignment;
+      image->fbc_header_size = align64(image->total_size / 32, alignment);
       image->total_size += image->fbc_header_size;
    }
+
+   return VK_SUCCESS;
 }
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
@@ -505,6 +530,9 @@ void pvr_get_image_subresource_layout(const struct pvr_image *image,
    layout->depthPitch = mip_level->pitch * mip_level->height_pitch;
    layout->arrayPitch = plane->layer_size;
    layout->size = mip_level->size;
+   if (image->fbc == PVR_FBC_16X4 &&
+       subresource->aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
+      layout->size = image->total_size;
 }
 
 void pvr_GetImageSubresourceLayout(VkDevice device,
@@ -535,10 +563,13 @@ void pvr_GetDeviceImageSubresourceLayoutKHR(
    struct pvr_image image = { 0 };
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
-   pvr_image_init(device, pInfo->pCreateInfo, &image);
-   pvr_get_image_subresource_layout(&image, &pInfo->pSubresource->imageSubresource,
-                                    &pLayout->subresourceLayout);
-   pvr_image_fini(device, &image);
+   if (pvr_image_init(device, pInfo->pCreateInfo, &image) == VK_SUCCESS) {
+      pvr_get_image_subresource_layout(&image, &pInfo->pSubresource->imageSubresource,
+                                       &pLayout->subresourceLayout);
+      pvr_image_fini(device, &image);
+   } else {
+      pLayout->subresourceLayout = (VkSubresourceLayout){0};
+   }
    vk_image_finish(&image.vk);
 }
 

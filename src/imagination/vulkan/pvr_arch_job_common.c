@@ -176,7 +176,9 @@ void pvr_arch_pbe_pack_state(
 
       if (surface_params->fbc) {
          reg.compression = ROGUE_PBESTATE_COMPRESSION_ENABLED;
-         reg.compress_size = ROGUE_PBESTATE_COMPRESS_SIZE_BLOCK_8X8;
+         reg.compress_size = surface_params->fbc == PVR_FBC_16X4
+                                ? ROGUE_PBESTATE_COMPRESS_SIZE_BLOCK_16X4
+                                : ROGUE_PBESTATE_COMPRESS_SIZE_BLOCK_8X8;
          reg.comp_indirect_table = false;
       }
       reg.minclip_x = render_params->min_x_clip;

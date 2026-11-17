@@ -34,6 +34,7 @@
 #include "pvr_csb.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
+#include "pvr_image.h"
 #include "pvr_limits.h"
 #include "pvr_formats.h"
 #include "pvr_macros.h"
@@ -473,7 +474,13 @@ static void pvr_get_drm_format_modifier_properties_list(
    const VkFormatFeatureFlags2 linear_features =
       pvr_get_image_format_features2(pdevice, vk_format, VK_IMAGE_TILING_LINEAR);
 
-   /* We support LINEAR only yet */
+   const VkFormatFeatureFlags2 fbc_features =
+      pvr_fbc_modifier_supported(&pdevice->dev_info, vk_format) ?
+         linear_features & ~(VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+                             VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT |
+                             VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                             VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT |
+                             VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT) : 0;
    if (!linear_features) {
       p->drmFormatModifierCount = 0;
       return;
@@ -491,6 +498,13 @@ static void pvr_get_drm_format_modifier_properties_list(
          mp->drmFormatModifierTilingFeatures =
             vk_format_features2_to_features(linear_features);
       }
+      if (fbc_features) {
+         vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT, &out, mp) {
+            mp->drmFormatModifier = PVR_FORMAT_MOD_FBCDC_16X4_V13;
+            mp->drmFormatModifierPlaneCount = 1;
+            mp->drmFormatModifierTilingFeatures = vk_format_features2_to_features(fbc_features);
+         }
+      }
       break;
    }
 
@@ -504,6 +518,13 @@ static void pvr_get_drm_format_modifier_properties_list(
          mp->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
          mp->drmFormatModifierPlaneCount = 1;
          mp->drmFormatModifierTilingFeatures = linear_features;
+      }
+      if (fbc_features) {
+         vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT, &out, mp) {
+            mp->drmFormatModifier = PVR_FORMAT_MOD_FBCDC_16X4_V13;
+            mp->drmFormatModifierPlaneCount = 1;
+            mp->drmFormatModifierTilingFeatures = fbc_features;
+         }
       }
       break;
    }
@@ -600,6 +621,7 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
    VkImageUsageFlags usage =
       info->usage | (stencil_usage_info ? stencil_usage_info->stencilUsage : 0);
    VkImageTiling tiling = info->tiling;
+   bool fbc_modifier = false;
    VkResult result;
 
    if (!pvr_format) {
@@ -620,6 +642,14 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       if (drm_format_mod_info &&
           drm_format_mod_info->drmFormatModifier == DRM_FORMAT_MOD_LINEAR) {
          tiling = VK_IMAGE_TILING_LINEAR;
+      } else if (drm_format_mod_info &&
+                 drm_format_mod_info->drmFormatModifier == PVR_FORMAT_MOD_FBCDC_16X4_V13 &&
+                 pvr_fbc_modifier_supported(&pdevice->dev_info, info->format) &&
+                 info->type == VK_IMAGE_TYPE_2D &&
+                 !(usage & ~PVR_FBC_MODIFIER_USAGE) &&
+                 !(info->flags & ~PVR_FBC_MODIFIER_FLAGS)) {
+         tiling = VK_IMAGE_TILING_LINEAR;
+         fbc_modifier = true;
       } else {
          result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
          goto err_unsupported_format;
@@ -756,6 +786,10 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
     */
    if (tiling == VK_IMAGE_TILING_LINEAR) {
       pImageFormatProperties->maxMipLevels = 1;
+      if (fbc_modifier) {
+         pImageFormatProperties->maxArrayLayers = 1;
+         pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      }
    } else {
       const uint32_t max_size = MAX3(pImageFormatProperties->maxExtent.width,
                                      pImageFormatProperties->maxExtent.height,

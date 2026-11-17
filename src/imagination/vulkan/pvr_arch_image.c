@@ -117,7 +117,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.stride = plane->physical_extent.width;
    info.tex_state_type = PVR_TEXTURE_STATE_SAMPLE;
    info.mem_layout = image->memlayout;
-   info.flags = image->fbc ? PVR_TEXFLAGS_FBC : 0;
+   info.fbc = image->fbc;
    info.sample_count = image->vk.samples;
    info.addr = image->dev_addr;
 
