@@ -515,42 +515,6 @@ static inline bool pco_opt_fwd_prop(pco_shader *shader)
 }
 
 /**
- * \brief Tries to propagate a comp instruction referencing hw registers.
- *
- * \param[in] src Source to match for replacement.
- * \param[in] repl Replacement hw register reference.
- * \param[in] from Instruction to try and propagate from.
- * \return True if propagation was successful.
- */
-static inline bool try_prop_hw_comp(pco_ref src, pco_ref repl, pco_instr *from)
-{
-   bool progress = false;
-
-   pco_foreach_instr_in_func_from (instr, from) {
-      pco_foreach_instr_src_ssa (psrc, instr) {
-         if (psrc->val != src.val)
-            continue;
-
-         /* Propagate the source. */
-         pco_ref _repl = repl;
-         if (psrc->flr)
-            _repl = pco_ref_flr(_repl);
-         else if (psrc->abs)
-            _repl = pco_ref_abs(_repl);
-
-         _repl.neg ^= psrc->neg;
-
-         /* TODO: types? */
-         *psrc = _repl;
-
-         progress = true;
-      }
-   }
-
-   return progress;
-}
-
-/**
  * \brief Pass to propagate comp instructions referencing hw registers.
  *
  * \param[in,out] shader PCO shader.
@@ -560,7 +524,26 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
 {
    bool progress = false;
    pco_foreach_func_in_shader (func, shader) {
+      pco_ref *replacements = rzalloc_array(NULL, pco_ref, func->next_ssa);
+      if (!replacements)
+         continue;
+
       pco_foreach_instr_in_func_safe (instr, func) {
+         pco_foreach_instr_src_ssa (src, instr) {
+            pco_ref replacement = replacements[src->val];
+            if (pco_ref_is_null(replacement))
+               continue;
+
+            if (src->flr)
+               replacement = pco_ref_flr(replacement);
+            else if (src->abs)
+               replacement = pco_ref_abs(replacement);
+
+            replacement.neg ^= src->neg;
+            *src = replacement;
+            progress = true;
+         }
+
          if (instr->op != PCO_OP_COMP)
             continue;
 
@@ -578,10 +561,12 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
          repl = pco_ref_chans(repl, 1);
          repl = pco_ref_offset(repl, offset);
 
-         progress |= try_prop_hw_comp(dest, repl, instr);
+         replacements[dest.val] = repl;
 
          pco_instr_delete(instr);
       }
+
+      ralloc_free(replacements);
    }
 
    return progress;
@@ -1344,6 +1329,28 @@ bool pco_shrink_vecs(pco_shader *shader)
       debug_get_bool_option("PCO_SHRINK_COLLATED_VECS", true);
 
    pco_foreach_func_in_shader (func, shader) {
+      unsigned *used_chans = rzalloc_array(NULL, unsigned, func->next_ssa);
+      unsigned *shrunk_chans = rzalloc_array(NULL, unsigned, func->next_ssa);
+      if (!used_chans || !shrunk_chans) {
+         ralloc_free(used_chans);
+         ralloc_free(shrunk_chans);
+         continue;
+      }
+
+      /* Collect uses before changing any vector so earlier producers still
+       * account for the original operands of later vectors.
+       */
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (src, instr) {
+            unsigned count = pco_ref_get_chans(*src);
+            if (instr->op == PCO_OP_COMP)
+               count = pco_ref_get_imm(instr->src[1]) +
+                       pco_ref_get_chans(instr->dest[0]);
+
+            used_chans[src->val] = MAX2(used_chans[src->val], count);
+         }
+      }
+
       pco_foreach_instr_in_func (vec, func) {
          if (vec->op != PCO_OP_VEC)
             continue;
@@ -1352,32 +1359,8 @@ bool pco_shrink_vecs(pco_shader *shader)
             continue;
 
          pco_ref *pdest = &vec->dest[0];
-         unsigned chans_used = 0;
+         unsigned chans_used = MAX2(used_chans[pdest->val], 1);
          unsigned chans = pco_ref_get_chans(*pdest);
-         pco_foreach_instr_in_func_from (instr, vec) {
-            if (instr->op == PCO_OP_COMP) {
-               pco_ref src = instr->src[0];
-               if (!pco_ref_is_ssa(src))
-                  continue;
-
-               if (src.val != pdest->val)
-                  continue;
-
-               unsigned offset = pco_ref_get_imm(instr->src[1]);
-               unsigned count = pco_ref_get_chans(instr->dest[0]);
-               chans_used = MAX2(chans_used, offset + count - 1);
-
-               continue;
-            }
-
-            pco_foreach_instr_src_ssa (psrc, instr) {
-               if (psrc->val == pdest->val) {
-                  chans_used = MAX2(chans_used, pco_ref_get_chans(*psrc) - 1);
-               }
-            }
-         }
-
-         ++chans_used;
          assert(chans_used <= chans);
 
          /* Whole vec used, skip. */
@@ -1401,22 +1384,25 @@ bool pco_shrink_vecs(pco_shader *shader)
          /* Update the vec. */
          vec->num_srcs = num_srcs;
          *pdest = pco_ref_chans(*pdest, kept_chans);
-
-         /* COMP reads only its result range, but its source reference can
-          * still carry the old vector width. Keep that metadata in bounds.
-          */
-         pco_foreach_instr_in_func_from (instr, vec) {
-            if (instr->op != PCO_OP_COMP)
-               continue;
-
-            pco_ref *psrc = &instr->src[0];
-            if (pco_ref_is_ssa(*psrc) && psrc->val == pdest->val &&
-                pco_ref_get_chans(*psrc) > kept_chans)
-               *psrc = pco_ref_chans(*psrc, kept_chans);
-         }
-
+         shrunk_chans[pdest->val] = kept_chans;
          progress = true;
       }
+
+      /* COMP reads only its result range but may still carry the old source
+       * vector width in its reference.
+       */
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op != PCO_OP_COMP || !pco_ref_is_ssa(instr->src[0]))
+            continue;
+
+         pco_ref *src = &instr->src[0];
+         unsigned count = shrunk_chans[src->val];
+         if (count && count < pco_ref_get_chans(*src))
+            *src = pco_ref_chans(*src, count);
+      }
+
+      ralloc_free(shrunk_chans);
+      ralloc_free(used_chans);
    }
 
    return progress;
