@@ -464,7 +464,7 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    if (bit_size == 32 && ((align_mul | align_offset) & 3))
       return false;
 
-   if (!nir_num_components_valid(num_components))
+   if (num_components > 4 || !nir_num_components_valid(num_components))
       return false;
 
    return true;
