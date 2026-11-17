@@ -71,7 +71,6 @@ static const nir_shader_compiler_options nir_options = {
    .lower_fsqrt = true,
    .lower_ftrunc = true,
    .lower_iadd_sat = true,
-   .lower_ifind_msb = true,
    .lower_layer_fs_input_to_sysval = true,
    .lower_mul_2x32_64 = true,
    .compact_arrays = true,

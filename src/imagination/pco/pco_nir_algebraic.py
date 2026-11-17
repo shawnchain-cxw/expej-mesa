@@ -1,5 +1,6 @@
 # Copyright © 2025 Imagination Technologies Ltd.
 # SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Shawn Chain (Expej modifications)
 
 import argparse
 import sys
@@ -31,6 +32,12 @@ def lowered_fround_even(src):
    return res
 
 lower_algebraic.append((('fround_even', a), lowered_fround_even(a)))
+
+# For negative operands, find the highest zero bit of the original value.
+# Form the complement with a sign mask so no signed conditional select is needed.
+lower_algebraic.append((('ifind_msb', 'a@32'),
+                        ('ufind_msb', ('ixor', a, ('ishr', a, 31)))))
+
 
 lower_insert_extract = [
    (('insert_u8', 'a@32', b), ('bitfield_insert', 0, a, ('imul', b, 8), 8)),
