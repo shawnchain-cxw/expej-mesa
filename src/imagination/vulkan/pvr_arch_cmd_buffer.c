@@ -5315,6 +5315,22 @@ static inline uint64_t pvr_render_pass_info_get_scratch_buffer_size(
       info->rstate->height);
 }
 
+void PVR_PER_ARCH(CmdSetRenderingAttachmentLocations)(
+   VkCommandBuffer commandBuffer,
+   UNUSED const VkRenderingAttachmentLocationInfo *pLocationInfo)
+{
+   /* Valid draws use a pipeline with the corresponding locations. Output
+    * locations are mapped in that pipeline's fragment shader.
+    */
+}
+
+void PVR_PER_ARCH(CmdSetRenderingInputAttachmentIndices)(
+   VkCommandBuffer commandBuffer,
+   UNUSED const VkRenderingInputAttachmentIndexInfo *pInputAttachmentIndexInfo)
+{
+   /* The bound pipeline carries the same map for on-chip input loads. */
+}
+
 void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                      const VkRenderingInfo *pRenderingInfo)
 {
@@ -5365,6 +5381,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    state->render_pass_info.suspend = suspend;
    state->render_pass_info.resume = resume;
    state->render_pass_info.current_hw_subpass = -1;
+   state->render_pass_info.isp_userpass = 0;
+   state->dirty.isp_userpass = true;
 
    if (dr_info->hw_render.tile_buffers_count) {
       result = pvr_device_tile_buffer_ensure_cap(
@@ -10661,7 +10679,8 @@ static bool pvr_is_stencil_store_load_needed(
    const struct pvr_image_view *attachment;
    uint32_t hw_render_idx;
 
-   if (!pass)
+   if (!pass || !state->current_sub_cmd ||
+       state->current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS)
       return false;
 
    hw_render_idx = state->current_sub_cmd->gfx.hw_render_idx;
@@ -10852,13 +10871,25 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
       case PVR_PIPELINE_STAGE_FRAG_BIT:
          is_barrier_needed = false;
 
-         if (!render_pass)
+         if (!render_pass && !state->render_pass_info.dr_info)
             break;
 
          assert(current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
 
-         /* Flush all fragment work up to this point. */
-         pvr_insert_transparent_obj(cmd_buffer, &current_sub_cmd->gfx);
+         if (state->render_pass_info.dr_info) {
+            /* Separate local-read draws from producers in the tile schedule.
+             * Flush before wrapping the finite ISP user-pass field.
+             */
+            struct pvr_render_pass_info *info = &state->render_pass_info;
+            if (info->isp_userpass == ROGUE_CR_ISP_CTL_UPASS_START_SIZE_MAX)
+               pvr_insert_transparent_obj(cmd_buffer, &current_sub_cmd->gfx);
+            info->isp_userpass =
+               (info->isp_userpass + 1) & ROGUE_CR_ISP_CTL_UPASS_START_SIZE_MAX;
+            state->dirty.isp_userpass = true;
+         } else {
+            /* Flush all fragment work up to this point. */
+            pvr_insert_transparent_obj(cmd_buffer, &current_sub_cmd->gfx);
+         }
          break;
 
       case PVR_PIPELINE_STAGE_COMPUTE_BIT:
@@ -10908,6 +10939,22 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
 
    if (is_stencil_store_load_needed) {
       assert(render_pass);
+      if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+         /* The primary owns the render state and performs the store/reload
+          * when executing the recorded graphics sub-commands.
+          */
+         state->current_sub_cmd->gfx.barrier_store = true;
+         result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+         if (result != VK_SUCCESS)
+            return;
+
+         result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer,
+                                                    PVR_SUB_CMD_TYPE_GRAPHICS);
+         if (result == VK_SUCCESS)
+            state->current_sub_cmd->gfx.barrier_load = true;
+         return;
+      }
+
       result = pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
                                                             src_stage_mask,
                                                             dst_stage_mask);

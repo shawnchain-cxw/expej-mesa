@@ -1122,6 +1122,64 @@ static bool pvr_can_omit_default_point_size(
    }
 }
 
+static void
+pvr_remap_dynamic_rendering_outputs(nir_shader *nir,
+                                     const VkRenderingAttachmentLocationInfo *locations)
+{
+   if (!locations || !locations->pColorAttachmentLocations)
+      return;
+
+   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+            nir_var_shader_out, UINT32_MAX);
+   NIR_PASS(_, nir, nir_lower_io_array_vars_to_elements_no_indirects, true);
+
+   nir_foreach_shader_out_variable(var, nir) {
+      if (var->data.location < FRAG_RESULT_DATA0)
+         continue;
+
+      const unsigned location = var->data.location - FRAG_RESULT_DATA0;
+      unsigned attachment = 0;
+      for (; attachment < locations->colorAttachmentCount; attachment++) {
+         if (locations->pColorAttachmentLocations[attachment] == location)
+            break;
+      }
+      if (attachment < locations->colorAttachmentCount) {
+         var->data.location = FRAG_RESULT_DATA0 + attachment;
+      } else {
+         var->data.mode = nir_var_shader_temp;
+         var->data.location = -1;
+      }
+   }
+
+   nir_fixup_deref_modes(nir);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
+static void
+pvr_remap_dynamic_rendering_inputs(nir_shader *nir,
+                                    const VkRenderingInputAttachmentIndexInfo *indices)
+{
+   if (!indices || !indices->pColorAttachmentInputIndices)
+      return;
+
+   nir_foreach_variable_with_modes(var, nir, nir_var_image) {
+      const struct glsl_type *type = glsl_without_array(var->type);
+      if (!glsl_type_is_image(type))
+         continue;
+      const enum glsl_sampler_dim dim = glsl_get_sampler_dim(type);
+      if (dim != GLSL_SAMPLER_DIM_SUBPASS && dim != GLSL_SAMPLER_DIM_SUBPASS_MS)
+         continue;
+
+      unsigned attachment = 0;
+      for (; attachment < indices->colorAttachmentCount; attachment++) {
+         if (indices->pColorAttachmentInputIndices[attachment] == var->data.index)
+            break;
+      }
+      var->data.index = attachment < indices->colorAttachmentCount ?
+                           attachment : PVR_MAX_COLOR_ATTACHMENTS;
+   }
+}
+
 /* Compiles and uploads shaders and PDS programs. */
 static VkResult pvr_compute_pipeline_compile(
    struct pvr_device *const device,
@@ -3476,6 +3534,15 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
             vertex->info.outputs_written |= VARYING_BIT_POS;
          }
       }
+      if (stage == MESA_SHADER_FRAGMENT && !pCreateInfo->renderPass) {
+         pvr_remap_dynamic_rendering_outputs(
+            nir_shaders[stage],
+            vk_find_struct_const(pCreateInfo->pNext, RENDERING_ATTACHMENT_LOCATION_INFO));
+         pvr_remap_dynamic_rendering_inputs(
+            nir_shaders[stage],
+            vk_find_struct_const(pCreateInfo->pNext, RENDERING_INPUT_ATTACHMENT_INDEX_INFO));
+      }
+
       pco_preprocess_nir(pco_ctx, nir_shaders[stage]);
    }
 

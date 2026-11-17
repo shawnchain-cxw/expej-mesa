@@ -1185,8 +1185,8 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
                       .component = 0,
                       .dest_type = nir_intrinsic_dest_type(intr),
                       .io_semantics.location = FRAG_RESULT_COLOR,
-                      .io_semantics.num_slots = 1/*,
-                      .io_semantics.fb_fetch_output = true*/);
+                      .io_semantics.num_slots = 1,
+                      .io_semantics.fb_fetch_output = true);
       }
    }
 
