@@ -793,21 +793,31 @@ void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer)
 }
 
 static bool robustness_filter(const nir_intrinsic_instr *intr,
-                              UNUSED const void *data)
+                              const void *data)
 {
+   const pco_common_data *common = data;
    switch (intr->intrinsic) {
    case nir_intrinsic_load_ubo:
    case nir_intrinsic_load_ssbo:
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
-      return true;
+      return common->robust_buffer_access;
 
-   default:
-      break;
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap: {
+      enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+      /* Render-pass input access is constrained by the fragment footprint. */
+      return common->robust_image_access &&
+             dim != GLSL_SAMPLER_DIM_SUBPASS &&
+             dim != GLSL_SAMPLER_DIM_SUBPASS_MS;
    }
 
-   return false;
+   default:
+      return false;
+   }
 }
 
 /* Keep load grouping within a single read-only fragment block. In particular,
@@ -974,8 +984,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL,
             NULL);
 
-   if (data->common.robust_buffer_access)
-      NIR_PASS(_, nir, nir_lower_robust_access, robustness_filter, NULL);
+   if (data->common.robust_buffer_access || data->common.robust_image_access)
+      NIR_PASS(_, nir, nir_lower_robust_access, robustness_filter, &data->common);
 
    if (data->common.null_descriptor) {
       NIR_PASS(_,
@@ -1027,6 +1037,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             &(nir_lower_tex_options){
                .lower_txd_cube_map = true,
                .lower_tg4_offsets = true,
+               .lower_txf_offset = data->common.robust_image_access,
             });
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
 

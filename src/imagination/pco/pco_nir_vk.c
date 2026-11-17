@@ -269,6 +269,7 @@ static nir_def *lower_vk(nir_builder *b, nir_instr *instr, void *cb_data)
       case nir_intrinsic_image_deref_store:
       case nir_intrinsic_image_deref_atomic:
       case nir_intrinsic_image_deref_atomic_swap:
+      case nir_intrinsic_image_deref_samples:
       case nir_intrinsic_image_deref_size:
          return lower_image_derefs(b, intr, data);
 
@@ -314,6 +315,7 @@ static bool is_vk(const nir_instr *instr, UNUSED const void *cb_data)
       case nir_intrinsic_image_deref_store:
       case nir_intrinsic_image_deref_atomic:
       case nir_intrinsic_image_deref_atomic_swap:
+      case nir_intrinsic_image_deref_samples:
       case nir_intrinsic_image_deref_size:
          return true;
 

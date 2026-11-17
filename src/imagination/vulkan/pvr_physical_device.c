@@ -189,6 +189,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_external_memory_dma_buf = true,
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
+      .EXT_image_robustness = true,
       .EXT_inline_uniform_block = true,
       .EXT_index_type_uint8 = false,
       .EXT_line_rasterization = true,
@@ -367,6 +368,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustBufferAccess2 = false,
+      .robustImageAccess = true,
       .robustImageAccess2 = false,
       .nullDescriptor = true,
 
@@ -866,7 +868,9 @@ static bool pvr_physical_device_get_properties(
       /* Vulkan 1.3 / VK_EXT_inline_uniform_block */
       .maxInlineUniformBlockSize = 256,
       .maxPerStageDescriptorInlineUniformBlocks = 4,
+      .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4,
       .maxDescriptorSetInlineUniformBlocks = 4,
+      .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4,
       .maxInlineUniformTotalSize = 1024,
 
       /* PCO implements fixed scalar subgroups. */

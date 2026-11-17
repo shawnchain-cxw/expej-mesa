@@ -2627,6 +2627,7 @@ static void pvr_init_descriptors(pco_data *data,
    const struct pvr_device *device = vk_to_pvr_device(layout->base.device);
    data->common.robust_buffer_access =
       device->vk.enabled_features.robustBufferAccess;
+   data->common.robust_image_access = device->vk.enabled_features.robustImageAccess;
 
    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
 

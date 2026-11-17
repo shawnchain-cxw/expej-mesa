@@ -181,7 +181,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *instr,
    enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
    uint32_t num_coords = nir_image_intrinsic_coord_components(instr);
    bool is_array = nir_intrinsic_image_array(instr);
-   nir_def *coord = instr->src[1].ssa;
+   nir_def *coord = nir_trim_vector(b, instr->src[1].ssa, num_coords);
 
    /* Get image size. imageSize for cubes returns the size of a single face. */
    unsigned size_components = num_coords;

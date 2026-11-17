@@ -471,6 +471,37 @@ static unsigned filtered_sample_components(nir_shader *shader,
    return read && !(read & BITFIELD_BIT(3)) ? 3 : components;
 }
 
+static nir_def *
+fetch_in_bounds(nir_builder *b, nir_tex_instr *tex, nir_def *state, nir_def *meta)
+{
+   nir_def *coords = get_src_def(tex, nir_tex_src_coord);
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+      return nir_ult(b, coords, nir_channel(b, meta, PCO_IMAGE_META_BUFFER_ELEMS));
+
+   nir_def *lod = get_src_def(tex, nir_tex_src_lod);
+   nir_def *valid = nir_imm_true(b);
+   if (lod) {
+      valid = nir_ult(b, lod, usclib_tex_state_levels(b, state));
+      lod = nir_bcsel(b, valid, lod, nir_imm_int(b, 0));
+   } else {
+      lod = nir_imm_int(b, 0);
+   }
+
+   unsigned components = coords->num_components;
+   nir_def *size = usclib_tex_state_size(b, state, nir_imm_int(b, components),
+                                       nir_imm_int(b, tex->sampler_dim),
+                                       nir_imm_bool(b, tex->is_array),
+                                       nir_imm_false(b), lod);
+   size = nir_trim_vector(b, size, components);
+   valid = nir_iand(b, valid, nir_ball(b, nir_ult(b, coords, size)));
+
+   nir_def *sample = get_src_def(tex, nir_tex_src_ms_index);
+   if (sample)
+      valid = nir_iand(b, valid, nir_ult(b, sample, usclib_tex_state_samples(b, state)));
+
+   return valid;
+}
+
 /**
  * \brief Lowers a texture instruction.
  *
@@ -541,6 +572,15 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
 
    if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod)
       return lower_tex_query_basic(b, tex, tex_state, tex_meta, data);
+
+   nir_if *fetch_if = NULL;
+   nir_def *oob = NULL;
+   if (data->common.robust_image_access &&
+       (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms)) {
+      oob = nir_imm_zero(b, tex->def.num_components, tex->def.bit_size);
+      fetch_if = nir_push_if(b, fetch_in_bounds(b, tex, tex_state, tex_meta));
+      data->common.uses.usclib = true;
+   }
 
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
@@ -814,6 +854,11 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
       result = lower_tex_shadow(b, result, comparator, compare_op);
    }
 
+   if (fetch_if) {
+      nir_pop_if(b, fetch_if);
+      result = nir_if_phi(b, result, oob);
+   }
+
    return result;
 }
 
@@ -901,6 +946,14 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
    unsigned desc_set = nir_src_comp_as_uint(intr->src[0], 0);
    unsigned binding = nir_src_comp_as_uint(intr->src[0], 1);
    nir_def *elem = nir_channel(b, intr->src[0].ssa, 2);
+
+   if (intr->intrinsic == nir_intrinsic_image_deref_samples) {
+      nir_def *tex_state = nir_load_tex_state_pco(b, ROGUE_NUM_TEXSTATE_DWORDS,
+                                                elem, .desc_set = desc_set,
+                                                .binding = binding);
+      data->common.uses.usclib = true;
+      return usclib_tex_state_samples(b, tex_state);
+   }
 
    nir_def *lod = NULL;
    switch (intr->intrinsic) {
@@ -1451,6 +1504,7 @@ static bool is_image(const nir_instr *instr, UNUSED const void *cb_data)
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
    case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
       return true;
 
    default:
