@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "pvr_native_nir.h"
+
+#include <math.h>
 #include "pvr_native_render.h"
 #include "pipe/p_state.h"
 
@@ -384,6 +386,57 @@ static bool native_bound_normalized_sample(nir_builder *b, nir_intrinsic_instr *
 
    b->cursor = nir_after_instr(&intr->instr);
    nir_def_rewrite_uses_after(&intr->def, nir_fsat(b, &intr->def));
+   return true;
+}
+
+static bool native_positive_constant(nir_scalar value)
+{
+   if (!nir_scalar_is_const(value))
+      return false;
+   double number = nir_scalar_as_float(value);
+   return isfinite(number) && number > 0.0;
+}
+
+/* A normalized sample has a nonnegative value with an unsigned zero.
+ * A piecewise function with y = k*x around zero, for finite positive k,
+ * already returns +0 there. The outer greater-than-zero guard is redundant.
+ */
+static bool native_fold_sample_zero_guard(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_bcsel || alu->def.num_components != 1 || alu->def.bit_size != 32)
+      return false;
+
+   nir_scalar select = nir_get_scalar(&alu->def, 0);
+   nir_scalar guard = nir_scalar_chase_alu_src(select, 0);
+   nir_scalar curve = nir_scalar_chase_alu_src(select, 1);
+   if (!nir_scalar_is_zero(nir_scalar_chase_alu_src(select, 2)) ||
+       !nir_scalar_is_alu(guard) || nir_scalar_alu_op(guard) != nir_op_flt ||
+       !nir_scalar_is_zero(nir_scalar_chase_alu_src(guard, 0)) ||
+       !nir_scalar_is_alu(curve) || nir_scalar_alu_op(curve) != nir_op_bcsel)
+      return false;
+
+   nir_scalar value = nir_scalar_chase_alu_src(guard, 1);
+   if (!nir_scalar_is_alu(value) || nir_scalar_alu_op(value) != nir_op_fsat)
+      return false;
+   nir_scalar sample = nir_scalar_chase_alu_src(value, 0);
+   if (!nir_scalar_is_intrinsic(sample) || nir_scalar_intrinsic_op(sample) != nir_intrinsic_smp_pco)
+      return false;
+
+   nir_scalar threshold = nir_scalar_chase_alu_src(curve, 0);
+   nir_scalar linear = nir_scalar_chase_alu_src(curve, 1);
+   if (!nir_scalar_is_alu(threshold) || nir_scalar_alu_op(threshold) != nir_op_flt ||
+       !nir_scalar_equal(nir_scalar_chase_alu_src(threshold, 0), value) ||
+       !native_positive_constant(nir_scalar_chase_alu_src(threshold, 1)) ||
+       !nir_scalar_is_alu(linear) || nir_scalar_alu_op(linear) != nir_op_fmul)
+      return false;
+   nir_scalar a = nir_scalar_chase_alu_src(linear, 0);
+   nir_scalar c = nir_scalar_chase_alu_src(linear, 1);
+   if (!((nir_scalar_equal(a, value) && native_positive_constant(c)) ||
+         (nir_scalar_equal(c, value) && native_positive_constant(a))))
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_channel(b, curve.def, curve.comp));
    return true;
 }
 
@@ -2253,6 +2306,9 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                NIR_PASS(progress, frag, nir_opt_copy_prop);
             } while (progress);
          }
+         if (specialization)
+            NIR_PASS(_, frag, nir_shader_alu_pass, native_fold_sample_zero_guard,
+                     nir_metadata_control_flow, NULL);
          NIR_PASS(_, frag, nir_shader_alu_pass, native_drop_sample_saturation,
                   nir_metadata_control_flow, NULL);
       }
