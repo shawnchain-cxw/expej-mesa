@@ -540,7 +540,11 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
       return false;
 
    bool has_depth_feedback = !!state->depth_feedback_src;
-   if (b->shader->info.writes_memory && !has_depth_feedback) {
+   /* EarlyFragmentTests has already used interpolated depth by the time
+    * the shader writes memory. That pass must not emit depth feedback.
+    */
+   if (b->shader->info.writes_memory && !has_depth_feedback &&
+       !b->shader->info.fs.early_fragment_tests) {
       nir_variable *var_pos = nir_get_variable_with_location(b->shader,
                                                              nir_var_shader_in,
                                                              VARYING_SLOT_POS,
