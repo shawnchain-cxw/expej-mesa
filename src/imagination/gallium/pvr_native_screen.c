@@ -125,7 +125,7 @@ enum {
    large_usc_slot_size = 1024 * 1024,
    scissor_offset = render_draws * render_command_stride,
    rt_slot_size = 8 * 1024 * 1024,
-   render_va_size = 208 * 1024 * 1024,
+   render_va_size = 216 * 1024 * 1024,
 };
 
 static_assert(render_usc + usc_cache_offset + usc_cache_slots * shader_slot <= large_usc_offset,
@@ -242,6 +242,7 @@ struct native_render {
    } mrt_eot[PVR_NATIVE_COLOR_ATTACHMENTS + 1][PVR_NATIVE_TILE_BUFFERS + 1];
    uint64_t va, contexts_va, rt_start, rt_sequence;
    unsigned next_slot, slot_count, short_slot_draws;
+   struct native_render_target overlap_target;
 };
 
 struct native_vertex_cache {
@@ -4020,6 +4021,7 @@ static void native_render_fini(struct native_screen *screen)
       pvr_native_render_context_destroy(fd, vm, &render->contexts[i]);
    for (unsigned i = 0; i < ARRAY_SIZE(render->targets); i++)
       pvr_native_rt_destroy(fd, vm, &render->targets[i].rt);
+   pvr_native_rt_destroy(fd, vm, &render->overlap_target.rt);
    pvr_native_free_list_destroy(fd, vm, &render->global);
    for (unsigned i = 0; i < ARRAY_SIZE(render->slots); i++) {
       const struct native_render_slot *slot = &render->slots[i];
@@ -4186,6 +4188,43 @@ static bool native_render_target(struct native_screen *screen, unsigned width, u
    target->last_used = ++render->rt_sequence;
    render->target = target;
    return true;
+}
+
+/* Give sustained private depth batches another pair of tiler data slots.
+ * Each submission still uses its original fragment context and attachment
+ * ordering. Allocate at most one extra dataset per render screen.
+ */
+static struct native_render_target *
+native_overlapping_render_target(struct native_screen *screen, unsigned draws,
+                                 uint32_t dependency)
+{
+   struct native_render *render = &screen->render;
+   struct native_render_target *primary = render->target;
+#ifdef HAVE_POWERVR
+   const struct native_render_batch *batch = &render->batch;
+   if (screen->ro || dependency || !batch->geometry_can_overlap ||
+       batch->external_shader_writes || draws < 96 || primary->samples != 1 ||
+       !batch->depth || batch->depth->shared || !batch->colors[0] ||
+       batch->colors[0]->shared)
+      return primary;
+
+   struct native_render_target *extra = &render->overlap_target;
+   if (!extra->width) {
+      extra->width = primary->width;
+      extra->height = primary->height;
+      uint64_t next = render->rt_start + ARRAY_SIZE(render->targets) * rt_slot_size;
+      uint64_t limit = next + rt_slot_size;
+      if (limit <= render->va + render_va_size)
+         pvr_native_rt_create(screen->fd, screen->vm, &next, limit,
+                              extra->width, extra->height, 1, 32,
+                              &render->global, &extra->rt);
+   }
+
+   if (extra->rt.handle && (primary->index & 2) &&
+       extra->width == primary->width && extra->height == primary->height)
+      return extra;
+#endif
+   return primary;
 }
 
 static void native_free_shader_pair(struct native_shader_pair *pair)
@@ -6204,10 +6243,11 @@ static bool native_submit_draws_locked(struct native_screen *screen)
        previous->priority == priority && batch->geometry_can_overlap &&
        !previous->external_shader_writes)
       dependency = 0;
+   struct native_render_target *target = native_overlapping_render_target(screen, draw_count, dependency);
    ready = ready && native_priority_render_init(screen, priority);
    int ret = ready ? pvr_native_render_submit_after(screen->fd, render->contexts[priority].handle,
-      (struct drm_pvr_hwrt_data_ref){.set_handle = render->target->rt.handle,
-                                   .data_index = render->target->index},
+      (struct drm_pvr_hwrt_data_ref){.set_handle = target->rt.handle,
+                                   .data_index = render->target->index & 1},
       jobs, batch->flags, slot->geometry_sync, slot->fragment_sync,
       dependency, waits, wait_count) : -EIO;
    for (unsigned i = 0; i < wait_count; i++)
@@ -6232,7 +6272,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    slot->large_usc_used = 0;
    /* CPU command storage is reusable after its own fragment fence. */
    render->next_slot = (render->next_slot + 1) % render->slot_count;
-   render->target->index ^= 1;
+   render->target->index = (render->target->index + 1) & 3;
    for (unsigned i = 0; i < ARRAY_SIZE(batch->colors); i++) {
       struct native_resource *color = batch->colors[i];
       if (color) {
