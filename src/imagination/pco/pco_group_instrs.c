@@ -1598,7 +1598,7 @@ static bool check_output_fp_controls(const pco_shader *shader, bool allow_coordi
 
 static bool output_sat_fp_allowed(const pco_shader *shader)
 {
-   return check_output_fp_controls(shader, false);
+   return shader->allows_output_fp_rewrites;
 }
 
 static bool output_sat_temp(pco_ref ref, unsigned chans)
@@ -9977,6 +9977,8 @@ bool pco_group_instrs(pco_shader *shader)
    bool dual_alu = debug_get_bool_option("PCO_DUAL_ALU", true);
 
    assert(!shader->is_grouped);
+   /* Grouping rewrites PCO instructions without changing the source NIR. */
+   shader->allows_output_fp_rewrites = check_output_fp_controls(shader, false);
 
    if (debug_get_bool_option("PCO_SCALAR_TEMP_REUSE", true))
       reuse_scalar_temps(shader);

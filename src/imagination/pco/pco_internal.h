@@ -390,6 +390,7 @@ typedef struct _pco_shader {
    bool is_internal; /** Whether this is an internal shader. */
    bool is_grouped; /** Whether the shader uses igrps. */
    bool is_legalized; /** Whether the shader has been legalized. */
+   bool allows_output_fp_rewrites; /** Immutable NIR controls during grouping. */
 
    struct list_head funcs; /** List of functions. */
    unsigned next_func; /** Next function index. */
