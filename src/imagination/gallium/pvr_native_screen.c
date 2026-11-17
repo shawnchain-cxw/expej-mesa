@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "pvr_native_screen.h"
 
+#include "../expej_version.h"
+
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "util/build_id.h"
@@ -612,9 +614,11 @@ static bool native_owns_resource(const struct pipe_screen *screen, const struct 
    return owner == screen || (owner->get_driver_pipe_screen && owner->get_driver_pipe_screen(owner) == screen);
 }
 
+#define NATIVE_GPU_NAME "PowerVR BXM-4-64"
+
 static const char *native_get_name(struct pipe_screen *screen)
 {
-   return "PowerVR BXM-4-64 (native)";
+   return EXPEJ_GL_RENDERER;
 }
 
 static const char *native_get_vendor(struct pipe_screen *screen)
@@ -10947,7 +10951,7 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    if (build && build_id_length(build) == BUILD_ID_EXPECTED_HASH_LENGTH) {
       char id[2 * BUILD_ID_EXPECTED_HASH_LENGTH + 1];
       _mesa_sha1_format(id, build_id_data(build));
-      screen->disk_cache = disk_cache_create(native_get_name(&screen->base), id, 0);
+      screen->disk_cache = disk_cache_create(NATIVE_GPU_NAME " (native)", id, 0);
       screen->base.get_disk_shader_cache = native_get_disk_shader_cache;
    }
 #endif

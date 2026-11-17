@@ -100,6 +100,7 @@ struct gl_extensions
    GLboolean ARB_query_buffer_object;
    GLboolean ARB_robust_buffer_access_behavior;
    GLboolean ARB_sample_locations;
+   GLboolean ARB_parallel_shader_compile;
    GLboolean ARB_sample_shading;
    GLboolean ARB_seamless_cube_map;
    GLboolean ARB_shader_atomic_counter_ops;
@@ -295,6 +296,7 @@ struct gl_extensions
    GLboolean OES_EGL_image;
    GLboolean OES_draw_texture;
    GLboolean OES_depth_texture_cube_map;
+   GLboolean OES_packed_depth_stencil;
    GLboolean OES_EGL_image_external;
    GLboolean OES_texture_3D;
    GLboolean OES_texture_float;
