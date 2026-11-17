@@ -832,12 +832,9 @@ static bool pvr_physical_device_get_properties(
       .driverName = "Imagination open-source Mesa driver",
       .driverInfo = "Mesa " PACKAGE_VERSION MESA_GIT_SHA1
                     " (" EXPEJ_VULKAN_VERSION ")",
-      .conformanceVersion = {
-         .major = 1,
-         .minor = 3,
-         .subminor = 8,
-         .patch = 4,
-      },
+      .conformanceVersion = pvr_physical_device_supports_vulkan14(pdevice)
+         ? (VkConformanceVersion) { .major = 1, .minor = 4, .subminor = 7, .patch = 0 }
+         : (VkConformanceVersion) { .major = 1, .minor = 3, .subminor = 8, .patch = 4 },
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = false,
