@@ -89,6 +89,16 @@ to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
    case PIPE_FORMAT_B5G6R5_UNORM:
       return PIPE_FORMAT_R8G8B8_UNORM;
 
+   case PIPE_FORMAT_A8_UNORM:
+      if (input) {
+         nir_def *zero = nir_imm_float(b, 0.0);
+         nir_def *alpha = (*input)->num_components == 4
+                            ? nir_channel(b, *input, 3)
+                            : nir_undef(b, 1, 32);
+         *input = nir_vec4(b, zero, zero, zero, alpha);
+      }
+      return PIPE_FORMAT_R8G8B8A8_UNORM;
+
    case PIPE_FORMAT_A4R4G4B4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:

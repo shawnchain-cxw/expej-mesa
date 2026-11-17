@@ -96,10 +96,6 @@ void pvr_arch_init_mrt_desc(VkFormat format, struct usc_mrt_desc *desc)
        */
       pixel_size_in_bits = 0;
    } else {
-      /* TODO: handle IMG_PIXFMT_A8_UNORM
-       *  For alpha only formats alpha is still placed in channel 3, so channels
-       *  0-2 need to be allocated but are left unused
-       */
       pixel_size_in_bits = pvr_get_accum_format_bitsize(format);
    }
 

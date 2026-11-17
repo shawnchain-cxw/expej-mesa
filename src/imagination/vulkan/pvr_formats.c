@@ -61,7 +61,9 @@ uint32_t pvr_get_pbe_accum_format_size_in_bytes(VkFormat vk_format)
 
    /* TODO: Decouple from arch-specific function */
    pbe_accum_format = pvr_rogue_get_pbe_accum_format(vk_format);
-   nr_components = vk_format_get_nr_components(vk_format);
+   /* An alpha-only surface uses the alpha lane of an RGBA tile word. */
+   nr_components = vk_format == VK_FORMAT_A8_UNORM ? 4 :
+                   vk_format_get_nr_components(vk_format);
 
    switch (pbe_accum_format) {
    case PVR_PBE_ACCUM_FORMAT_U8:
@@ -166,6 +168,8 @@ void pvr_get_hw_clear_color(
    /* TODO: Right now we pack all RGBA values. Would we get any benefit in
     * packing just the components required by the format?
     */
+   if (vk_format == VK_FORMAT_A8_UNORM)
+      value = (VkClearColorValue) { .float32 = { 0, 0, 0, value.float32[3] } };
 
    switch (pbe_accum_format) {
    case PVR_PBE_ACCUM_FORMAT_U8:
