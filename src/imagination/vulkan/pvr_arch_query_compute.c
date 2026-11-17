@@ -536,7 +536,8 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
          query_info->copy_query_results.stride;
 
       const_buffer[PVR_QUERY_COPY_DATA_FLAGS] =
-         query_info->copy_query_results.flags;
+         query_info->copy_query_results.flags |
+         (pool->query_type == VK_QUERY_TYPE_TIMESTAMP ? PVR_QUERY_COPY_TIMESTAMP : 0);
 
       const_buffer[PVR_QUERY_COPY_DATA_RESULT_STRIDE] = result_stride;
       const_buffer[PVR_QUERY_COPY_DATA_REPORT_COUNT] = report_count;

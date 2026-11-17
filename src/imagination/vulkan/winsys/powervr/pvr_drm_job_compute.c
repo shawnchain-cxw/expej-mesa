@@ -31,6 +31,7 @@
 
 #include "drm-uapi/pvr_drm.h"
 #include "pvr_drm.h"
+#include "pvr_drm_bo.h"
 #include "pvr_drm_job_common.h"
 #include "pvr_drm_job_compute.h"
 #include "pvr_winsys.h"
@@ -191,6 +192,18 @@ VkResult pvr_drm_winsys_compute_submit(
    struct drm_pvr_ioctl_submit_jobs_args args = {
       .jobs = DRM_PVR_OBJ_ARRAY(1, &job_args),
    };
+
+   uint32_t timestamp_stream[4];
+   if (submit_info->timestamp_result_bo) {
+      assert(drm_ws->base.features.timestamp_buffer);
+      timestamp_stream[0] = to_pvr_drm_winsys_bo(submit_info->timestamp_result_bo)->handle;
+      timestamp_stream[1] = submit_info->timestamp_result_offset;
+      timestamp_stream[2] = to_pvr_drm_winsys_bo(submit_info->timestamp_available_bo)->handle;
+      timestamp_stream[3] = submit_info->timestamp_available_offset;
+      job_args.flags = DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_TIMESTAMP;
+      job_args.cmd_stream = (__u64)timestamp_stream;
+      job_args.cmd_stream_len = sizeof(timestamp_stream);
+   }
 
    if (submit_info->wait) {
       struct vk_sync *sync = submit_info->wait;

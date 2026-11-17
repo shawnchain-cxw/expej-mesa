@@ -38,6 +38,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
+#include "pvr_bo.h"
 #include "pvr_cmd_buffer.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
@@ -49,6 +50,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
+#include "pvr_query.h"
 
 #include "util/macros.h"
 #include "util/u_atomic.h"
@@ -748,6 +750,56 @@ err_free_waits:
    return result;
 }
 
+static VkResult
+pvr_process_event_cmd_timestamp(struct pvr_device *device,
+                                struct pvr_queue *queue,
+                                const struct pvr_sub_cmd_event_timestamp *cmd)
+{
+   const struct pvr_suballoc_bo *values = cmd->pool->result_buffer;
+   const struct pvr_suballoc_bo *available = cmd->pool->availability_buffer;
+   struct pvr_sub_cmd_event_barrier barrier = {
+      .wait_for_stage_mask = cmd->source_stages | PVR_PIPELINE_STAGE_QUERY_BIT,
+      .wait_at_stage_mask = PVR_PIPELINE_STAGE_QUERY_BIT,
+   };
+   VkResult result = pvr_process_event_cmd_barrier(device, queue, &barrier);
+   if (result != VK_SUCCESS)
+      return result;
+
+   for (uint32_t i = 0; i < cmd->count; i++) {
+      const uint64_t index = cmd->query + i;
+      const uint64_t result_offset = values->offset + index * sizeof(uint64_t);
+      const uint64_t avail_offset = available->offset + index * sizeof(uint32_t);
+      if (result_offset > UINT32_MAX || avail_offset > UINT32_MAX)
+         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+      struct vk_sync *signal;
+      result = vk_sync_create(&device->vk, &device->ws->syncobj_type, 0, 0, &signal);
+      if (result != VK_SUCCESS)
+         return result;
+
+      const struct pvr_winsys_compute_submit_info info = {
+         .wait = queue->next_job_wait_sync[PVR_JOB_TYPE_QUERY],
+         .timestamp_result_bo = values->bo->bo,
+         .timestamp_available_bo = available->bo->bo,
+         .timestamp_result_offset = result_offset,
+         .timestamp_available_offset = avail_offset,
+      };
+      result = device->ws->ops->compute_submit(queue->query_ctx->ws_ctx,
+                                               &info, &device->pdevice->dev_info,
+                                               signal);
+      if (result != VK_SUCCESS) {
+         vk_sync_destroy(&device->vk, signal);
+         return result;
+      }
+
+      pvr_update_job_syncs(device, queue, signal, PVR_JOB_TYPE_QUERY);
+   }
+
+   /* Copy/reset query shaders must observe the publication by the KMD. */
+   barrier.wait_for_stage_mask = PVR_PIPELINE_STAGE_QUERY_BIT;
+   return pvr_process_event_cmd_barrier(device, queue, &barrier);
+}
+
 static VkResult pvr_process_event_cmd(struct pvr_device *device,
                                       struct pvr_queue *queue,
                                       struct pvr_sub_cmd_event *sub_cmd)
@@ -761,6 +813,8 @@ static VkResult pvr_process_event_cmd(struct pvr_device *device,
       return pvr_process_event_cmd_wait(device, queue, &sub_cmd->wait);
    case PVR_EVENT_TYPE_BARRIER:
       return pvr_process_event_cmd_barrier(device, queue, &sub_cmd->barrier);
+   case PVR_EVENT_TYPE_TIMESTAMP:
+      return pvr_process_event_cmd_timestamp(device, queue, &sub_cmd->timestamp);
    default:
       UNREACHABLE("Invalid event sub-command type.");
    };

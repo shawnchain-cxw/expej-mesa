@@ -53,6 +53,8 @@ enum pvr_query_copy_data {
    _PVR_QUERY_COPY_DATA_COUNT,
 };
 
+#define PVR_QUERY_COPY_TIMESTAMP (1u << 31)
+
 /** Query reset shader data; shared registers. */
 enum pvr_query_reset_data {
    PVR_QUERY_RESET_DATA_INDEX_COUNT,

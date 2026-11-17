@@ -304,6 +304,12 @@ struct pvr_winsys_compute_submit_info {
    uint8_t fw_stream[100];
    uint32_t fw_stream_len;
 
+   /* A firmware timestamp marker uses these BO ranges in place of CDM. */
+   const struct pvr_winsys_bo *timestamp_result_bo;
+   const struct pvr_winsys_bo *timestamp_available_bo;
+   uint32_t timestamp_result_offset;
+   uint32_t timestamp_available_offset;
+
    struct pvr_winsys_compute_submit_flags {
       bool prevent_all_overlap : 1;
       bool use_single_core : 1;
@@ -468,6 +474,7 @@ struct pvr_winsys {
 
    struct {
       bool supports_threaded_submit : 1;
+      bool timestamp_buffer : 1;
       /* A combined render submission completes geometry before fragment. */
       bool fragment_fence_covers_geometry : 1;
       bool reuse_private_render_syncobjs : 1;

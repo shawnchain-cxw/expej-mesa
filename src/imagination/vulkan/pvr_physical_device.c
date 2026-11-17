@@ -736,8 +736,8 @@ static bool pvr_physical_device_get_properties(
       .sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT, /* Requires shaderStorageImageMultisample */
       .maxSampleMaskWords = 1U,
-      .timestampComputeAndGraphics = false,
-      .timestampPeriod = 0.0f,
+      .timestampComputeAndGraphics = pdevice->ws->features.timestamp_buffer,
+      .timestampPeriod = pdevice->ws->features.timestamp_buffer ? 1.0f : 0.0f,
 
       .maxClipDistances = PVR_MAX_USER_PLANES,
       .maxCullDistances = PVR_MAX_USER_PLANES,
@@ -1303,6 +1303,8 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
    uint32_t *pQueueFamilyPropertyCount,
    VkQueueFamilyProperties2 *pQueueFamilyProperties)
 {
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
+
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2,
                           out,
                           pQueueFamilyProperties,
@@ -1311,6 +1313,8 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
    for (unsigned i = 0; i < ARRAY_SIZE(pvr_queue_families); i++) {
       vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
          p->queueFamilyProperties = pvr_queue_families[i];
+         if (i == 0 && pdevice->ws->features.timestamp_buffer)
+            p->queueFamilyProperties.timestampValidBits = 64;
 
          vk_foreach_struct (ext, p->pNext) {
             switch (ext->sType) {

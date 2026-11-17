@@ -94,6 +94,7 @@ enum pvr_event_type {
    PVR_EVENT_TYPE_RESET,
    PVR_EVENT_TYPE_WAIT,
    PVR_EVENT_TYPE_BARRIER,
+   PVR_EVENT_TYPE_TIMESTAMP,
 };
 
 enum pvr_depth_stencil_usage {

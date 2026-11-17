@@ -10169,6 +10169,23 @@ static VkResult pvr_execute_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 }
 
 static VkResult
+pvr_cmd_buffer_insert_mid_render_event(struct pvr_cmd_buffer *cmd_buffer,
+                                       const struct pvr_sub_cmd_event *event);
+
+static uint32_t pvr_timestamp_query_count(struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   if (!state->current_sub_cmd ||
+       state->current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS)
+      return 1;
+
+   const struct pvr_renderpass_hwsetup_render *render =
+      pvr_arch_pass_info_get_hw_render(&state->render_pass_info,
+                                       state->current_sub_cmd->gfx.hw_render_idx);
+   return MAX2(1, util_bitcount(render->view_mask));
+}
+
+static VkResult
 pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
                                 struct pvr_cmd_buffer *sec_cmd_buffer)
 {
@@ -10215,7 +10232,18 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
                         sec_sub_cmd,
                         &sec_cmd_buffer->sub_cmds,
                         link) {
-      /* Only graphics secondary execution supported within a renderpass. */
+      if (sec_sub_cmd->type == PVR_SUB_CMD_TYPE_EVENT) {
+         struct pvr_sub_cmd_event event = sec_sub_cmd->event;
+         assert(event.type == PVR_EVENT_TYPE_TIMESTAMP);
+         event.timestamp.count = pvr_timestamp_query_count(cmd_buffer);
+         result = pvr_cmd_buffer_insert_mid_render_event(cmd_buffer, &event);
+         if (result != VK_SUCCESS)
+            return result;
+
+         primary_sub_cmd = state->current_sub_cmd;
+         continue;
+      }
+
       assert(sec_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
 
       if (!sec_sub_cmd->gfx.empty_cmd)
@@ -10688,10 +10716,9 @@ static bool pvr_is_stencil_store_load_needed(
    return false;
 }
 
-VkResult
-pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
-                                             uint32_t src_stage_mask,
-                                             uint32_t dst_stage_mask)
+static VkResult
+pvr_cmd_buffer_insert_mid_render_event(struct pvr_cmd_buffer *cmd_buffer,
+                                       const struct pvr_sub_cmd_event *event)
 {
    struct pvr_sub_cmd *prev_sub_cmd = cmd_buffer->state.current_sub_cmd;
    VkResult result;
@@ -10711,13 +10738,7 @@ pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
    if (result != VK_SUCCESS)
       return result;
 
-   cmd_buffer->state.current_sub_cmd->event = (struct pvr_sub_cmd_event){
-      .type = PVR_EVENT_TYPE_BARRIER,
-      .barrier = {
-         .wait_for_stage_mask = src_stage_mask,
-         .wait_at_stage_mask = dst_stage_mask,
-      },
-   };
+   cmd_buffer->state.current_sub_cmd->event = *event;
 
    result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
    if (result != VK_SUCCESS)
@@ -10745,6 +10766,21 @@ pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
    cmd_buffer->state.current_sub_cmd->is_suspend = prev_sub_cmd->is_suspend;
 
    return VK_SUCCESS;
+}
+
+VkResult
+pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
+                                             uint32_t src_stage_mask,
+                                             uint32_t dst_stage_mask)
+{
+   const struct pvr_sub_cmd_event event = {
+      .type = PVR_EVENT_TYPE_BARRIER,
+      .barrier = {
+         .wait_for_stage_mask = src_stage_mask,
+         .wait_at_stage_mask = dst_stage_mask,
+      },
+   };
+   return pvr_cmd_buffer_insert_mid_render_event(cmd_buffer, &event);
 }
 
 void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
@@ -11006,7 +11042,42 @@ void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
                                       VkQueryPool queryPool,
                                       uint32_t query)
 {
-   UNREACHABLE("Timestamp queries are not supported.");
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+   const struct pvr_sub_cmd *current = cmd_buffer->state.current_sub_cmd;
+   const bool in_render = current && current->type == PVR_SUB_CMD_TYPE_GRAPHICS;
+   const bool secondary = cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   VkResult result;
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   const struct pvr_sub_cmd_event event = {
+      .type = PVR_EVENT_TYPE_TIMESTAMP,
+      .timestamp = {
+         .pool = pool,
+         .query = query,
+         .count = in_render && secondary ? 1 : pvr_timestamp_query_count(cmd_buffer),
+         .source_stages = pvr_stage_mask_src(stage),
+      },
+   };
+
+   if (in_render && !secondary) {
+      result = pvr_cmd_buffer_insert_mid_render_event(cmd_buffer, &event);
+      if (result != VK_SUCCESS)
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+      return;
+   }
+
+   result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_EVENT);
+   if (result != VK_SUCCESS)
+      return;
+
+   cmd_buffer->state.current_sub_cmd->event = event;
+   result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return;
+
+   if (in_render)
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
 }
 
 VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)

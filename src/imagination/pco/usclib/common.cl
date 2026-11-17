@@ -118,10 +118,15 @@ cs_query_copy_common(void)
             uint2 dest_addr = nir_umad64_32(r, dest_elem_stride, dest_base_addr.x, dest_base_addr.y);
             uint2 result_addr = nir_umad64_32(r, report_stride, result_base_addr.x, result_base_addr.y);
             uint result = nir_dma_ld_pco(1, result_addr);
+            uint upper = 0;
+            if (is_64bit && (flags & PVR_QUERY_COPY_TIMESTAMP)) {
+               uint2 hi_addr = nir_uadd64_32(result_addr.x, result_addr.y, 4);
+               upper = nir_dma_ld_pco(1, hi_addr);
+            }
 
             /* TODO: for 64/32-bit writes, just prep the 64-bit one and set the burst-length variably. */
             if (is_64bit)
-               nir_dma_st_pco(false, dest_addr, result, 0);
+               nir_dma_st_pco(false, dest_addr, result, upper);
             else
                nir_dma_st_pco(false, dest_addr, result);
          }

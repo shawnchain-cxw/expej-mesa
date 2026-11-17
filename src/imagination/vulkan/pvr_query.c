@@ -52,6 +52,7 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
 {
    switch (pool->query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
+   case VK_QUERY_TYPE_TIMESTAMP:
       return 1u;
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
@@ -118,13 +119,7 @@ static VkResult pvr_xfb_query_pool_setup(struct pvr_device *device,
 static VkResult pvr_query_pool_setup(struct pvr_device *device,
                                      struct pvr_query_pool *pool)
 {
-   /* Vulkan 1.0 supports only occlusion, timestamp, and pipeline statistics
-    * query.
-    * We don't currently support timestamp queries.
-    * VkQueueFamilyProperties->timestampValidBits = 0.
-    * We don't currently support pipeline statistics queries.
-    * VkPhysicalDeviceFeatures->pipelineStatisticsQuery = false.
-    */
+   /* Pipeline statistics queries are unsupported. */
    assert(!device->vk.enabled_features.pipelineStatisticsQuery);
 
    pool->query_report_count = pvr_reports_per_query(pool);
@@ -132,6 +127,17 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
    switch (pool->query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
       return pvr_occlusion_query_pool_setup(device, pool);
+
+   case VK_QUERY_TYPE_TIMESTAMP:
+      if (!device->ws->features.timestamp_buffer)
+         return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+
+      pool->result_elem_stride = sizeof(uint64_t);
+      if (pool->query_count > UINT32_MAX / pool->result_elem_stride)
+         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return pvr_bo_suballoc(&device->suballoc_general,
+                             pool->query_count * pool->result_elem_stride,
+                             sizeof(uint64_t), false, &pool->result_buffer);
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       return pvr_xfb_query_pool_setup(device, pool);
@@ -163,6 +169,7 @@ static inline void pvr_query_pool_cleanup(const struct pvr_query_pool *pool)
       pvr_occlusion_query_pool_cleanup(pool);
       break;
 
+   case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       pvr_xfb_query_pool_cleanup(pool);
       break;
@@ -243,9 +250,8 @@ void pvr_DestroyQueryPool(VkDevice _device,
 static inline bool pvr_query_is_available(const struct pvr_query_pool *pool,
                                           uint32_t query_idx)
 {
-   volatile uint32_t *available =
-      pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
-   return !!available[query_idx];
+   uint32_t *available = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+   return __atomic_load_n(&available[query_idx], __ATOMIC_ACQUIRE) != 0;
 }
 
 #define NSEC_PER_SEC UINT64_C(1000000000)
@@ -389,6 +395,14 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
       case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
          pvr_xfb_query_pool_get_result(device, pool, query_idx, &count);
          break;
+
+      case VK_QUERY_TYPE_TIMESTAMP: {
+         const uint64_t *timestamps =
+            pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+         count = is_available ?
+            timestamps[query_idx] : 0;
+         break;
+      }
 
       default:
          UNREACHABLE("Unsupported query type");

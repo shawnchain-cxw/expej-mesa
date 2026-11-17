@@ -286,6 +286,13 @@ struct pvr_sub_cmd_event {
          /* Stages to wait at. */
          uint32_t wait_at_stage_mask;
       } barrier;
+
+      struct pvr_sub_cmd_event_timestamp {
+         struct pvr_query_pool *pool;
+         uint32_t query;
+         uint32_t count;
+         uint32_t source_stages;
+      } timestamp;
    };
 };
 

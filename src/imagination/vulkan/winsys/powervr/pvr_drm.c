@@ -713,6 +713,12 @@ VkResult pvr_drm_winsys_create(const int render_fd,
 
    drm_ws->bvnc = gpu_info.gpu_id;
 
+   struct drm_pvr_ioctl_dev_query_args timestamp_query = {
+      .type = DRM_PVR_DEV_QUERY_TIMESTAMP_BUFFER,
+   };
+   drm_ws->base.features.timestamp_buffer =
+      drmIoctl(render_fd, DRM_IOCTL_PVR_DEV_QUERY, &timestamp_query) == 0;
+
    result = pvr_ioctl(render_fd,
                       DRM_IOCTL_PVR_CREATE_VM_CONTEXT,
                       &create_vm_context_args,
