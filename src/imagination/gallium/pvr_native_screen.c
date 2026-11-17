@@ -176,7 +176,7 @@ struct native_render_batch {
    uint32_t *tail;
    struct pipe_scissor_state color_writeback, snapshot_damage;
    struct native_damage_regions snapshot_regions;
-   bool snapshot_initializes, snapshot_copy;
+   bool snapshot_initializes, snapshot_copy, defines_opaque_alpha;
    uint32_t scissor[2];
    unsigned scissor_index;
    struct pvr_native_depth_bias depth_bias;
@@ -406,7 +406,7 @@ struct native_resource {
    size_t compression_header;
    struct native_depth_slice depth_zero, *depth_slices;
    struct pipe_scissor_state damage;
-   uint64_t revision;
+   uint64_t revision, opaque_alpha_revision;
    uint32_t clear_color[PVR_NATIVE_COLOR_OUTPUT_DWORDS];
    unsigned write_maps, texture_maps;
    bool pristine_clear, pending_clear, stream_upload, twiddled, depth_texture, scanout_fbc;
@@ -5481,6 +5481,33 @@ static uint32_t native_single_level_filter_mask(const struct native_sampler_bind
    return mask;
 }
 
+static bool native_alpha_without_border(enum pipe_tex_wrap wrap)
+{
+   return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
+          wrap == PIPE_TEX_WRAP_REPEAT || wrap == PIPE_TEX_WRAP_MIRROR_REPEAT;
+}
+
+static bool native_samples_opaque_alpha(const struct pipe_sampler_view *view,
+                                        const struct pipe_sampler_state *sampler)
+{
+   const struct native_resource *res = (const struct native_resource *)view->texture;
+   if (!res->opaque_alpha_revision || res->opaque_alpha_revision != res->revision ||
+       res->texture_maps || res->pending_clear ||
+       view->format != res->base.format || view->swizzle_a != PIPE_SWIZZLE_W ||
+       view->target != PIPE_TEXTURE_2D || view->is_tex2d_from_buf ||
+       view->u.tex.first_level || view->u.tex.last_level ||
+       view->u.tex.first_layer || view->u.tex.last_layer ||
+       !sampler || sampler->compare_mode ||
+       !native_alpha_without_border(sampler->wrap_s) ||
+       !native_alpha_without_border(sampler->wrap_t))
+      return false;
+#ifdef HAVE_POWERVR
+   if (res->shared || res->scanout)
+      return false;
+#endif
+   return true;
+}
+
 static struct native_shader_pair *native_select_shader_pair(struct native_screen *screen,
                                                                   struct native_context *ctx,
                                                                   bool halfz, enum pvr_native_topology topology, bool depth_clamp,
@@ -5500,6 +5527,8 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
       unsigned alpha = native_sampler_swizzle(texture->format, texture->swizzle_a);
       if (alpha == PIPE_SWIZZLE_0 || alpha == PIPE_SWIZZLE_1)
          texture_alpha = alpha == PIPE_SWIZZLE_1;
+      else if (native_samples_opaque_alpha(texture, ctx->fragment_samplers.samplers[0]))
+         texture_alpha = 1;
    }
    const uint32_t single_level_filter = native_single_level_filter_mask(&ctx->fragment_samplers);
    const struct pvr_native_texture_usage lod_crossover = {
@@ -6119,6 +6148,8 @@ static bool native_submit_draws_locked(struct native_screen *screen)
          color->pristine_clear = false;
          color->pending_clear = false;
          color->revision = ++screen->resource_revision;
+         if (!i && batch->defines_opaque_alpha && !batch->external_shader_writes)
+            color->opaque_alpha_revision = color->revision;
          if (track)
             snapshot->storage_revision = color->revision;
          if (batch->snapshot_copy && i == 0)
@@ -7606,6 +7637,118 @@ native_snapshot_draw_damage(const struct native_context *ctx, const struct pipe_
    return true;
 }
 
+/* A masked clear is often expressed as a draw by state trackers. A complete
+ * alpha write to a private texture makes later samples' alpha constant until
+ * its storage revision changes.
+ */
+static bool
+native_draw_defines_opaque_alpha(const struct native_context *ctx,
+                                 const struct native_resource *color,
+                                 const struct pipe_draw_start_count_bias *draw,
+                                 const uint32_t *fragment, unsigned fragment_dwords)
+{
+   const struct pipe_rasterizer_state *rast = ctx->rasterizer;
+   const struct pipe_blend_state *blend = ctx->blend;
+   const struct native_vertex_elements *ve = ctx->elements;
+   if (!blend || blend->rt[0].colormask != PIPE_MASK_A || blend->rt[0].blend_enable ||
+       blend->logicop_enable || blend->alpha_to_coverage || blend->alpha_to_one ||
+       blend->advanced_blend_func || !ctx->vs->info.internal || !ctx->fs->info.internal ||
+       ctx->vs->num_outputs != 1 || ctx->fs->num_outputs != 1 ||
+       ctx->vs->info.writes_memory || ctx->fs->info.writes_memory ||
+       ctx->vs->info.vs.window_space_position || ctx->vs->info.clip_distance_array_size ||
+       ctx->vs->info.cull_distance_array_size || !ctx->has_viewport || !rast || !ve ||
+       rast->cull_face || rast->scissor || rast->poly_smooth || rast->poly_stipple_enable ||
+       rast->clip_plane_enable || rast->conservative_raster_mode ||
+       rast->fill_front != PIPE_POLYGON_MODE_FILL || rast->fill_back != PIPE_POLYGON_MODE_FILL ||
+       (ctx->dsa && ctx->dsa->alpha_enabled) ||
+       color->base.bind != (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) ||
+       color->base.target != PIPE_TEXTURE_2D || color->base.last_level ||
+       color->base.array_size != 1 || color->texture_maps || color->damage.maxx ||
+       color->base.format != ctx->color_slice[0].format ||
+       !native_blit_rgba8(color->base.format))
+      return false;
+
+#ifdef HAVE_POWERVR
+   if (color->shared || color->scanout)
+      return false;
+#endif
+
+   const nir_intrinsic_instr *store = pvr_native_filter_output(ctx->fs, FRAG_RESULT_COLOR);
+   const nir_intrinsic_instr *pos = pvr_native_filter_output(ctx->vs, VARYING_SLOT_POS);
+   if (!store || !pos || fragment_dwords < 4 || fragment[3] != fui(1.0f) ||
+       !ctx->fs->info.first_ubo_is_default_ubo)
+      return false;
+
+   nir_def *output = store->src[1].ssa;
+   nir_instr *source = nir_def_instr(output);
+   if (output->num_components != 4 || output->bit_size != 32 ||
+       source->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *load = nir_instr_as_intrinsic(source);
+   if (load->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(load->src[0]) ||
+       !nir_src_is_const(load->src[1]) || nir_src_as_uint(load->src[0]) ||
+       nir_src_as_uint(load->src[1]))
+      return false;
+
+   nir_def *position = pos->src[1].ssa;
+   if (position->num_components != 4)
+      return false;
+   const nir_variable *input = pvr_native_filter_forwarded_vec2(position);
+   if (!input || pvr_native_filter_input(nir_get_scalar(position, 2), 2) != input ||
+       pvr_native_filter_input(nir_get_scalar(position, 3), 3) != input ||
+       input->data.location < VERT_ATTRIB_GENERIC0 ||
+       input->data.location >= VERT_ATTRIB_GENERIC0 + ve->count)
+      return false;
+
+   const enum pipe_format format = ve->formats[input->data.location];
+   if (format != PIPE_FORMAT_R32G32B32_FLOAT && format != PIPE_FORMAT_R32G32B32A32_FLOAT)
+      return false;
+
+   const unsigned components = format == PIPE_FORMAT_R32G32B32_FLOAT ? 3 : 4;
+   const size_t vertex_bytes = components * sizeof(float);
+   const unsigned elem = input->data.location - VERT_ATTRIB_GENERIC0;
+   const unsigned vb = ve->attrs[elem].buffer;
+   const size_t stride = ve->attrs[elem].stride;
+   const struct native_resource *vertices = (const struct native_resource *)ctx->vertices[vb];
+   const unsigned read_only = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER;
+   /* The single-thread stream uploader keeps its mapping open while a
+    * draw uses a populated range. These buffers have no GPU writers.
+    */
+   if (!vertices || !vertices->stream_upload || !vertices->bo.map || !stride ||
+       ve->attrs[elem].divisor || !(vertices->base.bind & PIPE_BIND_VERTEX_BUFFER) ||
+       (vertices->base.bind & ~read_only))
+      return false;
+#ifdef HAVE_POWERVR
+   if (vertices->shared || vertices->scanout)
+      return false;
+#endif
+   uint64_t offset = (uint64_t)ctx->vertex_offset[vb] + ve->attrs[elem].offset +
+                     (uint64_t)draw->start * stride;
+   if (offset + 3 * stride + vertex_bytes > vertices->base.width0)
+      return false;
+
+   unsigned corners = 0, previous = 0;
+   for (unsigned i = 0; i < 4; ++i) {
+      /* A three-component vertex format supplies W = 1. */
+      float vertex[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+      memcpy(vertex, (const uint8_t *)vertices->bo.map + offset + i * stride, vertex_bytes);
+      if ((vertex[0] != -1.0f && vertex[0] != 1.0f) ||
+          (vertex[1] != -1.0f && vertex[1] != 1.0f) ||
+          !(vertex[2] >= 0.0f && vertex[2] <= 1.0f) || vertex[3] != 1.0f)
+         return false;
+      const unsigned corner = (vertex[0] > 0.0f) | ((vertex[1] > 0.0f) << 1);
+      if ((corners & BITFIELD_BIT(corner)) || (i && (previous ^ corner) == 3))
+         return false;
+      corners |= BITFIELD_BIT(corner);
+      previous = corner;
+   }
+
+   return fabsf(ctx->viewport.scale[0]) == color->base.width0 * 0.5f &&
+          fabsf(ctx->viewport.scale[1]) == color->base.height0 * 0.5f &&
+          ctx->viewport.translate[0] == color->base.width0 * 0.5f &&
+          ctx->viewport.translate[1] == color->base.height0 * 0.5f;
+}
+
 static bool native_draw_locked(struct native_screen *screen, struct native_context *ctx,
                                const uint64_t *scratch,
                                const struct pipe_draw_start_count_bias *draw,
@@ -8722,6 +8865,15 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
    batch->geometry_can_overlap = (!batch->count || batch->geometry_can_overlap) &&
                                  !pre_raster_work && !ctx->gs && !resources->textures.vertex &&
                                  !resources->vertex_ssbos && !resources->vertex_image_end;
+   batch->defines_opaque_alpha =
+      color_count == 1 && !primary && !discard && !depth_only && !zs_test &&
+      !pre_raster_work && !scratch && samples == 1 && !ctx->gs && !ctx->tcs && !ctx->tes &&
+      !ctx->framebuffer_layer && !ctx->color_slice[0].level && !ctx->color_slice[0].layer &&
+      !fs->fs.uses.discard && !fs->common.uses.side_effects &&
+      !batch->color_writeback.maxx && !indexed && instances == 1 && draw->count == 4 &&
+      topology == PVR_NATIVE_TRI_FAN && !min[0] && !min[1] &&
+      max[0] == color->base.width0 && max[1] == color->base.height0 &&
+      native_draw_defines_opaque_alpha(ctx, color, draw, fragment, fragment_dwords);
    batch->count++;
    if (capture) {
       u_foreach_bit(i, xfb_output->xfb_info->buffers_written) {

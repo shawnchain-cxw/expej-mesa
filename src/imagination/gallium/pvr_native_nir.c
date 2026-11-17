@@ -998,9 +998,14 @@ static bool native_fold_sample_alpha(nir_builder *b, nir_instr *instr, void *dat
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (tex->op != nir_texop_tex || tex->is_shadow || tex->texture_index ||
+   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb) ||
+       tex->is_shadow || tex->texture_index || tex->sampler_index ||
        tex->dest_type != nir_type_float32 || tex->def.num_components != 4 || tex->def.bit_size != 32)
       return false;
+   for (unsigned i = 0; i < tex->num_srcs; ++i) {
+      if (tex->src[i].src_type != nir_tex_src_coord && tex->src[i].src_type != nir_tex_src_bias)
+         return false;
+   }
 
    b->cursor = nir_after_instr(instr);
    nir_def *rgba = nir_vec4(b, nir_channel(b, &tex->def, 0), nir_channel(b, &tex->def, 1),
@@ -1913,9 +1918,6 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    nir_lower_tex(frag, &gather_options);
    native_lower_sampler_offsets(vert);
    native_lower_sampler_offsets(frag);
-   if (single_level_filter)
-      NIR_PASS(_, frag, nir_shader_instructions_pass, native_fold_texture_bias,
-               nir_metadata_control_flow, &single_level_filter);
    struct pvr_native_texture_usage usage, arrays, gathers;
    if (!supported_resources(vert) || !supported_resources(frag) ||
        !native_textures(vert, &usage.vertex, &arrays.vertex, &gathers.vertex) ||
@@ -1929,6 +1931,9 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    if (texture_alpha >= 0)
       NIR_PASS(_, frag, nir_shader_instructions_pass, native_fold_sample_alpha,
                nir_metadata_control_flow, &texture_alpha);
+   if (single_level_filter)
+      NIR_PASS(_, frag, nir_shader_instructions_pass, native_fold_texture_bias,
+               nir_metadata_control_flow, &single_level_filter);
    NIR_PASS(_, vert, nir_shader_instructions_pass, native_lower_shadow,
             nir_metadata_control_flow, shadow ? (void *)shadow->vertex : NULL);
    NIR_PASS(_, frag, nir_shader_instructions_pass, native_lower_shadow,
