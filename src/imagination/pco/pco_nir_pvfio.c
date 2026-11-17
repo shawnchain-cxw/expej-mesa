@@ -587,15 +587,21 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
       has_depth_feedback = true;
    }
 
-   if (has_depth_feedback && state->fs->viewport_depth_clamp) {
+   if (has_depth_feedback && (state->fs->viewport_depth_clamp ||
+                              state->fs->depth_clamp_zero_one)) {
       /* Clamp the depth sent to the ISP. Shader reads of FragCoord.z still
        * use the original interpolated value.
        */
       b->cursor = nir_after_def(state->depth_feedback_src);
-      nir_def *near = nir_load_fs_depth_range_pco(b, .base = 0);
-      nir_def *far = nir_load_fs_depth_range_pco(b, .base = 1);
-      state->depth_feedback_src =
-         nir_fmin(b, nir_fmax(b, state->depth_feedback_src, near), far);
+      if (state->fs->depth_clamp_zero_one)
+         state->depth_feedback_src = nir_fsat(b, state->depth_feedback_src);
+
+      if (state->fs->viewport_depth_clamp) {
+         nir_def *near = nir_load_fs_depth_range_pco(b, .base = 0);
+         nir_def *far = nir_load_fs_depth_range_pco(b, .base = 1);
+         state->depth_feedback_src =
+            nir_fmin(b, nir_fmax(b, state->depth_feedback_src, near), far);
+      }
    }
 
    /* Hardware coverage already masks uncovered samples. A full API mask adds

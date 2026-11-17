@@ -3726,6 +3726,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                                  &robustness,
                                  &mrt_setup);
 
+      if (stage == MESA_SHADER_FRAGMENT && !nir_shaders[stage]->info.internal)
+         shader_data[stage].fs.depth_clamp_zero_one =
+            device->vk.enabled_features.depthClampZeroOne;
+
       const struct lower_ycbcr_state ycbcr_state = {
          .set_layout_count = layout->set_count,
          .set_layouts = layout->set_layouts,

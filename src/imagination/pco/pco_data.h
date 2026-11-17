@@ -106,6 +106,7 @@ typedef struct _pco_fs_data {
    pco_range meta;
    pco_range depth_range;
    bool viewport_depth_clamp;
+   bool depth_clamp_zero_one;
 
    gl_frag_result z_replicate;
 
