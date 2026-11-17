@@ -374,6 +374,19 @@ static bool native_trim_sample(nir_builder *b, nir_intrinsic_instr *intr, void *
    return true;
 }
 
+/* Encode the normalized descriptor's result range for NIR's arithmetic
+ * passes. The redundant clamp is dropped after optimization.
+ */
+static bool native_bound_normalized_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_smp_pco || intr->def.bit_size != 32)
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def_rewrite_uses_after(&intr->def, nir_fsat(b, &intr->def));
+   return true;
+}
+
 /* Called for normalized sampler views whose results already lie in [0, 1]. */
 static bool native_drop_sample_saturation(nir_builder *b, nir_alu_instr *alu, void *data)
 {
@@ -2228,9 +2241,21 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    }
    if (usage.fragment) {
       nir_opt_copy_prop(frag);
-      if (normalized_samples)
+      if (normalized_samples) {
+         if (specialization &&
+             nir_shader_intrinsics_pass(frag, native_bound_normalized_sample,
+                                        nir_metadata_control_flow, NULL)) {
+            bool progress;
+            do {
+               progress = false;
+               NIR_PASS(progress, frag, nir_opt_algebraic);
+               NIR_PASS(progress, frag, nir_opt_constant_folding);
+               NIR_PASS(progress, frag, nir_opt_copy_prop);
+            } while (progress);
+         }
          NIR_PASS(_, frag, nir_shader_alu_pass, native_drop_sample_saturation,
                   nir_metadata_control_flow, NULL);
+      }
       nir_opt_dce(frag);
       nir_shader_intrinsics_pass(frag, native_trim_sample, nir_metadata_control_flow, NULL);
       struct native_texture_layout layout = {
