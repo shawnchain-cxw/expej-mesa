@@ -967,6 +967,32 @@ static void dump_failed_pair(nir_shader *vs, nir_shader *fs, unsigned constants,
    nir_print_shader(fs, stderr);
 }
 
+/* A bias cannot change either the level or the filter of these samplers. */
+static bool native_fold_texture_bias(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   const uint32_t mask = *(const uint32_t *)data;
+   if (tex->op != nir_texop_txb || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+       tex->is_shadow || tex->is_array || tex->num_srcs != 2 ||
+       tex->sampler_index != tex->texture_index ||
+       tex->sampler_index >= PVR_NATIVE_SAMPLERS ||
+       !(mask & BITFIELD_BIT(tex->sampler_index)))
+      return false;
+
+   const int bias = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+   if (bias < 0 || nir_tex_instr_src_index(tex, nir_tex_src_coord) < 0)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   tex->op = nir_texop_txl;
+   tex->src[bias].src_type = nir_tex_src_lod;
+   nir_src_rewrite(&tex->src[bias].src, nir_imm_float(b, 0.0f));
+   return true;
+}
+
 static bool native_fold_sample_alpha(nir_builder *b, nir_instr *instr, void *data)
 {
    if (instr->type != nir_instr_type_tex)
@@ -1758,6 +1784,7 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                              const struct pvr_native_color_layout *color,
                              int texture_alpha, bool normalized_samples,
                              struct pvr_native_texture_usage lod_crossover,
+                             uint32_t single_level_filter,
                              const struct pvr_native_shadow_state *shadow,
                              bool clip_halfz, bool points, bool flip_point_coord, float fixed_point_size,
                              const struct pipe_poly_stipple *stipple,
@@ -1886,6 +1913,9 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    nir_lower_tex(frag, &gather_options);
    native_lower_sampler_offsets(vert);
    native_lower_sampler_offsets(frag);
+   if (single_level_filter)
+      NIR_PASS(_, frag, nir_shader_instructions_pass, native_fold_texture_bias,
+               nir_metadata_control_flow, &single_level_filter);
    struct pvr_native_texture_usage usage, arrays, gathers;
    if (!supported_resources(vert) || !supported_resources(frag) ||
        !native_textures(vert, &usage.vertex, &arrays.vertex, &gathers.vertex) ||
@@ -2287,6 +2317,7 @@ bool pvr_native_compile_pair(pco_ctx *ctx, const nir_shader *vertex, const nir_s
                              const struct pvr_native_color_layout *color,
                              int texture_alpha, bool normalized_samples,
                              struct pvr_native_texture_usage lod_crossover,
+                             uint32_t single_level_filter,
                              const struct pvr_native_shadow_state *shadow,
                              bool clip_halfz, bool points, bool flip_point_coord, float fixed_point_size,
                              const struct pipe_poly_stipple *stipple,
@@ -2297,7 +2328,7 @@ bool pvr_native_compile_pair(pco_ctx *ctx, const nir_shader *vertex, const nir_s
 {
    return pvr_native_compile_graphics(ctx, vertex, NULL, fragment, false, false, false, false, attributes,
       vertex_constant_dwords, fragment_constant_dwords, blend, color,
-      texture_alpha, normalized_samples, lod_crossover, shadow, clip_halfz, points,
+      texture_alpha, normalized_samples, lod_crossover, single_level_filter, shadow, clip_halfz, points,
       flip_point_coord, fixed_point_size, stipple, specialization, preload_literals,
       mem_ctx, vs, NULL, fs, resources);
 }
