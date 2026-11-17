@@ -30,6 +30,7 @@
 
 #include "hwdef/rogue_hw_defs.h"
 #include "pvr_device_info.h"
+#include "pvr_iface.h"
 #include "util/u_math.h"
 
 #define PVR_MAX_COLOR_ATTACHMENTS PVR_NUM_PBE_EMIT_REGS
@@ -66,6 +67,15 @@
  * other implementations.
  */
 #define PVR_MAX_VERTEX_INPUT_BINDINGS 16U
+
+#define PVR_XFB_MAX_STREAMS 1U
+#define PVR_XFB_PTEMP_ENTRIES_PER_VARYING 3U
+/* Number of 64-bit persistent temps declared by the XFB PDS programs. */
+#define PVR_XFB_MAX_PTEMPS_SETS \
+   (PVR_XFB_MAX_BUFFERS * PVR_XFB_PTEMP_ENTRIES_PER_VARYING)
+#define PVR_XFB_MAX_TOTAL_VARYINGS 128U
+#define PVR_XFB_MAX_DATA_SIZE 512U
+#define PVR_XFB_MAX_DATA_STRIDE 2048U
 
 #define PVR_TEXEL_BUFFER_OFFSET_ALIGNMENT 16U
 #define PVR_UNIFORM_BUFFER_OFFSET_ALIGNMENT 4U

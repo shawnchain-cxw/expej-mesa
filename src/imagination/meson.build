@@ -18,6 +18,7 @@ if with_imagination_vk or with_tools.contains('imagination')
 endif
 
 if with_imagination_vk
+  subdir('pdsc')
   subdir('vulkan')
 
   if with_tools.contains('drm-shim')
