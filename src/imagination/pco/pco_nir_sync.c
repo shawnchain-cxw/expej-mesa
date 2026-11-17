@@ -233,8 +233,47 @@ lower_subgroup_intrinsic(nir_builder *b, nir_instr *instr, void *cb_data)
    switch (intr->intrinsic) {
    case nir_intrinsic_rotate:
    case nir_intrinsic_reduce:
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_read_first_invocation:
       /* In a scalar subgroup the only participating lane is the input lane. */
       return intr->src[0].ssa;
+
+   case nir_intrinsic_ballot: {
+      nir_def *components[NIR_MAX_VEC_COMPONENTS];
+      components[0] = nir_b2iN(b, intr->src[0].ssa, intr->def.bit_size);
+      for (unsigned i = 1; i < intr->def.num_components; i++)
+         components[i] = nir_imm_intN_t(b, 0, intr->def.bit_size);
+      return nir_vec(b, components, intr->def.num_components);
+   }
+
+   case nir_intrinsic_inverse_ballot:
+      return nir_test_mask(b, nir_channel(b, intr->src[0].ssa, 0), 1);
+
+   case nir_intrinsic_ballot_bitfield_extract: {
+      nir_def *ballot = intr->src[0].ssa;
+      nir_def *idx = intr->src[1].ssa;
+      nir_def *word = nir_vector_extract(b, ballot,
+                                         nir_udiv_imm(b, idx, ballot->bit_size));
+      return nir_test_mask(b, nir_ushr(b, word, idx), 1);
+   }
+
+   case nir_intrinsic_ballot_bit_count_reduce:
+   case nir_intrinsic_ballot_bit_count_inclusive:
+      return nir_iand_imm(b, nir_channel(b, intr->src[0].ssa, 0), 1);
+
+   case nir_intrinsic_ballot_bit_count_exclusive:
+   case nir_intrinsic_ballot_find_lsb:
+   case nir_intrinsic_ballot_find_msb:
+      return nir_imm_int(b, 0);
+
+   case nir_intrinsic_load_subgroup_eq_mask:
+   case nir_intrinsic_load_subgroup_le_mask:
+   case nir_intrinsic_load_subgroup_ge_mask:
+      return nir_imm_ivec4(b, 1, 0, 0, 0);
+
+   case nir_intrinsic_load_subgroup_lt_mask:
+   case nir_intrinsic_load_subgroup_gt_mask:
+      return nir_imm_ivec4(b, 0, 0, 0, 0);
 
    case nir_intrinsic_load_subgroup_size:
       return nir_imm_int(b, 1);
@@ -276,6 +315,21 @@ static bool is_subgroup_intrinsic(const nir_instr *instr,
    case nir_intrinsic_load_subgroup_invocation:
    case nir_intrinsic_rotate:
    case nir_intrinsic_reduce:
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_ballot:
+   case nir_intrinsic_inverse_ballot:
+   case nir_intrinsic_ballot_bitfield_extract:
+   case nir_intrinsic_ballot_bit_count_reduce:
+   case nir_intrinsic_ballot_bit_count_inclusive:
+   case nir_intrinsic_ballot_bit_count_exclusive:
+   case nir_intrinsic_ballot_find_lsb:
+   case nir_intrinsic_ballot_find_msb:
+   case nir_intrinsic_load_subgroup_eq_mask:
+   case nir_intrinsic_load_subgroup_le_mask:
+   case nir_intrinsic_load_subgroup_ge_mask:
+   case nir_intrinsic_load_subgroup_lt_mask:
+   case nir_intrinsic_load_subgroup_gt_mask:
    case nir_intrinsic_load_num_subgroups:
    case nir_intrinsic_load_subgroup_id:
    case nir_intrinsic_first_invocation:
