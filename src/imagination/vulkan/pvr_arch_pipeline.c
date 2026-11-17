@@ -4169,6 +4169,13 @@ pvr_graphics_pipeline_create(struct pvr_device *device,
    struct pvr_graphics_pipeline *gfx_pipeline;
    VkResult result;
 
+   const VkPipelineLibraryCreateInfoKHR *libraries =
+      vk_find_struct_const(pCreateInfo->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
+   if ((vk_graphics_pipeline_create_flags(pCreateInfo) &
+        VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
+       (libraries && libraries->libraryCount))
+      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+
    gfx_pipeline = vk_zalloc2(&device->vk.alloc,
                              allocator,
                              sizeof(*gfx_pipeline),
