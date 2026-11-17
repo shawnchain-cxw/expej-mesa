@@ -1298,7 +1298,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    const nir_lower_mem_access_bit_sizes_options access_sizes = {
       .callback = pco_mem_access_size,
-      .modes = nir_var_mem_ssbo | nir_var_mem_global,
+      .modes = nir_var_mem_ssbo | nir_var_mem_global | nir_var_mem_shared,
       .may_lower_unaligned_stores_to_atomics = true,
    };
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &access_sizes);

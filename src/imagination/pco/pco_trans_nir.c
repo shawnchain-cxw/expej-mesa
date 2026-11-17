@@ -3586,17 +3586,21 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       instr = pco_ftb(&tctx->b, dest, src[0]);
       break;
 
-   case nir_op_ibitfield_extract: {
-      pco_ref bfe = pco_ref_new_ssa32(tctx->func);
-      pco_ibfe(&tctx->b, bfe, src[0], src[1], src[2]);
-      instr = pco_bcsel(&tctx->b, dest, src[2], bfe, pco_zero);
-      break;
-   }
-
+   case nir_op_ibitfield_extract:
    case nir_op_ubitfield_extract: {
+      /* The hardware BFE encodes its width in five bits. Vulkan permits a
+       * width of 32 with offset zero, for which the input is the result.
+       */
       pco_ref bfe = pco_ref_new_ssa32(tctx->func);
-      pco_ubfe(&tctx->b, bfe, src[0], src[1], src[2]);
-      instr = pco_bcsel(&tctx->b, dest, src[2], bfe, pco_zero);
+      pco_ref nonempty = pco_ref_new_ssa32(tctx->func);
+      pco_ref full_width = pco_ref_new_ssa32(tctx->func);
+      if (alu->op == nir_op_ibitfield_extract)
+         pco_ibfe(&tctx->b, bfe, src[0], src[1], src[2]);
+      else
+         pco_ubfe(&tctx->b, bfe, src[0], src[1], src[2]);
+      pco_bcsel(&tctx->b, nonempty, src[2], bfe, pco_zero);
+      trans_cmp(tctx, nir_op_ieq, full_width, src[2], pco_ref_imm32(32));
+      instr = pco_bcsel(&tctx->b, dest, full_width, src[0], nonempty);
       break;
    }
 
