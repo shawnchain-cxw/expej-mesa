@@ -54,12 +54,12 @@ static nir_def *lower_load_vulkan_descriptor(nir_builder *b,
 
    unsigned desc_set = nir_intrinsic_desc_set(vk_res_idx);
    unsigned binding = nir_intrinsic_binding(vk_res_idx);
-   unsigned elem = nir_src_as_uint(vk_res_idx->src[0]);
+   nir_def *elem = vk_res_idx->src[0].ssa;
 
    set_resource_used(common, desc_set, binding);
 
    uint32_t desc_set_binding = pco_pack_desc(desc_set, binding);
-   return nir_imm_ivec3(b, desc_set_binding, elem, 0);
+   return nir_vec3(b, nir_imm_int(b, desc_set_binding), elem, nir_imm_int(b, 0));
 }
 
 static nir_def *array_elem_from_deref(nir_builder *b, nir_deref_instr *deref)

@@ -1124,6 +1124,51 @@ static pco_instr *trans_atomic_shared(trans_ctx *tctx,
    return instr;
 }
 
+static unsigned
+fetch_indexed_descriptor_base(trans_ctx *tctx, nir_src src,
+                               unsigned *stride, bool *is_img_smp,
+                               pco_ref *offset)
+{
+   const pco_common_data *common = &tctx->shader->data.common;
+   const uint32_t packed_desc = nir_src_comp_as_uint(src, 0);
+   nir_scalar elem = nir_scalar_resolved(src.ssa, 1);
+   const bool constant = nir_scalar_is_const(elem);
+
+   const unsigned base =
+      fetch_resource_base_reg_packed(common, packed_desc,
+                                     constant ? nir_scalar_as_uint(elem) : 0,
+                                     stride, is_img_smp);
+
+   *offset = pco_ref_null();
+   if (!constant) {
+      pco_ref index = pco_ref_nir_def_t(elem.def, tctx);
+      if (elem.def->num_components != 1) {
+         pco_ref scalar = pco_ref_new_ssa32(tctx->func);
+         pco_comp(&tctx->b, scalar, index, pco_ref_val16(elem.comp));
+         index = scalar;
+      }
+
+      *offset = pco_ref_new_ssa32(tctx->func);
+      pco_imul32(&tctx->b, *offset, index, pco_ref_val16(*stride),
+                 pco_ref_null());
+   }
+
+   return base;
+}
+
+static pco_ref
+fetch_descriptor_word(trans_ctx *tctx, unsigned reg, pco_ref offset)
+{
+   pco_ref src = pco_ref_hwreg(reg, PCO_REG_CLASS_SHARED);
+   if (pco_ref_is_null(offset))
+      return src;
+
+   pco_ref dst = pco_ref_new_ssa32(tctx->func);
+   pco_mov_offset(&tctx->b, dst, src, offset,
+                  .offset_sd = PCO_OFFSET_SD_SRC);
+   return dst;
+}
+
 static pco_instr *trans_load_buffer(trans_ctx *tctx,
                                     nir_intrinsic_instr *intr,
                                     pco_ref dest,
@@ -1135,15 +1180,19 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    ASSERTED unsigned bits = pco_ref_get_bits(dest);
    assert(bits == 32);
 
-   uint32_t packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
-   unsigned elem = nir_src_comp_as_uint(intr->src[0], 1);
-   unsigned sh_index =
-      fetch_resource_base_reg_packed(common, packed_desc, elem, NULL, NULL);
+   unsigned descriptor_stride;
+   pco_ref descriptor_offset;
+   const unsigned sh_index =
+      fetch_indexed_descriptor_base(tctx, intr->src[0], &descriptor_stride,
+                                    NULL, &descriptor_offset);
 
    if (intr->intrinsic == nir_intrinsic_load_ubo && bits == 32 &&
+       pco_ref_is_null(descriptor_offset) &&
        chans <= NIR_MAX_VEC_COMPONENTS && nir_src_is_const(intr->src[1]) &&
        !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
        !(nir_src_as_uint(intr->src[1]) % sizeof(uint32_t))) {
+      const uint32_t packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
+      const unsigned elem = nir_src_comp_as_uint(intr->src[0], 1);
       unsigned desc_set;
       unsigned binding;
       pco_unpack_desc(packed_desc, &desc_set, &binding);
@@ -1166,8 +1215,10 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
       }
    }
 
-   pco_ref base_addr[2];
-   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
+   pco_ref base_addr[2] = {
+      fetch_descriptor_word(tctx, sh_index, descriptor_offset),
+      fetch_descriptor_word(tctx, sh_index + 1, descriptor_offset),
+   };
 
    pco_ref addr_comps[2];
    pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
@@ -1184,8 +1235,8 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    pco_ref addr_comps_dyn_off[2];
    pco_ref_new_ssa_addr_comps(tctx->func, addr_comps_dyn_off);
 
-   pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
-   dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
+   pco_ref dyn_off_reg =
+      fetch_descriptor_word(tctx, sh_index + 3, descriptor_offset);
 
    pco_add64_32(&tctx->b,
                 addr_comps_dyn_off[0],
@@ -1268,21 +1319,20 @@ trans_store_global(trans_ctx *tctx, pco_ref data_src, pco_ref addr_src)
 static pco_instr *
 trans_get_buffer_size(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
 {
-   const pco_common_data *common = &tctx->shader->data.common;
-
    ASSERTED unsigned chans = pco_ref_get_chans(dest);
    ASSERTED unsigned bits = pco_ref_get_bits(dest);
 
    assert(chans == 1);
    assert(bits == 32);
 
-   uint32_t packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
-   unsigned elem = nir_src_comp_as_uint(intr->src[0], 1);
-   unsigned sh_index =
-      fetch_resource_base_reg_packed(common, packed_desc, elem, NULL, NULL);
+   unsigned descriptor_stride;
+   pco_ref descriptor_offset;
+   const unsigned sh_index =
+      fetch_indexed_descriptor_base(tctx, intr->src[0], &descriptor_stride,
+                                    NULL, &descriptor_offset);
 
-   pco_ref size_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
-   size_reg = pco_ref_offset(size_reg, 2);
+   pco_ref size_reg =
+      fetch_descriptor_word(tctx, sh_index + 2, descriptor_offset);
 
    return pco_mov(&tctx->b, dest, size_reg);
 }
@@ -1292,18 +1342,19 @@ static pco_instr *trans_store_buffer(trans_ctx *tctx,
                                      pco_ref data_src,
                                      pco_ref offset_src)
 {
-   const pco_common_data *common = &tctx->shader->data.common;
-
    unsigned chans = pco_ref_get_chans(data_src);
    unsigned bits = pco_ref_get_bits(data_src);
 
-   uint32_t packed_desc = nir_src_comp_as_uint(intr->src[1], 0);
-   unsigned elem = nir_src_comp_as_uint(intr->src[1], 1);
-   unsigned sh_index =
-      fetch_resource_base_reg_packed(common, packed_desc, elem, NULL, NULL);
+   unsigned descriptor_stride;
+   pco_ref descriptor_offset;
+   const unsigned sh_index =
+      fetch_indexed_descriptor_base(tctx, intr->src[1], &descriptor_stride,
+                                    NULL, &descriptor_offset);
 
-   pco_ref base_addr[2];
-   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
+   pco_ref base_addr[2] = {
+      fetch_descriptor_word(tctx, sh_index, descriptor_offset),
+      fetch_descriptor_word(tctx, sh_index + 1, descriptor_offset),
+   };
 
    pco_ref addr_comps[2];
    pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
@@ -1322,8 +1373,8 @@ static pco_instr *trans_store_buffer(trans_ctx *tctx,
    };
    pco_ref_new_ssa_addr_comps(tctx->func, addr_data_comps_dyn_off);
 
-   pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
-   dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
+   pco_ref dyn_off_reg =
+      fetch_descriptor_word(tctx, sh_index + 3, descriptor_offset);
 
    pco_add64_32(&tctx->b,
                 addr_data_comps_dyn_off[0],
@@ -1368,8 +1419,6 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
                                       pco_ref offset_src,
                                       pco_ref data_src)
 {
-   const pco_common_data *common = &tctx->shader->data.common;
-
    enum pco_atom_op atom_op = to_atom_op(nir_intrinsic_atomic_op(intr));
    /* Should have been lowered. */
    assert(atom_op != PCO_ATOM_OP_CMPXCHG);
@@ -1377,13 +1426,16 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
    unsigned chans = pco_ref_get_chans(dest);
    unsigned bits = pco_ref_get_bits(dest);
 
-   uint32_t packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
-   unsigned elem = nir_src_comp_as_uint(intr->src[0], 1);
-   unsigned sh_index =
-      fetch_resource_base_reg_packed(common, packed_desc, elem, NULL, NULL);
+   unsigned descriptor_stride;
+   pco_ref descriptor_offset;
+   const unsigned sh_index =
+      fetch_indexed_descriptor_base(tctx, intr->src[0], &descriptor_stride,
+                                    NULL, &descriptor_offset);
 
-   pco_ref base_addr[2];
-   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
+   pco_ref base_addr[2] = {
+      fetch_descriptor_word(tctx, sh_index, descriptor_offset),
+      fetch_descriptor_word(tctx, sh_index + 1, descriptor_offset),
+   };
 
    pco_ref addr_comps[2];
    pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
@@ -1402,8 +1454,8 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
    };
    pco_ref_new_ssa_addr_comps(tctx->func, addr_data_comps_dyn_off);
 
-   pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
-   dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
+   pco_ref dyn_off_reg =
+      fetch_descriptor_word(tctx, sh_index + 3, descriptor_offset);
 
    pco_add64_32(&tctx->b,
                 addr_data_comps_dyn_off[0],
@@ -2141,23 +2193,19 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_is_null_descriptor: {
-      const pco_common_data *common = &tctx->shader->data.common;
-      uint32_t packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
-      unsigned elem = nir_src_comp_as_uint(intr->src[0], 1);
       unsigned stride;
       bool is_img_smp;
-      unsigned sh_index = fetch_resource_base_reg_packed(common,
-                                                         packed_desc,
-                                                         elem,
-                                                         &stride,
-                                                         &is_img_smp);
+      pco_ref offset;
+      const unsigned sh_index =
+         fetch_indexed_descriptor_base(tctx, intr->src[0], &stride, &is_img_smp,
+                                       &offset);
 
       if (is_img_smp)
          stride = ROGUE_NUM_TEXSTATE_DWORDS;
 
       pco_ref all_words_zero;
       for (unsigned u = 0; u < stride; ++u) {
-         pco_ref word = pco_ref_hwreg(sh_index + u, PCO_REG_CLASS_SHARED);
+         pco_ref word = fetch_descriptor_word(tctx, sh_index + u, offset);
          pco_ref word_is_zero =
             pco_ref_new_ssa(tctx->func, pco_ref_get_bits(dest), 1);
 
