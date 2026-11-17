@@ -440,6 +440,128 @@ static bool native_fold_sample_zero_guard(nir_builder *b, nir_alu_instr *alu, vo
    return true;
 }
 
+static bool native_scalar_op(nir_scalar value, nir_op op)
+{
+   return nir_scalar_is_alu(value) && nir_scalar_alu_op(value) == op;
+}
+
+static bool native_float_in_range(nir_scalar value, float lo, float hi)
+{
+   if (!nir_scalar_is_const(value))
+      return false;
+   double number = nir_scalar_as_float(value);
+   return number >= lo && number <= hi;
+}
+
+static bool native_open_positive_power(nir_scalar value, nir_scalar *base,
+                                       float *exponent)
+{
+   if (!native_scalar_op(value, nir_op_fexp2) ||
+       nir_alu_instr_is_exact(nir_instr_as_alu(nir_def_instr(value.def))))
+      return false;
+
+   nir_scalar product = nir_scalar_chase_alu_src(value, 0);
+   if (!native_scalar_op(product, nir_op_fmul) ||
+       nir_alu_instr_is_exact(nir_instr_as_alu(nir_def_instr(product.def))))
+      return false;
+
+   nir_scalar logarithm = nir_scalar_chase_alu_src(product, 0);
+   nir_scalar scale = nir_scalar_chase_alu_src(product, 1);
+   if (nir_scalar_is_const(logarithm))
+      SWAP(logarithm, scale);
+   if (!native_scalar_op(logarithm, nir_op_flog2) ||
+       nir_alu_instr_is_exact(nir_instr_as_alu(nir_def_instr(logarithm.def))) ||
+       !native_float_in_range(scale, 0.25f, 4.0f))
+      return false;
+
+   *base = nir_scalar_chase_alu_src(logarithm, 0);
+   *exponent = nir_scalar_as_float(scale);
+   return true;
+}
+
+static bool native_match_scaled_sample(nir_scalar value, nir_scalar input,
+                                       float minimum, float maximum)
+{
+   if (!native_scalar_op(value, nir_op_fmul))
+      return false;
+   nir_scalar sample = nir_scalar_chase_alu_src(value, 0);
+   nir_scalar factor = nir_scalar_chase_alu_src(value, 1);
+   if (nir_scalar_is_const(sample))
+      SWAP(sample, factor);
+   return nir_scalar_equal(sample, input) &&
+          native_float_in_range(factor, minimum, maximum);
+}
+
+/* Combine the powers in a piecewise curve on a normalized input:
+ *   pow(x < t ? k*x : pow(a*x+c, p), q)
+ * becomes one power with a selected base and exponent. The high base is
+ * bounded away from zero and overflow, including before the second power.
+ * Retain the positive-input guard for zero on the low branch.
+ */
+static bool native_fuse_piecewise_power(nir_builder *b, nir_alu_instr *alu,
+                                       void *data)
+{
+   if (alu->op != nir_op_bcsel || alu->def.num_components != 1 ||
+       alu->def.bit_size != 32 || nir_alu_instr_is_exact(alu) ||
+       nir_is_rounding_mode_rtz(b->shader->info.float_controls_execution_mode, 32))
+      return false;
+
+   nir_scalar result = nir_get_scalar(&alu->def, 0);
+   nir_scalar guard = nir_scalar_chase_alu_src(result, 0);
+   nir_scalar saturation = nir_scalar_chase_alu_src(result, 1);
+   if (!nir_scalar_is_zero(nir_scalar_chase_alu_src(result, 2)) ||
+       !native_scalar_op(guard, nir_op_flt) ||
+       !nir_scalar_is_zero(nir_scalar_chase_alu_src(guard, 0)) ||
+       !native_scalar_op(saturation, nir_op_fsat))
+      return false;
+
+   nir_scalar piecewise;
+   float outer_exponent;
+   if (!native_open_positive_power(nir_scalar_chase_alu_src(saturation, 0),
+                                   &piecewise, &outer_exponent) ||
+       !nir_scalar_equal(nir_scalar_chase_alu_src(guard, 1), piecewise) ||
+       !native_scalar_op(piecewise, nir_op_bcsel))
+      return false;
+
+   nir_scalar condition = nir_scalar_chase_alu_src(piecewise, 0);
+   nir_scalar low = nir_scalar_chase_alu_src(piecewise, 1);
+   nir_scalar high_power = nir_scalar_chase_alu_src(piecewise, 2);
+   if (!native_scalar_op(condition, nir_op_flt) ||
+       !native_float_in_range(nir_scalar_chase_alu_src(condition, 1), 0.0f, 1.0f))
+      return false;
+
+   nir_scalar input = nir_scalar_chase_alu_src(condition, 0);
+   if (!native_scalar_op(input, nir_op_fsat) ||
+       !native_match_scaled_sample(low, input, 0.0f, 2.0f))
+      return false;
+
+   nir_scalar high;
+   float inner_exponent;
+   if (!native_open_positive_power(high_power, &high, &inner_exponent) ||
+       !native_scalar_op(high, nir_op_fadd))
+      return false;
+
+   nir_scalar scaled = nir_scalar_chase_alu_src(high, 0);
+   nir_scalar bias = nir_scalar_chase_alu_src(high, 1);
+   if (nir_scalar_is_const(scaled))
+      SWAP(scaled, bias);
+   if (!native_float_in_range(bias, 1.0f / 32.0f, 1.0f) ||
+       !native_match_scaled_sample(scaled, input, 0.0f, 1.0f))
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *cond = nir_channel(b, condition.def, condition.comp);
+   nir_def *base = nir_bcsel(b, cond, nir_channel(b, low.def, low.comp),
+                                nir_channel(b, high.def, high.comp));
+   nir_def *exponent = nir_bcsel(b, cond, nir_imm_float(b, outer_exponent),
+                                     nir_imm_float(b, inner_exponent * outer_exponent));
+   nir_def *power = nir_fexp2(b, nir_fmul(b, nir_flog2(b, base), exponent));
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def_replace(&alu->def,
+                   nir_bcsel(b, nir_flt(b, zero, base), nir_fsat(b, power), zero));
+   return true;
+}
+
 /* Called for normalized sampler views whose results already lie in [0, 1]. */
 static bool native_drop_sample_saturation(nir_builder *b, nir_alu_instr *alu, void *data)
 {
@@ -2306,9 +2428,13 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                NIR_PASS(progress, frag, nir_opt_copy_prop);
             } while (progress);
          }
-         if (specialization)
+         if (specialization) {
             NIR_PASS(_, frag, nir_shader_alu_pass, native_fold_sample_zero_guard,
                      nir_metadata_control_flow, NULL);
+            nir_opt_copy_prop(frag);
+            NIR_PASS(_, frag, nir_shader_alu_pass, native_fuse_piecewise_power,
+                     nir_metadata_control_flow, NULL);
+         }
          NIR_PASS(_, frag, nir_shader_alu_pass, native_drop_sample_saturation,
                   nir_metadata_control_flow, NULL);
       }
