@@ -792,6 +792,44 @@ void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer)
    }
 }
 
+/* Keep memory operations ordered when lowering scoped SPIR-V barriers to
+ * coherent accesses. Backend writes complete before later storage operations,
+ * and reads in these shaders bypass per-USC caches.
+ */
+static bool protect_vulkan_memory_access(UNUSED nir_builder *b,
+                                         nir_intrinsic_instr *intr,
+                                         UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+      if (!nir_deref_mode_may_be(nir_src_as_deref(intr->src[0]),
+                                 nir_var_mem_ssbo | nir_var_mem_global))
+         return false;
+      break;
+
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+      break;
+
+   default:
+      return false;
+   }
+
+   unsigned access = nir_intrinsic_access(intr);
+   unsigned ordered = (access | ACCESS_COHERENT | ACCESS_VOLATILE) &
+                      ~ACCESS_CAN_REORDER;
+   if (ordered == access)
+      return false;
+
+   nir_intrinsic_set_access(intr, ordered);
+   return true;
+}
+
 static bool robustness_filter(const nir_intrinsic_instr *intr,
                               const void *data)
 {
@@ -933,9 +971,16 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_opt_barrier_modes);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
+   if (nir->info.assume_no_data_races) {
+      NIR_PASS(_, nir, nir_lower_memory_model);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, protect_vulkan_memory_access,
+               nir_metadata_control_flow, NULL);
+   }
+
    NIR_PASS(_, nir, pco_nir_lower_barriers, data);
 
-   NIR_PASS(_, nir, nir_lower_memory_model);
+   if (!nir->info.assume_no_data_races)
+      NIR_PASS(_, nir, nir_lower_memory_model);
 
    NIR_PASS(_, nir, nir_opt_licm);
 

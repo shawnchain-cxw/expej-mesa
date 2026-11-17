@@ -34,6 +34,7 @@ typedef struct _trans_ctx {
    enum pco_cf_node_flag flag; /** Implementation-defined control-flow flag. */
    bool ftz32b;
    bool olchk;
+   bool vulkan_memory_model;
 
    BITSET_WORD *float_types; /** NIR SSA float vars. */
    BITSET_WORD *int_types; /** NIR SSA int vars. */
@@ -1202,7 +1203,10 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
                  dest,
                  pco_ref_drc(PCO_DRC_0),
                  pco_ref_imm8(chans),
-                 addr);
+                 addr,
+                 .mcu_cache_mode_ld = tctx->vulkan_memory_model
+                                        ? PCO_MCU_CACHE_MODE_LD_BYPASS
+                                        : PCO_MCU_CACHE_MODE_LD_NORMAL);
 }
 
 static pco_instr *trans_load_global(trans_ctx *tctx,
@@ -1218,7 +1222,10 @@ static pco_instr *trans_load_global(trans_ctx *tctx,
                  dest,
                  pco_ref_drc(PCO_DRC_0),
                  pco_ref_imm8(chans),
-                 addr);
+                 addr,
+                 .mcu_cache_mode_ld = tctx->vulkan_memory_model
+                                        ? PCO_MCU_CACHE_MODE_LD_BYPASS
+                                        : PCO_MCU_CACHE_MODE_LD_NORMAL);
 }
 
 static pco_instr *
@@ -1248,7 +1255,8 @@ trans_store_global(trans_ctx *tctx, pco_ref data_src, pco_ref addr_src)
                       pco_ref_drc(PCO_DRC_0),
                       pco_ref_imm8(chans),
                       addr_data,
-                      pco_ref_null());
+                      pco_ref_null(),
+                      .idf = tctx->vulkan_memory_model);
 
    default:
       break;
@@ -1344,7 +1352,8 @@ static pco_instr *trans_store_buffer(trans_ctx *tctx,
                       pco_ref_drc(PCO_DRC_0),
                       pco_ref_imm8(chans),
                       addr_data,
-                      pco_ref_null());
+                      pco_ref_null(),
+                      .idf = tctx->vulkan_memory_model);
 
    default:
       break;
@@ -1780,7 +1789,11 @@ static pco_instr *lower_smp(trans_ctx *tctx,
                             .sb_mode = sb_mode,
                             .array = smp_flags.array,
                             .integer = smp_flags.integer,
-                            .wrt = smp_flags.wrt);
+                            .wrt = smp_flags.wrt,
+                            .mcu_cache_mode_ld = tctx->vulkan_memory_model &&
+                                                   !smp_flags.wrt
+                                                  ? PCO_MCU_CACHE_MODE_LD_BYPASS
+                                                  : PCO_MCU_CACHE_MODE_LD_NORMAL);
 
    /* The early proof only grants permission. Check the final NIR users too,
     * since later lowering can make a previously unread component live.
@@ -3949,6 +3962,7 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
       .pco_ctx = ctx,
       .shader = shader,
       .stage = shader->stage,
+      .vulkan_memory_model = nir->info.assume_no_data_races,
       .ftz32b =
          nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 32),
    };

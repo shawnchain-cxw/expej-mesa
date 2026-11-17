@@ -176,6 +176,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_timeline_semaphore = true,
       .KHR_uniform_buffer_standard_layout = true,
       .KHR_vertex_attribute_divisor = true,
+      .KHR_vulkan_memory_model = true,
       .KHR_zero_initialize_workgroup_memory = true,
       .EXT_border_color_swizzle = true,
       .EXT_color_write_enable = true,
@@ -317,8 +318,8 @@ static void pvr_physical_device_get_supported_features(
       .descriptorBindingVariableDescriptorCount = false,
       .runtimeDescriptorArray = false,
       .samplerFilterMinmax = false,
-      .vulkanMemoryModel = false,
-      .vulkanMemoryModelDeviceScope = false,
+      .vulkanMemoryModel = true,
+      .vulkanMemoryModelDeviceScope = true,
       .vulkanMemoryModelAvailabilityVisibilityChains = false,
       .shaderOutputViewportIndex = false,
       .shaderOutputLayer = false,
@@ -511,7 +512,7 @@ static uint32_t get_api_version(void)
    if (version_override)
       return version_override;
 
-   return VK_MAKE_API_VERSION(0, 1, 2, VK_HEADER_VERSION);
+   return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
 }
 
 static unsigned
