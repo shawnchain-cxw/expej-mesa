@@ -294,13 +294,18 @@ dri3_update_max_num_back(struct loader_dri3_drawable *draw)
 {
    switch (draw->last_present_mode) {
    case XCB_PRESENT_COMPLETE_MODE_FLIP: {
-      if (draw->swap_interval == 0)
-         draw->max_num_back =
-            draw->type == LOADER_DRI3_DRAWABLE_WINDOW &&
-            draw->dri_screen_render_gpu == draw->dri_screen_display_gpu &&
-            dri3_is_xwayland(draw) ? LOADER_DRI3_MAX_BACK : 4;
-      else
-         draw->max_num_back = 3;
+      draw->max_num_back = draw->swap_interval == 0 ? 4 : 3;
+      if (draw->swap_interval == 0 && draw->type == LOADER_DRI3_DRAWABLE_WINDOW &&
+          draw->dri_screen_render_gpu == draw->dri_screen_display_gpu &&
+          draw->width > 0 && draw->height > 0 && dri3_is_xwayland(draw)) {
+         /* Keep the extra queueing space proportional to the pixmap cost.
+          * Include headroom for a compressed image's metadata and alignment.
+          */
+         uint64_t pixels = (uint64_t)draw->width * draw->height;
+         uint64_t image_bytes = 5 * pixels;
+         unsigned within_budget = (24u * 1024u * 1024u) / image_bytes;
+         draw->max_num_back = CLAMP(within_budget, 4, LOADER_DRI3_MAX_BACK);
+      }
 
       assert(draw->max_num_back <= LOADER_DRI3_MAX_BACK);
       break;

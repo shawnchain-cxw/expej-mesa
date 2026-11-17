@@ -82,7 +82,7 @@ struct loader_dri3_buffer {
 };
 
 
-#define LOADER_DRI3_MAX_BACK   8
+#define LOADER_DRI3_MAX_BACK   10
 #define LOADER_DRI3_BACK_ID(i) (i)
 #define LOADER_DRI3_FRONT_ID   (LOADER_DRI3_MAX_BACK)
 
