@@ -407,6 +407,7 @@ struct native_resource {
    struct native_depth_slice depth_zero, *depth_slices;
    struct pipe_scissor_state damage;
    uint64_t revision, opaque_alpha_revision;
+   uint32_t opaque_alpha_levels;
    uint32_t clear_color[PVR_NATIVE_COLOR_OUTPUT_DWORDS];
    unsigned write_maps, texture_maps;
    bool pristine_clear, pending_clear, stream_upload, twiddled, depth_texture, scanout_fbc;
@@ -1913,6 +1914,49 @@ static bool native_replace_resource_storage_locked(struct native_screen *screen,
    return true;
 }
 
+static bool native_tracks_uploaded_alpha(const struct native_resource *res)
+{
+#ifdef HAVE_POWERVR
+   if (res->shared || res->scanout)
+      return false;
+#endif
+   return res->base.target == PIPE_TEXTURE_2D && res->twiddled &&
+          !res->compression_header && res->base.nr_samples <= 1 &&
+          res->base.nr_storage_samples <= 1 &&
+          (res->base.bind & PIPE_BIND_SAMPLER_VIEW) &&
+          !(res->base.bind & (PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
+          (res->base.format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+           res->base.format == PIPE_FORMAT_B8G8R8A8_UNORM);
+}
+
+static uint32_t native_opaque_alpha_levels(const struct native_resource *res)
+{
+   return res->opaque_alpha_revision && res->opaque_alpha_revision == res->revision ?
+          res->opaque_alpha_levels : 0;
+}
+
+/* Called under the screen lock when a write's set of mip levels is known. */
+static void native_record_alpha_write(struct native_screen *screen,
+                                      struct native_resource *res, uint32_t overwritten,
+                                      uint32_t opaque)
+{
+   res->opaque_alpha_levels = (native_opaque_alpha_levels(res) & ~overwritten) | opaque;
+   res->revision = ++screen->resource_revision;
+   res->opaque_alpha_revision = res->opaque_alpha_levels ? res->revision : 0;
+}
+
+static void native_record_alpha_mips(struct native_screen *screen,
+                                    struct native_resource *res, unsigned first,
+                                    unsigned last, bool complete)
+{
+   if (!native_tracks_uploaded_alpha(res))
+      return;
+
+   uint32_t overwritten = BITFIELD_RANGE(first + 1, last - first);
+   bool opaque = complete && (native_opaque_alpha_levels(res) & BITFIELD_BIT(first));
+   native_record_alpha_write(screen, res, overwritten, opaque ? overwritten : 0);
+}
+
 static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *resource,
                                 unsigned level, unsigned usage, const struct pipe_box *box,
                                 struct pipe_transfer **out_transfer)
@@ -1994,7 +2038,9 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
                      res->compression_header || native_materialize_clear(screen, res));
    if (ready && (usage & PIPE_MAP_WRITE)) {
       res->pristine_clear = false;
-      if (resource->target != PIPE_BUFFER)
+      if (native_tracks_uploaded_alpha(res) && !replaced)
+         native_record_alpha_write(screen, res, BITFIELD_BIT(level), 0);
+      else if (resource->target != PIPE_BUFFER)
          res->revision = ++screen->resource_revision;
    }
    const bool snapshot_storage = resource->target == PIPE_TEXTURE_2D &&
@@ -2105,6 +2151,40 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    return (uint8_t *)res->bo.map + box->y * res->stride + box->x * cpp;
 }
 
+static bool native_full_upload_has_opaque_alpha(const struct native_transfer *mapping)
+{
+   const struct pipe_transfer *transfer = &mapping->base;
+   const struct pipe_box *box = &transfer->box;
+   if (box->x || box->y || box->z || box->depth != 1 ||
+       box->width != u_minify(transfer->resource->width0, transfer->level) ||
+       box->height != u_minify(transfer->resource->height0, transfer->level))
+      return false;
+
+   for (unsigned y = 0; y < box->height; y++) {
+      const uint8_t *row = (const uint8_t *)mapping->linear + (size_t)y * transfer->stride;
+      for (unsigned x = 0; x < box->width; x++)
+         if (row[4 * x + 3] != UINT8_MAX)
+            return false;
+   }
+   return true;
+}
+
+static void native_store_staged_texture(struct pipe_context *ctx, struct native_transfer *mapping,
+                                        const struct pipe_box *box, bool complete)
+{
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *res = (struct native_resource *)mapping->base.resource;
+
+   mtx_lock(&screen->mutex);
+   native_twiddle_transfer(res, mapping, box, true);
+   if (native_tracks_uploaded_alpha(res)) {
+      uint32_t level = BITFIELD_BIT(mapping->base.level);
+      bool opaque = complete && native_full_upload_has_opaque_alpha(mapping);
+      native_record_alpha_write(screen, res, level, opaque ? level : 0);
+   }
+   mtx_unlock(&screen->mutex);
+}
+
 static void native_texture_unmap(struct pipe_context *ctx, struct pipe_transfer *transfer)
 {
    struct native_transfer *mapping = (struct native_transfer *)transfer;
@@ -2114,7 +2194,7 @@ static void native_texture_unmap(struct pipe_context *ctx, struct pipe_transfer 
          native_copy_color(ctx, transfer->resource, mapping->staging);
       pipe_resource_reference(&mapping->staging, NULL);
    } else if (mapping->linear && (transfer->usage & PIPE_MAP_WRITE) && !(transfer->usage & PIPE_MAP_FLUSH_EXPLICIT)) {
-      native_twiddle_transfer((struct native_resource *)transfer->resource, mapping, &transfer->box, true);
+      native_store_staged_texture(ctx, mapping, &transfer->box, true);
    }
    bool buffer_write = transfer->resource->target == PIPE_BUFFER && (transfer->usage & PIPE_MAP_WRITE);
    if (buffer_write || mapping->tracks_texture_map) {
@@ -2155,7 +2235,7 @@ static void native_transfer_flush_region(struct pipe_context *ctx, struct pipe_t
          memcpy(dst + row * staging->stride, src + row * transfer->stride, region->width * 4);
       mapping->staging_dirty = true;
    } else {
-      native_twiddle_transfer((struct native_resource *)transfer->resource, mapping, &box, true);
+      native_store_staged_texture(ctx, mapping, &box, false);
    }
 }
 
@@ -3326,6 +3406,7 @@ static bool native_generate_layer_mipmap(struct pipe_context *ctx, struct pipe_r
          bool ready = native_finish_draws_locked(screen) && native_materialize_clear(screen, res);
          if (ready) {
             native_mipmap_morton_rgba8(res, level, layer, width, height);
+            native_record_alpha_mips(screen, res, level - 1, level, true);
             res->pristine_clear = false;
          }
          mtx_unlock(&screen->mutex);
@@ -5491,11 +5572,11 @@ static bool native_samples_opaque_alpha(const struct pipe_sampler_view *view,
                                         const struct pipe_sampler_state *sampler)
 {
    const struct native_resource *res = (const struct native_resource *)view->texture;
-   if (!res->opaque_alpha_revision || res->opaque_alpha_revision != res->revision ||
-       res->texture_maps || res->pending_clear ||
+   if (res->texture_maps || res->pending_clear ||
        view->format != res->base.format || view->swizzle_a != PIPE_SWIZZLE_W ||
        view->target != PIPE_TEXTURE_2D || view->is_tex2d_from_buf ||
-       view->u.tex.first_level || view->u.tex.last_level ||
+       view->u.tex.first_level > view->u.tex.last_level ||
+       view->u.tex.last_level > res->base.last_level ||
        view->u.tex.first_layer || view->u.tex.last_layer ||
        !sampler || sampler->compare_mode ||
        !native_alpha_without_border(sampler->wrap_s) ||
@@ -5505,7 +5586,9 @@ static bool native_samples_opaque_alpha(const struct pipe_sampler_view *view,
    if (res->shared || res->scanout)
       return false;
 #endif
-   return true;
+   unsigned levels = BITFIELD_RANGE(view->u.tex.first_level,
+                                    view->u.tex.last_level - view->u.tex.first_level + 1);
+   return (native_opaque_alpha_levels(res) & levels) == levels;
 }
 
 static struct native_shader_pair *native_select_shader_pair(struct native_screen *screen,
@@ -6153,8 +6236,10 @@ static bool native_submit_draws_locked(struct native_screen *screen)
          color->pristine_clear = false;
          color->pending_clear = false;
          color->revision = ++screen->resource_revision;
-         if (!i && batch->defines_opaque_alpha && !batch->external_shader_writes)
+         if (!i && batch->defines_opaque_alpha && !batch->external_shader_writes) {
             color->opaque_alpha_revision = color->revision;
+            color->opaque_alpha_levels = BITFIELD_BIT(0);
+         }
          if (track)
             snapshot->storage_revision = color->revision;
          if (batch->snapshot_copy && i == 0)
@@ -9342,6 +9427,8 @@ static struct native_resource native_mip_color_view(struct native_resource *res,
    view.base.width0 = u_minify(res->base.width0, level);
    view.base.height0 = u_minify(res->base.height0, level);
    view.base.last_level = 0;
+   view.opaque_alpha_revision = 0;
+   view.opaque_alpha_levels = 0;
    view.bo.address += native_mip_layout(&res->base, level, NULL);
    view.pending_clear = view.pristine_clear = false;
    return view;
@@ -9466,8 +9553,11 @@ static bool native_blit_mipmap(struct pipe_context *base, struct native_resource
    struct native_screen *screen = (struct native_screen *)base->screen;
    mtx_lock(&screen->mutex);
    int transfer = native_transfer_mips_locked(screen, res, first_level, last_level);
-   if (transfer && transfer != -ENOTSUP)
-      screen->lost = true;
+   if (transfer != -ENOTSUP) {
+      if (transfer)
+         screen->lost = true;
+      native_record_alpha_mips(screen, res, first_level, last_level, !transfer);
+   }
    mtx_unlock(&screen->mutex);
    if (transfer != -ENOTSUP)
       return !transfer;
@@ -9492,6 +9582,7 @@ static bool native_blit_mipmap(struct pipe_context *base, struct native_resource
    }
    copy->color[0] = NULL;
    copy->fragment_samplers = (struct native_sampler_bindings){0};
+   native_record_alpha_mips(screen, res, first_level, last_level, ok && !screen->lost);
    mtx_unlock(&screen->mutex);
    return ok && !screen->lost;
 }
