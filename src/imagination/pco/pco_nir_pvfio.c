@@ -591,6 +591,12 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
       state->has_discards = true;
    }
 
+   /* Early tests must commit depth and stencil before the sample is
+    * discarded. Preserve the old color instead of sending late ISP feedback.
+    */
+   if (b->shader->info.fs.early_fragment_tests && state->has_discards)
+      return false;
+
    /* Insert isp feedback instruction before the first store,
     * or if there are no stores, at the end.
     */
@@ -636,6 +642,36 @@ static bool sink_outputs(nir_shader *shader, struct pfo_state *state)
       after_instr = instr;
    }
 
+   return progress;
+}
+
+static bool preserve_early_fragment_color(nir_builder *b,
+                                           struct pfo_state *state)
+{
+   if (!b->shader->info.fs.early_fragment_tests || !state->has_discards)
+      return false;
+
+   bool progress = false;
+   util_dynarray_foreach (&state->stores, nir_intrinsic_instr *, store) {
+      nir_intrinsic_instr *intr = *store;
+      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+      sem.fb_fetch_output = true;
+      const unsigned count = intr->src[0].ssa->num_components;
+      const unsigned component = nir_intrinsic_component(intr);
+      nir_def *previous[4];
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *discarded = nir_i2b(b, nir_load_reg(b, state->discard_cond_reg));
+      for (unsigned i = 0; i < count; i++) {
+         previous[i] = nir_load_output(b, 1, 32, intr->src[1].ssa,
+            .base = nir_intrinsic_base(intr), .component = component + i,
+            .dest_type = nir_type_invalid | 32, .io_semantics = sem);
+      }
+      nir_def *old_color = nir_vec(b, previous, count);
+      nir_src_rewrite(&intr->src[0],
+                      nir_bcsel(b, discarded, old_color, intr->src[0].ssa));
+      progress = true;
+   }
    return progress;
 }
 
@@ -907,6 +943,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    progress |= lower_isp_fb(&b, &state);
 
    progress |= sink_outputs(shader, &state);
+   progress |= preserve_early_fragment_color(&b, &state);
    progress |= z_replicate(shader, &state);
 
    progress |= nir_shader_lower_instructions(shader,

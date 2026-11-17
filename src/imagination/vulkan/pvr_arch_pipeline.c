@@ -38,6 +38,7 @@
 #include "nir/nir_builder.h"
 #include "nir/nir_lower_blend.h"
 #include "spirv/nir_spirv.h"
+#include "spirv/spirv.h"
 #include "pco/pco.h"
 #include "pco/pco_data.h"
 
@@ -74,6 +75,7 @@
 #include "vk_pipeline_cache.h"
 #include "vk_pipeline_layout.h"
 #include "vk_render_pass.h"
+#include "vk_shader_module.h"
 #include "vk_util.h"
 #include "vulkan/runtime/vk_pipeline.h"
 #include "vulkan/vulkan_core.h"
@@ -1201,23 +1203,52 @@ pvr_remap_dynamic_rendering_inputs(nir_shader *nir,
    }
 }
 
-/* Compiles and uploads shaders and PDS programs. */
 static bool
-pvr_uses_variable_storage_buffer_pointers(const struct pvr_device *device)
+pvr_shader_uses_variable_pointers(const struct pvr_device *device,
+                                  const VkPipelineShaderStageCreateInfo *stage)
 {
-   return device->vk.enabled_features.variablePointersStorageBuffer ||
-          device->vk.enabled_features.variablePointers;
+   if (!device->vk.enabled_features.variablePointersStorageBuffer &&
+       !device->vk.enabled_features.variablePointers)
+      return false;
+
+   VK_FROM_HANDLE(vk_shader_module, module, stage->module);
+   const VkShaderModuleCreateInfo *inline_module =
+      vk_find_struct_const(stage->pNext, SHADER_MODULE_CREATE_INFO);
+   const uint32_t *code;
+   size_t words;
+   if (module && !module->nir) {
+      code = (const uint32_t *)module->data;
+      words = module->size / sizeof(uint32_t);
+   } else if (inline_module) {
+      code = inline_module->pCode;
+      words = inline_module->codeSize / sizeof(uint32_t);
+   } else {
+      return false;
+   }
+
+   /* The five-word header is followed by the capability declarations. */
+   for (size_t i = 5; i + 1 < words; i += 2) {
+      const uint32_t capability = code[i];
+      if ((capability & SpvOpCodeMask) != SpvOpCapability ||
+          (capability >> SpvWordCountShift) != 2)
+         break;
+      if (code[i + 1] == SpvCapabilityVariablePointersStorageBuffer ||
+          code[i + 1] == SpvCapabilityVariablePointers)
+         return true;
+   }
+   return false;
 }
 
 static struct spirv_to_nir_options
-pvr_spirv_options(const struct pvr_device *device)
+pvr_spirv_options(bool variable_pointers)
 {
    struct spirv_to_nir_options options = *pco_spirv_options();
-   if (pvr_uses_variable_storage_buffer_pointers(device))
+   if (variable_pointers)
       options.ssbo_addr_format = nir_address_format_64bit_bounded_global;
    return options;
 }
 
+/* Compiles and uploads shaders and PDS programs. */
 static VkResult pvr_compute_pipeline_compile(
    struct pvr_device *const device,
    struct vk_pipeline_cache *cache,
@@ -1238,7 +1269,10 @@ static VkResult pvr_compute_pipeline_compile(
       &compute_pipeline->shader_state;
 
    VkResult result;
-   const struct spirv_to_nir_options spirv_options = pvr_spirv_options(device);
+   const bool variable_pointers =
+      pvr_shader_uses_variable_pointers(device, &pCreateInfo->stage);
+   const struct spirv_to_nir_options spirv_options =
+      pvr_spirv_options(variable_pointers);
 
    result =
       vk_pipeline_shader_stage_to_nir(&device->vk,
@@ -1252,6 +1286,7 @@ static VkResult pvr_compute_pipeline_compile(
       goto err_free_build_context;
 
    pvr_early_init_shader_data(&shader_data, nir, pCreateInfo);
+   shader_data.common.variable_storage_buffer_pointers = variable_pointers;
    pco_preprocess_nir(pco_ctx, nir);
    struct vk_pipeline_robustness_state robustness;
    vk_pipeline_robustness_state_fill(&device->vk, &robustness,
@@ -2738,8 +2773,6 @@ static void pvr_init_descriptors(pco_data *data,
       robustness->images == VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT;
 
    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
-   data->common.variable_storage_buffer_pointers =
-      pvr_uses_variable_storage_buffer_pointers(device);
 
    data->common.image_2d_view_of_3d =
       device->vk.enabled_features.image2DViewOf3D;
@@ -3537,7 +3570,6 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    uint32_t vtx_dma_count = 0;
    bool build_fs_passthrough = false;
    bool robust_vertex_inputs = false;
-   const struct spirv_to_nir_options spirv_options = pvr_spirv_options(device);
 
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
       size_t stage_index = gfx_pipeline->stage_indices[stage];
@@ -3546,10 +3578,16 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       if (stage_index == ~0)
          continue;
 
+      const VkPipelineShaderStageCreateInfo *stage_info =
+         &pCreateInfo->pStages[stage_index];
+      const bool variable_pointers = pvr_shader_uses_variable_pointers(device, stage_info);
+      const struct spirv_to_nir_options spirv_options =
+         pvr_spirv_options(variable_pointers);
+
       result =
          vk_pipeline_shader_stage_to_nir(&device->vk,
                                          gfx_pipeline->base.pipeline_flags,
-                                         &pCreateInfo->pStages[stage_index],
+                                         stage_info,
                                          &spirv_options,
                                          pco_nir_options(),
                                          shader_mem_ctx,
@@ -3560,6 +3598,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       pvr_early_init_shader_data(&shader_data[stage],
                                  nir_shaders[stage],
                                  pCreateInfo);
+      shader_data[stage].common.variable_storage_buffer_pointers =
+         variable_pointers;
       if (stage == MESA_SHADER_VERTEX) {
          nir_shader *vertex = nir_shaders[stage];
          shader_data[stage].vs.omit_default_point_size =
