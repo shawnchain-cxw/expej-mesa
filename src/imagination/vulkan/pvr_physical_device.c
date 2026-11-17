@@ -24,6 +24,7 @@
 
 #include "hwdef/rogue_hw_utils.h"
 
+#include "../expej_version.h"
 #include "pco/pco.h"
 #include "pco_uscgen_programs.h"
 
@@ -764,7 +765,8 @@ static bool pvr_physical_device_get_properties(
       /* Vulkan 1.2 / VK_KHR_driver_properties */
       .driverID = VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA,
       .driverName = "Imagination open-source Mesa driver",
-      .driverInfo = "Mesa " PACKAGE_VERSION MESA_GIT_SHA1,
+      .driverInfo = "Mesa " PACKAGE_VERSION MESA_GIT_SHA1
+                    " (" EXPEJ_VULKAN_VERSION ")",
       .conformanceVersion = {
          .major = 1,
          .minor = 3,
