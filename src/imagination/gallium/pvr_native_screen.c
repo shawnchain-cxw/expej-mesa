@@ -2675,7 +2675,19 @@ static int native_transfer_copy_locked(struct native_screen *screen, struct nati
 #endif
    if (screen->snapshot.owner == dst)
       screen->snapshot.active = false;
-   dst->revision = ++screen->resource_revision;
+   if (native_tracks_uploaded_alpha(dst)) {
+      /* The submit above has resolved any queued source writes. Match the
+       * physical view formats, and use only fully covered destinations.
+       */
+      bool opaque = full && !swizzle && !src->pending_clear &&
+                    src_format == src->base.format && dst_format == dst->base.format &&
+                    src_format == dst_format && native_tracks_uploaded_alpha(src) &&
+                    (native_opaque_alpha_levels(src) & BITFIELD_BIT(0));
+      native_record_alpha_write(screen, dst, BITFIELD_BIT(0),
+                                opaque ? BITFIELD_BIT(0) : 0);
+   } else {
+      dst->revision = ++screen->resource_revision;
+   }
    dst->pending_clear = false;
    dst->pristine_clear = false;
 #ifdef HAVE_POWERVR
