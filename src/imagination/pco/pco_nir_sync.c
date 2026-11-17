@@ -229,9 +229,13 @@ static nir_def *
 lower_subgroup_intrinsic(nir_builder *b, nir_instr *instr, void *cb_data)
 {
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   assert(intr->def.num_components == 1);
 
    switch (intr->intrinsic) {
+   case nir_intrinsic_rotate:
+   case nir_intrinsic_reduce:
+      /* In a scalar subgroup the only participating lane is the input lane. */
+      return intr->src[0].ssa;
+
    case nir_intrinsic_load_subgroup_size:
       return nir_imm_int(b, 1);
 
@@ -270,6 +274,8 @@ static bool is_subgroup_intrinsic(const nir_instr *instr,
    switch (intr->intrinsic) {
    case nir_intrinsic_load_subgroup_size:
    case nir_intrinsic_load_subgroup_invocation:
+   case nir_intrinsic_rotate:
+   case nir_intrinsic_reduce:
    case nir_intrinsic_load_num_subgroups:
    case nir_intrinsic_load_subgroup_id:
    case nir_intrinsic_first_invocation:
