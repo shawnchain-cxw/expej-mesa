@@ -115,16 +115,19 @@ enum {
    full_render_slots = 2, full_render_draws = 256,
    /* Keep 32 fence lifetimes while fitting medium batches in a single
     * slot. Splitting a batch can require reloading its attachments. */
-   short_render_slots = 30, short_render_draws = 26,
+   short_render_slots = 30, short_render_draws = 40,
    render_slots = full_render_slots + short_render_slots,
    render_draws = full_render_slots * full_render_draws + short_render_slots * short_render_draws,
    usc_cache_offset = render_draws * usc_slot_size, usc_cache_slots = 64,
-   large_usc_offset = 0x4000000,
+   large_usc_offset = 0x5000000,
    large_usc_slot_size = 1024 * 1024,
    scissor_offset = render_draws * render_command_stride,
    rt_slot_size = 8 * 1024 * 1024,
    render_va_size = 208 * 1024 * 1024,
 };
+
+static_assert(render_usc + usc_cache_offset + usc_cache_slots * shader_slot <= large_usc_offset,
+              "The draw USC arena must end before the large shader arena.");
 
 static_assert(full_render_draws * 2 * sizeof(uint32_t) <= page_size,
               "Scissor table must fit in a render slot page.");
@@ -6173,8 +6176,10 @@ static bool native_finish_draws_locked(struct native_screen *screen)
 }
 
 enum {
-   compute_pds_offset = 0x600000,
-   compute_usc_offset = 0x3000000,
+   /* Place compute after the expanded draw arenas and preserve the
+    * original compute shader span before the large graphics shaders. */
+   compute_pds_offset = 0x800000,
+   compute_usc_offset = 0x4000000,
    compute_shader_bytes = 128 * 1024,
    compute_shader_offset = compute_usc_offset + PVR_NATIVE_CDM_USC_BYTES,
    compute_shader_limit = large_usc_offset - compute_shader_offset,
