@@ -141,6 +141,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_external_semaphore_fd = PVR_USE_WSI_PLATFORM,
       .KHR_format_feature_flags2 = true,
       .KHR_get_memory_requirements2 = true,
+      .KHR_global_priority = true,
       .KHR_incremental_present = PVR_USE_WSI_PLATFORM,
       .KHR_image_format_list = true,
       .KHR_imageless_framebuffer = true,
@@ -322,6 +323,7 @@ static void pvr_physical_device_get_supported_features(
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
       .vulkanMemoryModelAvailabilityVisibilityChains = false,
+      .globalPriorityQuery = true,
       .shaderOutputViewportIndex = false,
       .shaderOutputLayer = false,
       .subgroupBroadcastDynamicId = true,
@@ -1292,7 +1294,18 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
          p->queueFamilyProperties = pvr_queue_families[i];
 
          vk_foreach_struct (ext, p->pNext) {
-            vk_debug_ignored_stype(ext->sType);
+            switch (ext->sType) {
+            case VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR: {
+               VkQueueFamilyGlobalPriorityPropertiesKHR *priorities = (void *)ext;
+               priorities->priorityCount = 2;
+               priorities->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+               priorities->priorities[1] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+               break;
+            }
+            default:
+               vk_debug_ignored_stype(ext->sType);
+               break;
+            }
          }
       }
    }

@@ -76,6 +76,22 @@ static VkResult pvr_queue_init(struct pvr_device *device,
    struct pvr_compute_ctx *query_ctx;
    struct pvr_render_ctx *gfx_ctx;
    VkResult result;
+   enum pvr_winsys_ctx_priority priority = PVR_WINSYS_CTX_PRIORITY_MEDIUM;
+   const VkDeviceQueueGlobalPriorityCreateInfoKHR *global_priority =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
+
+   if (global_priority) {
+      switch (global_priority->globalPriority) {
+      case VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR:
+         priority = PVR_WINSYS_CTX_PRIORITY_LOW;
+         break;
+      case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR:
+         break;
+      default:
+         return vk_error(device, VK_ERROR_NOT_PERMITTED_KHR);
+      }
+   }
 
    *queue = (struct pvr_queue){ 0 };
 
@@ -90,27 +106,19 @@ static VkResult pvr_queue_init(struct pvr_device *device,
          goto err_vk_queue_finish;
    }
 
-   result = pvr_arch_transfer_ctx_create(device,
-                                         PVR_WINSYS_CTX_PRIORITY_MEDIUM,
-                                         &transfer_ctx);
+   result = pvr_arch_transfer_ctx_create(device, priority, &transfer_ctx);
    if (result != VK_SUCCESS)
       goto err_vk_queue_finish;
 
-   result = pvr_arch_compute_ctx_create(device,
-                                        PVR_WINSYS_CTX_PRIORITY_MEDIUM,
-                                        &compute_ctx);
+   result = pvr_arch_compute_ctx_create(device, priority, &compute_ctx);
    if (result != VK_SUCCESS)
       goto err_transfer_ctx_destroy;
 
-   result = pvr_arch_compute_ctx_create(device,
-                                        PVR_WINSYS_CTX_PRIORITY_MEDIUM,
-                                        &query_ctx);
+   result = pvr_arch_compute_ctx_create(device, priority, &query_ctx);
    if (result != VK_SUCCESS)
       goto err_compute_ctx_destroy;
 
-   result = pvr_arch_render_ctx_create(device,
-                                       PVR_WINSYS_CTX_PRIORITY_MEDIUM,
-                                       &gfx_ctx);
+   result = pvr_arch_render_ctx_create(device, priority, &gfx_ctx);
    if (result != VK_SUCCESS)
       goto err_query_ctx_destroy;
 
