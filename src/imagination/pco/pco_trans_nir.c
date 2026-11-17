@@ -1149,9 +1149,10 @@ fetch_indexed_descriptor_base(trans_ctx *tctx, nir_src src,
          index = scalar;
       }
 
+      pco_ref stride_reg = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, stride_reg, pco_ref_imm32(*stride));
       *offset = pco_ref_new_ssa32(tctx->func);
-      pco_imul32(&tctx->b, *offset, index, pco_ref_val16(*stride),
-                 pco_ref_null());
+      pco_imul32(&tctx->b, *offset, index, stride_reg, pco_ref_null());
    }
 
    return base;
