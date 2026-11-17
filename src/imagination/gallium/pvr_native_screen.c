@@ -5933,6 +5933,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    struct native_render_batch *batch = &render->batch;
    if (!batch->count)
       return !screen->lost;
+   unsigned draw_count = batch->count;
    batch->count = 0;
    if (screen->lost)
       return false;
@@ -5961,6 +5962,14 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    }
 
    const struct pvr_native_draw_streams *commands = &batch->streams;
+   /* For short color-only batches, prefer one shared fragment command
+    * over a separate PR command. Both streams must include identical
+    * attachment loads, stores and snapshot reload state.
+    */
+   if (draw_count <= 3 && !batch->depth && !batch->flags &&
+       !batch->external_shader_writes && batch->geometry_can_overlap &&
+       !memcmp(commands->fragment, commands->partial_fragment, sizeof(commands->fragment)))
+      batch->flags |= DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE;
    const struct pvr_native_fw_stream jobs[] = {
       {commands->geometry, sizeof(commands->geometry)},
       {commands->partial_fragment, sizeof(commands->partial_fragment)},
