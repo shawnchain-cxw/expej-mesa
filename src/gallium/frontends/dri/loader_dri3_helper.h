@@ -82,7 +82,7 @@ struct loader_dri3_buffer {
 };
 
 
-#define LOADER_DRI3_MAX_BACK   4
+#define LOADER_DRI3_MAX_BACK   8
 #define LOADER_DRI3_BACK_ID(i) (i)
 #define LOADER_DRI3_FRONT_ID   (LOADER_DRI3_MAX_BACK)
 
@@ -152,7 +152,9 @@ struct loader_dri3_drawable {
    /* Last received UST/MSC values from present notify msc event */
    uint64_t notify_ust, notify_msc;
 
-   struct loader_dri3_buffer *buffers[LOADER_DRI3_NUM_BUFFERS];
+   struct loader_dri3_buffer **buffers;
+   /* Preserve the layout used by the separately built GLX and EGL loaders. */
+   uintptr_t reserved_buffer_storage[4];
    int cur_back;
    int cur_num_back;
    int max_num_back;

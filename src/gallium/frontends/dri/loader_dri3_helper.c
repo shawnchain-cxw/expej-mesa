@@ -280,13 +280,25 @@ dri3_fence_await(xcb_connection_t *c, struct loader_dri3_drawable *draw,
    }
 }
 
+static bool
+dri3_is_xwayland(const struct loader_dri3_drawable *draw)
+{
+   static xcb_extension_t xwayland = { "XWAYLAND", 0 };
+   const xcb_query_extension_reply_t *extension =
+      xcb_get_extension_data(draw->conn, &xwayland);
+   return extension && extension->present;
+}
+
 static void
 dri3_update_max_num_back(struct loader_dri3_drawable *draw)
 {
    switch (draw->last_present_mode) {
    case XCB_PRESENT_COMPLETE_MODE_FLIP: {
       if (draw->swap_interval == 0)
-         draw->max_num_back = 4;
+         draw->max_num_back =
+            draw->type == LOADER_DRI3_DRAWABLE_WINDOW &&
+            draw->dri_screen_render_gpu == draw->dri_screen_display_gpu &&
+            dri3_is_xwayland(draw) ? LOADER_DRI3_MAX_BACK : 4;
       else
          draw->max_num_back = 3;
 
@@ -447,8 +459,9 @@ loader_dri3_drawable_fini(struct loader_dri3_drawable *draw)
 
    driDestroyDrawable(draw->dri_drawable);
 
-   for (i = 0; i < ARRAY_SIZE(draw->buffers); i++)
+   for (i = 0; i < LOADER_DRI3_NUM_BUFFERS; i++)
       dri3_free_render_buffer(draw, i);
+   free(draw->buffers);
 
    if (draw->special_event) {
       xcb_void_cookie_t cookie =
@@ -486,6 +499,10 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
    xcb_get_geometry_cookie_t cookie;
    xcb_get_geometry_reply_t *reply;
    xcb_generic_error_t *error;
+
+   draw->buffers = calloc(LOADER_DRI3_NUM_BUFFERS, sizeof(*draw->buffers));
+   if (!draw->buffers)
+      return 1;
 
    draw->conn = conn;
    draw->vtable = vtable;
@@ -540,13 +557,15 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
                                             type == LOADER_DRI3_DRAWABLE_PIXMAP, draw);
 
    if (!draw->dri_drawable)
-      return 1;
+      goto fail;
 
    cookie = xcb_get_geometry(draw->conn, draw->drawable);
    reply = xcb_get_geometry_reply(draw->conn, cookie, &error);
    if (reply == NULL || error != NULL) {
       driDestroyDrawable(draw->dri_drawable);
-      return 1;
+      free(reply);
+      free(error);
+      goto fail;
    }
 
    draw->screen = get_screen_for_root(draw->conn, reply->root);
@@ -563,6 +582,13 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
    loader_dri3_set_swap_interval(draw, draw->swap_interval);
 
    return 0;
+
+fail:
+   cnd_destroy(&draw->event_cnd);
+   mtx_destroy(&draw->mtx);
+   free(draw->buffers);
+   draw->buffers = NULL;
+   return 1;
 }
 
 /* XXX this belongs in presentproto */
@@ -618,7 +644,7 @@ dri3_handle_present_event(struct loader_dri3_drawable *draw,
           */
          if (ce->mode == XCB_PRESENT_COMPLETE_MODE_COPY &&
              draw->last_present_mode == XCB_PRESENT_COMPLETE_MODE_FLIP) {
-            for (int b = 0; b < ARRAY_SIZE(draw->buffers); b++) {
+            for (int b = 0; b < LOADER_DRI3_NUM_BUFFERS; b++) {
                if (draw->buffers[b])
                   draw->buffers[b]->reallocate = true;
             }
@@ -629,7 +655,7 @@ dri3_handle_present_event(struct loader_dri3_drawable *draw,
           */
          if (ce->mode == XCB_PRESENT_COMPLETE_MODE_SUBOPTIMAL_COPY &&
              draw->last_present_mode != ce->mode) {
-            for (int b = 0; b < ARRAY_SIZE(draw->buffers); b++) {
+            for (int b = 0; b < LOADER_DRI3_NUM_BUFFERS; b++) {
                if (draw->buffers[b])
                   draw->buffers[b]->reallocate = true;
             }
@@ -648,7 +674,7 @@ dri3_handle_present_event(struct loader_dri3_drawable *draw,
       xcb_present_idle_notify_event_t *ie = (void *) ge;
       int b;
 
-      for (b = 0; b < ARRAY_SIZE(draw->buffers); b++) {
+      for (b = 0; b < LOADER_DRI3_NUM_BUFFERS; b++) {
          struct loader_dri3_buffer *buf = draw->buffers[b];
 
          if (buf && buf->pixmap == ie->pixmap)
@@ -1184,10 +1210,7 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
              * DMA-BUFs. Publish the producer fence before submitting Present,
              * including for the first pixmap before its mode is known.
              */
-            static xcb_extension_t xwayland = { "XWAYLAND", 0 };
-            const xcb_query_extension_reply_t *extension =
-               xcb_get_extension_data(draw->conn, &xwayland);
-            implicit_sync = extension && extension->present;
+            implicit_sync = dri3_is_xwayland(draw);
          }
 
          if (implicit_sync || (copy_mode && dri3_prepare_present_fence(draw, back))) {
