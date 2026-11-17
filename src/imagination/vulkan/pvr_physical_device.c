@@ -139,7 +139,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_external_memory_fd = true,
       .KHR_external_semaphore = PVR_USE_WSI_PLATFORM,
       .KHR_external_semaphore_fd = PVR_USE_WSI_PLATFORM,
-      .KHR_format_feature_flags2 = false,
+      .KHR_format_feature_flags2 = true,
       .KHR_get_memory_requirements2 = true,
       .KHR_incremental_present = PVR_USE_WSI_PLATFORM,
       .KHR_image_format_list = true,
@@ -172,6 +172,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_storage_buffer_storage_class = true,
       .KHR_swapchain = PVR_USE_WSI_PLATFORM,
       .KHR_swapchain_mutable_format = PVR_USE_WSI_PLATFORM,
+      .KHR_synchronization2 = true,
       .KHR_timeline_semaphore = true,
       .KHR_uniform_buffer_standard_layout = true,
       .KHR_vertex_attribute_divisor = true,
@@ -202,6 +203,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_separate_stencil_usage = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_replicated_composites = true,
+      .EXT_subgroup_size_control = true,
       .EXT_texel_buffer_alignment = false,
       .EXT_tooling_info = true,
       .EXT_transform_feedback = true,
@@ -336,6 +338,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.3 / VK_KHR_maintenance4 */
       .maintenance4 = true,
+      .synchronization2 = true,
+      .subgroupSizeControl = true,
+      .computeFullSubgroups = true,
 
       /* Vulkan 1.3 / VK_EXT_pipeline_creation_cache_control */
       .pipelineCreationCacheControl = true,
@@ -855,6 +860,12 @@ static bool pvr_physical_device_get_properties(
       .storageTexelBufferOffsetSingleTexelAlignment = true,
       .uniformTexelBufferOffsetAlignmentBytes = PVR_TEXEL_BUFFER_OFFSET_ALIGNMENT,
       .uniformTexelBufferOffsetSingleTexelAlignment = false,
+
+      /* PCO implements fixed scalar subgroups. */
+      .minSubgroupSize = 1,
+      .maxSubgroupSize = 1,
+      .maxComputeWorkgroupSubgroups = 128,
+      .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* Vulkan 1.3 / VK_KHR_maintenance4 */
       .maxBufferSize = max_memory_alloc_size,

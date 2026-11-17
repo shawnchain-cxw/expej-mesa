@@ -214,6 +214,9 @@ pvr_stage_mask(VkPipelineStageFlags2 stage_mask)
 
    if (stage_mask & (VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
                      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
                      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
                      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
                      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
@@ -234,7 +237,11 @@ pvr_stage_mask(VkPipelineStageFlags2 stage_mask)
       stages |= PVR_PIPELINE_STAGE_COMPUTE_BIT;
    }
 
-   if (stage_mask & (VK_PIPELINE_STAGE_TRANSFER_BIT))
+   if (stage_mask & (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+                     VK_PIPELINE_STAGE_2_COPY_BIT |
+                     VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+                     VK_PIPELINE_STAGE_2_BLIT_BIT |
+                     VK_PIPELINE_STAGE_2_CLEAR_BIT))
       stages |= PVR_PIPELINE_STAGE_TRANSFER_BIT;
 
    if (stage_mask & (VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT))

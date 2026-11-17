@@ -10436,9 +10436,6 @@ pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
-/* This is just enough to handle vkCmdPipelineBarrier().
- * TODO: Complete?
- */
 void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                        const VkDependencyInfo *pDependencyInfo)
 {
@@ -10446,8 +10443,8 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    const struct pvr_render_pass *const render_pass =
       state->render_pass_info.pass;
-   VkPipelineStageFlags vk_src_stage_mask = 0U;
-   VkPipelineStageFlags vk_dst_stage_mask = 0U;
+   VkPipelineStageFlags2 vk_src_stage_mask = 0;
+   VkPipelineStageFlags2 vk_dst_stage_mask = 0;
    bool is_stencil_store_load_needed;
    uint32_t required_stage_mask = 0U;
    uint32_t src_stage_mask;
@@ -10626,7 +10623,7 @@ void PVR_PER_ARCH(CmdSetEvent2)(VkCommandBuffer commandBuffer,
       .type = PVR_EVENT_TYPE_SET,
       .set_reset = {
          .event = event,
-         .wait_for_stage_mask = pvr_stage_mask_dst(stage_mask),
+         .wait_for_stage_mask = pvr_stage_mask_src(stage_mask),
       },
    };
 
