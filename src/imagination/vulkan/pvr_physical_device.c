@@ -1255,12 +1255,18 @@ err_out:
    return result;
 }
 
-const static VkQueueFamilyProperties pvr_queue_family_properties = {
-   .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT |
-                 VK_QUEUE_TRANSFER_BIT,
-   .queueCount = PVR_MAX_QUEUES,
-   .timestampValidBits = 0,
-   .minImageTransferGranularity = { 1, 1, 1 },
+static const VkQueueFamilyProperties pvr_queue_families[] = {
+   {
+      .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT |
+                    VK_QUEUE_TRANSFER_BIT,
+      .queueCount = PVR_MAX_QUEUES,
+      .minImageTransferGranularity = { 1, 1, 1 },
+   },
+   {
+      .queueFlags = VK_QUEUE_TRANSFER_BIT,
+      .queueCount = 1,
+      .minImageTransferGranularity = { 1, 1, 1 },
+   },
 };
 
 void pvr_GetPhysicalDeviceQueueFamilyProperties2(
@@ -1273,11 +1279,13 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
                           pQueueFamilyProperties,
                           pQueueFamilyPropertyCount);
 
-   vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
-      p->queueFamilyProperties = pvr_queue_family_properties;
+   for (unsigned i = 0; i < ARRAY_SIZE(pvr_queue_families); i++) {
+      vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
+         p->queueFamilyProperties = pvr_queue_families[i];
 
-      vk_foreach_struct (ext, p->pNext) {
-         vk_debug_ignored_stype(ext->sType);
+         vk_foreach_struct (ext, p->pNext) {
+            vk_debug_ignored_stype(ext->sType);
+         }
       }
    }
 }
