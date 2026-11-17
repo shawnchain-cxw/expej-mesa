@@ -22,6 +22,8 @@
  *
  */
 
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
+
 #ifndef NIR_BLEND_H
 #define NIR_BLEND_H
 

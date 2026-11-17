@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: MIT */
+
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
 #ifndef PVR_NATIVE_NIR_H
 #define PVR_NATIVE_NIR_H
 

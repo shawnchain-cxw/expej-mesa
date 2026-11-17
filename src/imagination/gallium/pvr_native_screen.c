@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: MIT */
+
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
 #include "pvr_native_screen.h"
 
 #include "../expej_version.h"

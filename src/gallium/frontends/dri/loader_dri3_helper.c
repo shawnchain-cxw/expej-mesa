@@ -21,6 +21,8 @@
  * OF THIS SOFTWARE.
  */
 
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>

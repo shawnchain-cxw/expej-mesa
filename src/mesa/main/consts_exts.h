@@ -23,6 +23,8 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
+
 /**
  * \file consts_exts.h
  * Mesa Constants and GL Extensions data structures.

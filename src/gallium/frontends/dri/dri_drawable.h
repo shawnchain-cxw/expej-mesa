@@ -25,6 +25,8 @@
  *
  **************************************************************************/
 
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
+
 #ifndef DRI_DRAWABLE_H
 #define DRI_DRAWABLE_H
 

@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
+
 /* Keep the original PCO grouping pass and schedule the wait on physical
  * registers, where both source and return spans of a request are known.
  */

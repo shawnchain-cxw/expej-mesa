@@ -21,6 +21,8 @@
  * OF THIS SOFTWARE.
  */
 
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
+
 #ifndef LOADER_DRI3_HEADER_H
 #define LOADER_DRI3_HEADER_H
 
