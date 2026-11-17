@@ -1387,6 +1387,7 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
 
    /* Massive copy :( */
    *state = *frag;
+   state->flags.disable_pixel_merging = true;
 
    assert(state->fw_stream_len >=
           pbe_reg_byte_offset + sizeof(job->pr_pbe_reg_words));

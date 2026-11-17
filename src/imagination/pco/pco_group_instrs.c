@@ -930,15 +930,18 @@ static pco_block *mark_unread_sample_alpha(pco_shader *shader)
    return block;
 }
 
-static void trim_unread_sample_alpha(pco_instr *instr)
+static void trim_unread_sample_alpha(pco_instr *instr, bool allow_scheduled)
 {
    if (!instr->omit_sample_alpha)
       return;
 
    assert(ordinary_tagged_sample(instr));
    instr->omit_sample_alpha = false;
-   /* Preserve the tested four-word shape of a request with SCHEDSWAP. */
-   if (pco_instr_get_schedswap(instr) != PCO_SCHEDSWAP_NONE)
+   /* This BVNC also supports RGB results on normal SCHEDSWAP requests. */
+   enum pco_schedswap swap = pco_instr_get_schedswap(instr);
+   if (swap != PCO_SCHEDSWAP_NONE &&
+       (!allow_scheduled || swap != PCO_SCHEDSWAP_SWAP ||
+        pco_instr_get_mcu_cache_mode_ld(instr) != PCO_MCU_CACHE_MODE_LD_NORMAL))
       return;
 
    instr->dest[0] = pco_ref_chans(instr->dest[0], 3);
@@ -1523,7 +1526,39 @@ static bool sink_scalar_alu_across_copy_in_block(pco_block *block)
  */
 #define OUTPUT_SAT_WINDOW 64
 
-static bool output_sat_fp_allowed(const pco_shader *shader)
+/* Protected coordinate adds stay untouched by the output fold. Require
+ * every use to lead directly to a texture coordinate through copies.
+ */
+static bool output_sat_coordinate_only(nir_def *def, unsigned depth)
+{
+   bool used = false;
+   nir_foreach_use_including_if (use, def) {
+      if (nir_src_is_if(use))
+         return false;
+
+      nir_instr *instr = nir_src_parent_instr(use);
+      bool coordinate = false;
+      if (instr->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         for (unsigned i = 0; i < tex->num_srcs; ++i)
+            coordinate |= &tex->src[i].src == use &&
+                          tex->src[i].src_type == nir_tex_src_coord;
+      } else if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         coordinate = intr->intrinsic == nir_intrinsic_smp_pco && &intr->src[0] == use;
+      } else if (depth && instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         coordinate = nir_op_is_vec_or_mov(alu->op) &&
+                      output_sat_coordinate_only(&alu->def, depth - 1);
+      }
+      if (!coordinate)
+         return false;
+      used = true;
+   }
+   return used;
+}
+
+static bool check_output_fp_controls(const pco_shader *shader, bool allow_coordinate_adds)
 {
    if (shader->stage != MESA_SHADER_FRAGMENT || shader->is_internal ||
        shader->is_grouped || !shader->is_legalized || !shader->nir ||
@@ -1538,6 +1573,11 @@ static bool output_sat_fp_allowed(const pco_shader *shader)
             nir_alu_instr *alu = nir_instr_as_alu(instr);
             switch (alu->op) {
             case nir_op_fadd:
+               if (allow_coordinate_adds && alu->def.bit_size == 32 &&
+                   alu->fp_math_ctrl == (nir_fp_no_contract | nir_fp_no_transform) &&
+                   output_sat_coordinate_only(&alu->def, 3))
+                  break;
+               FALLTHROUGH;
             case nir_op_fsub:
             case nir_op_fmul:
             case nir_op_ffma:
@@ -1550,6 +1590,11 @@ static bool output_sat_fp_allowed(const pco_shader *shader)
       }
    }
    return true;
+}
+
+static bool output_sat_fp_allowed(const pco_shader *shader)
+{
+   return check_output_fp_controls(shader, false);
 }
 
 static bool output_sat_temp(pco_ref ref, unsigned chans)
@@ -1664,6 +1709,15 @@ static bool output_sat_window_instr(const pco_instr *instr)
    return true;
 }
 
+static bool output_sat_scalar_clamp(const pco_instr *instr, pco_ref lane)
+{
+   return instr && instr->op == PCO_OP_FADD && instr->num_srcs == 2 &&
+          output_sat_window_instr(instr) && pco_instr_get_sat(instr) &&
+          pco_refs_are_equal(instr->dest[0], lane, true) &&
+          output_sat_temp(instr->src[0], 1) &&
+          pco_refs_are_equal(instr->src[1], pco_zero, true);
+}
+
 static bool output_sat_reads(const pco_instr *instr, pco_ref ref)
 {
    pco_foreach_instr_src (src, instr) {
@@ -1724,7 +1778,7 @@ static bool output_sat_only_use(pco_instr *writer, pco_ref value,
 }
 
 static bool output_sat_clear_until(pco_instr *producer, pco_instr *pack,
-                                   pco_instr *clamp, pco_ref value,
+                                   pco_instr *clamp, pco_instr *other_clamp, pco_ref value,
                                    bool forbid_early_reads)
 {
    bool before_clamp = true;
@@ -1737,7 +1791,7 @@ static bool output_sat_clear_until(pco_instr *producer, pco_instr *pack,
          return false;
       if (instr == clamp) {
          before_clamp = false;
-      } else if (output_sat_writes(instr, value) ||
+      } else if ((instr != other_clamp && output_sat_writes(instr, value)) ||
                  (forbid_early_reads && before_clamp && output_sat_reads(instr, value))) {
          return false;
       }
@@ -1769,29 +1823,39 @@ static bool output_sat_try_pack(pco_instr *pack)
       return false;
    pco_ref lane[2] = { pco_ref_chans(pack->src[0], 1),
                        pco_ref_offset(pco_ref_chans(pack->src[0], 1), 1) };
-   pco_instr *clamp = output_sat_previous_write(pack, lane[0]);
-   if (!clamp || clamp != output_sat_previous_write(pack, lane[1]) ||
-       !output_sat_plain_clamp(clamp))
+   pco_instr *clamp[2] = { output_sat_previous_write(pack, lane[0]),
+                          output_sat_previous_write(pack, lane[1]) };
+   if (!clamp[0] || !clamp[1])
       return false;
-   unsigned c[2];
+
+   bool paired = clamp[0] == clamp[1];
+   if (paired && !output_sat_plain_clamp(clamp[0]))
+      return false;
+   pco_ref value[2];
+   unsigned src_index[2] = {0};
    for (unsigned l = 0; l < 2; ++l) {
-      c[l] = pco_refs_are_equal(clamp->dest[0], lane[l], true) ? 0 : 1;
-      if (!pco_refs_are_equal(clamp->dest[c[l]], lane[l], true))
+      if (paired) {
+         unsigned slot = pco_refs_are_equal(clamp[l]->dest[0], lane[l], true) ? 0 : 1;
+         if (!pco_refs_are_equal(clamp[l]->dest[slot], lane[l], true))
+            return false;
+         src_index[l] = 2 * slot;
+      } else if (!output_sat_scalar_clamp(clamp[l], lane[l])) {
          return false;
+      }
+      value[l] = clamp[l]->src[src_index[l]];
    }
-   if (c[0] == c[1])
+   if (paired && src_index[0] == src_index[1])
       return false;
-   pco_ref value[2] = {clamp->src[2 * c[0]], clamp->src[2 * c[1]]};
-   pco_instr *producer = output_sat_previous_write(clamp, value[0]);
-   if (!producer || producer != output_sat_previous_write(clamp, value[1]) ||
+   pco_instr *producer = output_sat_previous_write(clamp[0], value[0]);
+   if (!producer || producer != output_sat_previous_write(clamp[1], value[1]) ||
        !output_sat_pair(producer) || pco_instr_get_sat(producer))
       return false;
    unsigned d[2];
    for (unsigned l = 0; l < 2; ++l) {
       d[l] = pco_refs_are_equal(producer->dest[0], value[l], true) ? 0 : 1;
       if (!pco_refs_are_equal(producer->dest[d[l]], value[l], true) ||
-          !output_sat_only_use(producer, value[l], clamp, 2 * c[l]) ||
-          !output_sat_only_use(clamp, lane[l], pack, 0))
+          !output_sat_only_use(producer, value[l], clamp[l], src_index[l]) ||
+          !output_sat_only_use(clamp[l], lane[l], pack, 0))
          return false;
    }
    if (d[0] == d[1])
@@ -1805,20 +1869,22 @@ static bool output_sat_try_pack(pco_instr *pack)
    source.val = value[0].val;
    bool keep = value[1].val == value[0].val + 1 &&
                ref_src_map_valid(source, PCO_IO_S2, NULL) &&
-               output_sat_clear_until(producer, pack, clamp, value[0], false) &&
-               output_sat_clear_until(producer, pack, clamp, value[1], false);
+               output_sat_clear_until(producer, pack, clamp[0], clamp[1], value[0], false) &&
+               output_sat_clear_until(producer, pack, clamp[1], clamp[0], value[1], false);
    pco_ref dest[2] = {producer->dest[0], producer->dest[1]};
    if (!keep) {
+      if (!paired)
+         return false;
       dest[d[0]] = lane[0];
       dest[d[1]] = lane[1];
       if (!output_sat_pair_dests_valid(producer, dest) ||
-          !output_sat_clear_until(producer, pack, clamp, lane[0], true) ||
-          !output_sat_clear_until(producer, pack, clamp, lane[1], true))
+          !output_sat_clear_until(producer, pack, clamp[0], NULL, lane[0], true) ||
+          !output_sat_clear_until(producer, pack, clamp[1], NULL, lane[1], true))
          return false;
    }
 
    /* Whole-plan commit: no allocation, instruction move, format change, or
-    * half-pair SAT. The single original clamp group is now redundant.
+    * half-pair SAT. Each original clamp is now redundant.
     */
    pco_instr_set_sat(producer, true);
    if (keep)
@@ -1827,13 +1893,15 @@ static bool output_sat_try_pack(pco_instr *pack)
       producer->dest[0] = dest[0];
       producer->dest[1] = dest[1];
    }
-   pco_instr_delete(clamp);
+   if (!paired)
+      pco_instr_delete(clamp[1]);
+   pco_instr_delete(clamp[0]);
    return true;
 }
 
 /* The other lane of an output pack may be a constant or already saturated.
- * Fold an independently clamped scalar without splitting an existing pair or
- * changing a physical register. The same default-FP gate applies to both forms.
+ * Fold an independently clamped scalar into its producer. Use the clamp's
+ * destination if its earlier definition is dead before the producer.
  */
 static bool output_sat_try_scalar_pack(pco_instr *pack)
 {
@@ -1841,36 +1909,33 @@ static bool output_sat_try_scalar_pack(pco_instr *pack)
    for (unsigned l = 0; l < 2; ++l) {
       pco_ref lane = pco_ref_offset(pco_ref_chans(pack->src[0], 1), l);
       pco_instr *clamp = output_sat_previous_write(pack, lane);
-      if (!clamp || clamp->op != PCO_OP_FADD || clamp->num_dests != 1 ||
-          clamp->num_srcs != 2 || !output_sat_window_instr(clamp) ||
-          !pco_instr_get_sat(clamp) ||
-          !pco_refs_are_equal(clamp->dest[0], lane, true) ||
-          !pco_refs_are_equal(clamp->src[0], lane, true) ||
-          !pco_refs_are_equal(clamp->src[1], pco_zero, true))
+      if (!output_sat_scalar_clamp(clamp, lane))
          continue;
 
-      pco_instr *producer = output_sat_previous_write(clamp, lane);
+      pco_ref value = clamp->src[0];
+      pco_instr *producer = output_sat_previous_write(clamp, value);
       if (!producer || (producer->op != PCO_OP_FADD &&
                         producer->op != PCO_OP_FMUL &&
                         producer->op != PCO_OP_FMAD) ||
           producer->num_dests != 1 ||
           producer->num_srcs != (producer->op == PCO_OP_FMAD ? 3 : 2) ||
           !output_sat_window_instr(producer) || pco_instr_get_sat(producer) ||
-          !pco_refs_are_equal(producer->dest[0], lane, true) ||
-          !output_sat_only_use(producer, lane, clamp, 0) ||
-          !output_sat_only_use(clamp, lane, pack, 0))
+          !pco_refs_are_equal(producer->dest[0], value, true) ||
+          !output_sat_only_use(producer, value, clamp, 0) ||
+          !output_sat_only_use(clamp, lane, pack, 0) ||
+          (!pco_refs_are_equal(lane, value, true) &&
+           !output_sat_clear_until(producer, pack, clamp, NULL, lane, true)))
          continue;
       producers[l] = producer;
       clamps[l] = clamp;
    }
 
-   /* Plans use distinct single-word destinations. No source, destination,
-    * group pairing, pack position or format changes; remove only each clamp.
-    */
+   /* The final pack still reads the same two adjacent words. */
    bool progress = false;
    for (unsigned l = 0; l < 2; ++l) {
       if (!producers[l])
          continue;
+      producers[l]->dest[0] = clamps[l]->dest[0];
       pco_instr_set_sat(producers[l], true);
       pco_instr_delete(clamps[l]);
       progress = true;
@@ -1962,7 +2027,7 @@ static bool fold_output_sat_in_block(pco_shader *shader, pco_block *block)
    if (func->type != PCO_FUNC_TYPE_ENTRYPOINT || func->num_params ||
        !list_is_singular(&func->body) ||
        pco_cf_node_head(&func->body) != &block->cf_node ||
-       !output_sat_fp_allowed(shader))
+       !check_output_fp_controls(shader, true))
       return false;
    bool progress = false;
    unsigned pending = 0;
@@ -2477,11 +2542,6 @@ static bool free_counter_split(pco_instr *pair, pco_instr lane[2])
    return ready_issue_commutes(&lane[0], &lane[1]);
 }
 
-/* Expand one mixed-ready pair inside a bounded pure window. Backward closure
- * moves every physical predecessor needed by the next request. A whole-suffix
- * DRC permutation preserves each request's own wait after moving the first
- * request to the free counter. No mutation is made before all proofs succeed.
- */
 static bool free_counter_reads_result(const pco_instr *instr,
                                       const pco_instr *pending)
 {
@@ -2493,6 +2553,10 @@ static bool free_counter_reads_result(const pco_instr *instr,
    return false;
 }
 
+/* Move the next request and its independent predecessors before the wait.
+ * A mixed-ready add pair can be split when its ready lane prepares the
+ * request. Keep each request's wait by renaming both counters in the suffix.
+ */
 static pco_instr *try_free_counter_issue(pco_instr *wait, pco_instr *pending)
 {
    if (wait->op != PCO_OP_WDF || !has_known_reuse_spans(wait) ||
@@ -2517,12 +2581,8 @@ static pco_instr *try_free_counter_issue(pco_instr *wait, pco_instr *pending)
       if (!pair && free_counter_split(next, lane)) {
          bool first = independent_of_sample(&lane[0], pending);
          bool second = independent_of_sample(&lane[1], pending);
-         /* Keep independently computable arithmetic paired when only its
-          * writeback location is busy. Split only a true result consumer;
-          * write-only hazards need a different allocation/cost treatment.
-          */
-         if (first != second &&
-             free_counter_reads_result(&lane[first ? 1 : 0], pending)) {
+         /* A write to the pending result must also stay after the wait. */
+         if (first != second) {
             pair = next;
             ready = first ? 0 : 1;
             pair_at = count;
@@ -2533,8 +2593,7 @@ static pco_instr *try_free_counter_issue(pco_instr *wait, pco_instr *pending)
       }
       window[count++] = next;
    }
-   if (!pair || !sample || !free_counter_sample(pending) ||
-       !free_counter_sample(sample) ||
+   if (!sample || !free_counter_sample(sample) ||
        pco_ref_get_drc(sample->src[0]) != pco_ref_get_drc(wait->src[0]) ||
        !independent_sample_pair(pending, sample) || !free_counter_suffix(sample))
       return NULL;
@@ -2545,12 +2604,17 @@ static pco_instr *try_free_counter_issue(pco_instr *wait, pco_instr *pending)
             move[i] = true;
       }
    }
-   if (!move[pair_at + ready] || move[pair_at + (ready ^ 1)])
+   if (pair && (!move[pair_at + ready] || move[pair_at + (ready ^ 1)]))
       return NULL;
+   bool overlaps_result_use = false;
    for (unsigned i = 0; i < count; ++i) {
       if (move[i] && !independent_of_sample(window[i], pending))
          return NULL;
+      if (!move[i] && free_counter_reads_result(window[i], pending))
+         overlaps_result_use = true;
    }
+   if (!overlaps_result_use)
+      return NULL;
 
    /* The original wait drains the only prefix request. Everything from the
     * next SMP onward had a verified empty-entry/empty-exit pairing, so swap
@@ -2561,24 +2625,25 @@ static pco_instr *try_free_counter_issue(pco_instr *wait, pco_instr *pending)
       if (i->op == PCO_OP_SMP || i->op == PCO_OP_WDF)
          i->src[0] = pco_ref_drc(pco_ref_get_drc(i->src[0]) ^ 1);
    }
-   pco_builder b;
    for (unsigned i = 0; i < count; ++i) {
       if (!move[i])
          continue;
-      if (window[i] == &lane[ready]) {
-         b = pco_builder_create(wait->parent_block->parent_func,
-                                pco_cursor_before_instr(wait));
+      if (pair && window[i] == &lane[ready]) {
+         pco_builder b = pco_builder_create(wait->parent_block->parent_func,
+                                            pco_cursor_before_instr(wait));
          pco_fadd(&b, lane[ready].dest[0], lane[ready].src[0], lane[ready].src[1]);
       } else {
          list_del(&window[i]->link);
          list_add(&window[i]->link, wait->link.prev);
       }
    }
-   pco_instr *late = &lane[ready ^ 1];
-   b = pco_builder_create(wait->parent_block->parent_func,
-                          pco_cursor_before_instr(pair));
-   pco_fadd(&b, late->dest[0], late->src[0], late->src[1]);
-   pco_instr_delete(pair);
+   if (pair) {
+      pco_instr *late = &lane[ready ^ 1];
+      pco_builder b = pco_builder_create(wait->parent_block->parent_func,
+                                         pco_cursor_before_instr(pair));
+      pco_fadd(&b, late->dest[0], late->src[0], late->src[1]);
+      pco_instr_delete(pair);
+   }
    return sample;
 }
 
@@ -2615,6 +2680,712 @@ static bool is_matching_sample_wait(pco_instr *wait, const pco_instr *sample)
    return wait && wait->parent_block == sample->parent_block &&
           wait->op == PCO_OP_WDF && has_known_reuse_spans(wait) &&
           pco_refs_are_equal(wait->src[0], sample->src[0], false);
+}
+
+static uint64_t group_temp_mask(const pco_ref *refs, unsigned count);
+
+/* Protect an earlier outstanding request and every TEMP touched through
+ * this request's WDF. After WDF, also protect incoming values that are read
+ * before their next unconditional definition.
+ */
+static uint64_t coordinate_scratch_busy(pco_instr *copy, pco_instr *sample,
+                                        const pco_instr *other)
+{
+   uint64_t busy = other ? group_temp_mask(other->src, other->num_srcs) |
+                           group_temp_mask(other->dest, other->num_dests) : 0;
+   uint64_t defined = 0;
+   bool drained = false;
+   unsigned steps = 0;
+   for (pco_instr *i = copy; i && i->parent_block == copy->parent_block;
+        i = pco_next_instr(i)) {
+      if (++steps > 128)
+         return UINT64_MAX;
+      drained |= is_matching_sample_wait(i, sample);
+      uint64_t reads = group_temp_mask(i->src, i->num_srcs);
+      uint64_t writes = group_temp_mask(i->dest, i->num_dests);
+      busy |= drained ? reads & ~defined : reads | writes;
+      if (drained && pco_instr_has_default_exec(i))
+         defined |= writes;
+   }
+   return drained ? busy : UINT64_MAX;
+}
+
+/* Find the last scalar definition of each lane. A read before finding its
+ * definition means that the sample is not the only consumer. Keep the search
+ * within the current wait interval so any earlier outstanding request is
+ * still represented in the caller's pending state.
+ */
+static pco_instr *sample_coordinate_defs(pco_instr *sample, pco_ref coords,
+                                         pco_ref *defs[2])
+{
+   uint64_t missing = BITFIELD64_RANGE(coords.val, 2);
+   pco_instr *instr = sample;
+   for (unsigned steps = 0; steps < 4; ++steps) {
+      instr = pco_prev_instr(instr);
+      if (!instr || instr->parent_block != sample->parent_block)
+         break;
+
+      bool prep = is_sample_schedswap_prep(instr);
+      if (!prep && (instr->op != PCO_OP_SMP || !has_known_reuse_spans(instr)))
+         break;
+
+      pco_foreach_instr_dest (dest, instr) {
+         uint64_t written = group_temp_mask(dest, 1) & missing;
+         if (!written)
+            continue;
+         if (!prep || !output_sat_temp(*dest, 1))
+            return NULL;
+         defs[dest->val - coords.val] = dest;
+         missing &= ~written;
+      }
+
+      if (group_temp_mask(instr->src, instr->num_srcs) & missing)
+         break;
+      if (!missing)
+         return instr;
+   }
+   return NULL;
+}
+
+/* Redirect dedicated coordinate definitions within the existing TEMP allocation.
+ * The sample replaces both original coordinate registers before their next
+ * observable use.
+ */
+static void separate_sample_coordinates(pco_block *block)
+{
+   pco_func *func = block->parent_func;
+   pco_shader *shader = func->parent_shader;
+   unsigned temps = func->temps;
+   if (temps != shader->data.common.temps || temps > 32 ||
+       pvr_get_packed_bvnc(shader->ctx->dev_info) !=
+          PVR_BVNC_PACK(36, 56, 104, 183))
+      return;
+   const unsigned allocation = ALIGN_POT(temps, ROGUE_USRM_GRANULARITY_IN_REGISTERS);
+   const pco_instr *pending[2] = { NULL, NULL };
+
+   pco_foreach_instr_in_block (sample, block) {
+      if (sample->op != PCO_OP_SMP && sample->op != PCO_OP_WDF)
+         continue;
+      enum pco_drc drc = pco_ref_get_drc(sample->src[0]);
+      if (sample->op == PCO_OP_WDF) {
+         pending[drc] = NULL;
+         continue;
+      }
+      pending[drc] = sample;
+      if (!is_sample_schedswap_mode(sample))
+         continue;
+
+      pco_ref coords = sample->src[2], result = sample->dest[0];
+      unsigned channels = pco_ref_get_chans(result);
+      if (!output_sat_temp(coords, 2) || !output_sat_temp(result, channels) ||
+          coords.val < result.val || coords.val + 2 > result.val + channels)
+         continue;
+
+      pco_ref *defs[2] = { NULL, NULL };
+      pco_instr *first_def = sample_coordinate_defs(sample, coords, defs);
+      if (!first_def)
+         continue;
+
+      uint64_t busy = coordinate_scratch_busy(first_def, sample, pending[drc ^ 1]);
+      unsigned scratch = 0;
+      while (scratch + 2 <= allocation && (busy & BITFIELD64_RANGE(scratch, 2)))
+         scratch++;
+      if (scratch + 2 > allocation)
+         continue;
+      coords.val = scratch;
+      if (!ref_src_map_valid(coords, PCO_IO_S1, NULL))
+         continue;
+
+      defs[0]->val = scratch;
+      defs[1]->val = scratch + 1;
+      sample->src[2] = coords;
+      temps = MAX2(temps, scratch + 2);
+   }
+   func->temps = shader->data.common.temps = temps;
+}
+
+/* Put each coordinate add and copy in one group. The add for the second
+ * request can move across the first issue only if all physical refs commute.
+ */
+static pco_instr *try_pair_sample_coordinate_prepares(pco_instr *pair)
+{
+   if (pair->op != PCO_OP_FADD_PAIR || !output_sat_pair(pair) ||
+       !output_sat_default_mods(pair, false, false))
+      return NULL;
+
+   pco_instr *copy[2], *sample[2];
+   pco_instr *prev = pair;
+   for (unsigned n = 0; n < 2; ++n) {
+      copy[n] = pco_next_instr(prev);
+      if (!is_plain_alu_gap_copy(copy[n]) ||
+          copy[n]->parent_block != pair->parent_block ||
+          pco_ref_is_idx_reg(copy[n]->src[0]) ||
+          !ref_src_map_valid(copy[n]->src[0], PCO_IO_S3, NULL))
+         return NULL;
+      sample[n] = pco_next_instr(copy[n]);
+      if (!sample[n] || sample[n]->parent_block != pair->parent_block ||
+          !free_counter_sample(sample[n]) ||
+          !is_sample_schedswap_mode(sample[n]))
+         return NULL;
+      prev = sample[n];
+   }
+   if (pco_refs_are_equal(sample[0]->src[0], sample[1]->src[0], false))
+      return NULL;
+
+   unsigned first = overlaps_temp(pair->dest[1], sample[0]->src[2]);
+   pco_instr add[2] = { *pair, *pair };
+   for (unsigned n = 0; n < 2; ++n) {
+      unsigned lane = first ^ n;
+      add[n].op = PCO_OP_FADD;
+      add[n].num_dests = 1;
+      add[n].num_srcs = 2;
+      add[n].dest = &pair->dest[lane];
+      add[n].src = &pair->src[2 * lane];
+      memset(add[n].mod, 0, sizeof(add[n].mod));
+      pco_instr_set_rpt(&add[n], 1);
+
+      uint64_t writes = group_temp_mask(add[n].dest, 1) |
+                        group_temp_mask(copy[n]->dest, 1);
+      if (writes != group_temp_mask(&sample[n]->src[2], 1) ||
+          !is_pairable_scalar_alu(&add[n], 0) ||
+          !ready_issue_commutes(&add[n], copy[n]))
+         return NULL;
+   }
+   if (!ready_issue_commutes(&add[0], &add[1]) ||
+       !ready_issue_commutes(&add[1], copy[0]) ||
+       !independent_of_sample(&add[1], sample[0]))
+      return NULL;
+
+   pco_instr *insert[2] = { pair, copy[1] };
+   for (unsigned n = 0; n < 2; ++n) {
+      pco_builder b = pco_builder_create(pair->parent_block->parent_func,
+                                        pco_cursor_before_instr(insert[n]));
+      pco_fadd_mbyp(&b, add[n].dest[0], copy[n]->dest[0],
+                   add[n].src[0], add[n].src[1], copy[n]->src[0]);
+      pco_instr_delete(copy[n]);
+   }
+   pco_instr_delete(pair);
+   return sample[1];
+}
+
+/* Two adjacent, independent definitions can feed the sample in one group. */
+static pco_instr *try_pair_adjacent_sample_coordinates(pco_instr *add)
+{
+   if (add->op != PCO_OP_FADD || !is_pairable_scalar_alu(add, 0) ||
+       pco_instr_get_sat(add))
+      return NULL;
+
+   pco_instr *copy = pco_next_instr(add);
+   if (!is_plain_alu_gap_copy(copy) || copy->parent_block != add->parent_block ||
+       !ref_src_map_valid(copy->src[0], PCO_IO_S3, NULL) ||
+       !ready_issue_commutes(add, copy))
+      return NULL;
+
+   pco_instr *sample = pco_next_instr(copy);
+   if (!sample || sample->parent_block != add->parent_block ||
+       !free_counter_sample(sample) || !is_sample_schedswap_mode(sample))
+      return NULL;
+
+   pco_ref coords = sample->src[2];
+   if (!output_sat_temp(coords, 2) || !overlaps_temp(add->dest[0], coords) ||
+       !overlaps_temp(copy->dest[0], coords))
+      return NULL;
+
+   pco_builder b = pco_builder_create(add->parent_block->parent_func,
+                                      pco_cursor_before_instr(add));
+   pco_fadd_mbyp(&b, add->dest[0], copy->dest[0], add->src[0], add->src[1],
+                copy->src[0]);
+   pco_instr_delete(add);
+   pco_instr_delete(copy);
+   return sample;
+}
+
+static void pair_sample_coordinate_prepares(pco_block *block)
+{
+   pco_instr *instr = pco_first_instr(block);
+   while (instr && instr->parent_block == block) {
+      pco_instr *last = try_pair_sample_coordinate_prepares(instr);
+      if (!last)
+         last = try_pair_adjacent_sample_coordinates(instr);
+      instr = pco_next_instr(last ? last : instr);
+   }
+}
+
+/* Wait scheduling can leave two originally separate additions adjacent.
+ * Group just the two physical definitions of the next sample's coords.
+ */
+static void pair_final_sample_coordinate_adds(pco_block *block)
+{
+   pco_foreach_instr_in_block (sample, block) {
+      if (sample->op != PCO_OP_SMP || !free_counter_sample(sample) ||
+          !is_sample_schedswap_mode(sample) || !output_sat_temp(sample->src[2], 2))
+         continue;
+      pco_instr *second = pco_prev_instr(sample);
+      pco_instr *first = pco_prev_instr(second);
+      if (!first || first->parent_block != block || first->op != PCO_OP_FADD ||
+          !can_pair_scalar_alu(first, second))
+         continue;
+      const uint64_t coords = group_temp_mask(&sample->src[2], 1);
+      const uint64_t writes = group_temp_mask(first->dest, 1) |
+                              group_temp_mask(second->dest, 1);
+      if (writes != coords)
+         continue;
+
+      pco_builder b = pco_builder_create(block->parent_func, pco_cursor_before_instr(first));
+      pco_fadd_pair(&b, first->dest[0], second->dest[0], first->src[0], first->src[1],
+                    second->src[0], second->src[1], .sat = pco_instr_get_sat(first));
+      pco_instr_delete(first);
+      pco_instr_delete(second);
+   }
+}
+
+static void pair_reused_coordinate_add(pco_instr *add)
+{
+   pco_instr *prev = pco_prev_instr(add);
+   for (unsigned gap = 0; prev && prev->parent_block == add->parent_block && gap < 2;
+        ++gap, prev = pco_prev_instr(prev)) {
+      if (can_pair_scalar_alu(prev, add) || can_pair_scalar_alu(add, prev)) {
+         bool prev_first = can_pair_scalar_alu(prev, add);
+         list_del(&add->link);
+         list_add(&add->link, prev->link.prev);
+         pair_scalar_alu(prev_first ? prev : add, prev_first ? add : prev);
+         return;
+      }
+      if (!is_sample_schedswap_prep(prev) || !ready_issue_commutes(add, prev))
+         return;
+   }
+}
+
+struct sample_coordinate_value {
+   pco_ref src[2];
+   uint64_t inputs;
+};
+
+static bool sample_coordinate_values(pco_instr *i, struct sample_coordinate_value value[2])
+{
+   bool copy = i->op == PCO_OP_FADD_MBYP && i->num_dests == 2 && i->num_srcs == 3;
+   bool adds = i->op == PCO_OP_FADD_PAIR && output_sat_pair(i);
+   if ((!copy && !adds) || !output_sat_default_mods(i, false, false) ||
+       !output_sat_temp(i->dest[0], 1) || !output_sat_temp(i->dest[1], 1))
+      return false;
+   pco_instr *sample = pco_next_instr(i);
+   if (!sample || sample->parent_block != i->parent_block || sample->op != PCO_OP_SMP ||
+       !has_known_reuse_spans(sample) ||
+       !output_sat_temp(sample->src[2], 2) ||
+       group_temp_mask(i->dest, 2) != group_temp_mask(&sample->src[2], 1))
+      return false;
+
+   value[0].src[0] = i->src[0];
+   value[0].src[1] = i->src[1];
+   value[1].src[0] = i->src[2];
+   value[1].src[1] = adds ? i->src[3] : pco_ref_null();
+   for (unsigned lane = 0; lane < 2; ++lane) {
+      for (unsigned s = 0; s < 2; ++s) {
+         pco_ref ref = value[lane].src[s];
+         if (!pco_ref_is_null(ref) &&
+             (!pco_ref_is_reg(ref) || pco_ref_is_idx_reg(ref) ||
+              pco_ref_get_bits(ref) != 32 || !pco_ref_is_scalar(ref) ||
+              !ref_src_map_valid(ref, PCO_IO_S0 + s, NULL)))
+            return false;
+      }
+      value[lane].inputs = group_temp_mask(value[lane].src, 2);
+   }
+   return true;
+}
+
+/* Reuse a physical coordinate value when both operands still have
+ * their original bits. Treat sample destinations as undefined until
+ * the explicit wait completes.
+ */
+static void reuse_sample_coordinate_values(pco_block *block)
+{
+   pco_func *func = block->parent_func;
+   pco_shader *shader = func->parent_shader;
+   if (func->temps > 32 ||
+       pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183))
+      return;
+
+   uint64_t pending[2] = {0};
+   uint64_t defined = 0;
+   struct sample_coordinate_value previous[32];
+   pco_foreach_instr_in_block_safe (i, block) {
+      struct sample_coordinate_value value[2];
+      bool coords = sample_coordinate_values(i, value);
+      if (!coords && !has_known_reuse_spans(i) && !is_sample_schedswap_prep(i))
+         return;
+      if (pco_instr_has_exec_cnd(i) && !pco_instr_has_default_exec(i))
+         return;
+      if ((i->op == PCO_OP_DITR || i->op == PCO_OP_DITRP) &&
+          pco_instr_get_sched(i) != PCO_SCHED_WDF)
+         return;
+
+      uint64_t writes = group_temp_mask(i->dest, i->num_dests);
+      if (i->op == PCO_OP_SMP || i->op == PCO_OP_WDF) {
+         if (!has_known_reuse_spans(i) || i->src[0].val > PCO_DRC_1)
+            return;
+         enum pco_drc drc = pco_ref_get_drc(i->src[0]);
+         if (i->op == PCO_OP_SMP)
+            pending[drc] |= writes;
+         else
+            pending[drc] = 0;
+      }
+
+      unsigned reusable = 0, redundant = 0;
+      if (coords) {
+         for (unsigned lane = 0; lane < 2; ++lane) {
+            unsigned dest = i->dest[lane].val;
+            if (dest >= func->temps)
+               return;
+            uint64_t bit = BITFIELD64_BIT(dest);
+            if (((pending[0] | pending[1]) & (bit | value[lane].inputs)) ||
+                (writes & value[lane].inputs))
+               continue;
+            reusable |= BITFIELD_BIT(lane);
+            if ((defined & bit) &&
+                pco_refs_are_equal(value[lane].src[0], previous[dest].src[0], true) &&
+                pco_refs_are_equal(value[lane].src[1], previous[dest].src[1], true)) {
+               redundant |= BITFIELD_BIT(lane);
+               writes &= ~bit;
+            }
+         }
+      }
+      u_foreach_bit64 (reg, defined) {
+         if (writes & (BITFIELD64_BIT(reg) | previous[reg].inputs))
+            defined &= ~BITFIELD64_BIT(reg);
+      }
+      u_foreach_bit (lane, reusable) {
+         unsigned dest = i->dest[lane].val;
+         previous[dest] = value[lane];
+         defined |= BITFIELD64_BIT(dest);
+      }
+      if (!redundant)
+         continue;
+      if (redundant != 3) {
+         unsigned kept = redundant == 1 ? 1 : 0;
+         pco_builder b = pco_builder_create(func, pco_cursor_before_instr(i));
+         pco_ref *src = value[kept].src;
+         if (pco_ref_is_null(src[1])) {
+            pco_mbyp(&b, i->dest[kept], src[0]);
+         } else {
+            pco_instr *add = pco_fadd(&b, i->dest[kept], src[0], src[1]);
+            pair_reused_coordinate_add(add);
+         }
+      }
+      pco_instr_delete(i);
+   }
+}
+
+/* Leave both requests' physical sources intact until the retained wait. */
+/* Change an RGB accumulation's physical inputs without changing the add
+ * order or the grouping of its first two lanes.
+ */
+static bool rgb_sample_sum(pco_instr *pair, pco_instr *blue,
+                           const pco_ref left[3], const pco_ref right[3],
+                           const pco_ref new_left[3], const pco_ref new_right[3],
+                           bool apply)
+{
+   if (pair->op != PCO_OP_FADD_PAIR || !output_sat_pair(pair) ||
+       !output_sat_default_mods(pair, false, false) ||
+       blue->op != PCO_OP_FADD || !is_pairable_scalar_alu(blue, 0) ||
+       !output_sat_default_mods(blue, false, false))
+      return false;
+
+   for (unsigned lane = 0; lane < 3; ++lane) {
+      pco_ref *src = lane < 2 ? pair->src + 2 * lane : blue->src;
+      if (pco_ref_has_mods_set(src[0]) || pco_ref_has_mods_set(src[1]))
+         return false;
+      unsigned slot = pco_refs_are_equal(src[0], left[lane], true) ? 0 : 1;
+      if (!pco_refs_are_equal(src[slot], left[lane], true) ||
+          !pco_refs_are_equal(src[slot ^ 1], right[lane], true))
+         return false;
+      if (apply) {
+         src[slot].val = new_left[lane].val;
+         src[slot ^ 1].val = new_right[lane].val;
+      }
+   }
+   return true;
+}
+
+static bool sample_dead_temps(pco_instr *first, uint64_t dead)
+{
+   for (pco_instr *i = first; i && dead; i = pco_next_instr(i)) {
+      struct sample_coordinate_value values[2];
+      if (i->parent_block != first->parent_block ||
+          (!has_known_reuse_spans(i) && !output_sat_pair(i) &&
+           !sample_coordinate_values(i, values)) ||
+          !pco_instr_has_default_exec(i) ||
+          (pco_instr_has_rpt(i) && pco_instr_get_rpt(i) != 1 &&
+           !is_reuse_tail_instr(i)))
+         return false;
+      pco_foreach_instr_src (src, i) {
+         if (pco_ref_is_idx_reg(*src) || (group_temp_mask(src, 1) & dead))
+            return false;
+      }
+      pco_foreach_instr_dest (dest, i) {
+         if (pco_ref_is_idx_reg(*dest))
+            return false;
+         dead &= ~group_temp_mask(dest, 1);
+      }
+   }
+   return true;
+}
+
+/* Four independent samples can share two fences if each coordinate pair
+ * fits inside its own return span. Use the first pair's dead channels
+ * for the initial sum and preserve every arithmetic edge.
+ */
+static void batch_first_sample_quartet(pco_block *block)
+{
+   pco_func *func = block->parent_func;
+   pco_shader *shader = func->parent_shader;
+   if (pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183) ||
+       !func->temps || func->temps > 32)
+      return;
+
+   pco_instr *sample[5], *prep[5], *wait = NULL;
+   unsigned count = 0;
+   pco_foreach_instr_in_block (instr, block) {
+      if (instr->op == PCO_OP_WDF) {
+         wait = instr;
+         break;
+      }
+      if (instr->op == PCO_OP_SMP) {
+         if (count == 3)
+            return;
+         sample[count] = instr;
+         prep[count++] = pco_prev_instr(instr);
+         continue;
+      }
+      if (instr->op == PCO_OP_DITR || instr->op == PCO_OP_DITRP) {
+         if (count || pco_instr_get_sched(instr) != PCO_SCHED_WDF ||
+             !pco_instr_has_default_exec(instr))
+            return;
+      } else {
+         struct sample_coordinate_value values[2];
+         if (!sample_coordinate_values(instr, values))
+            return;
+      }
+   }
+   if (count != 3 || !wait)
+      return;
+
+   pco_instr *window[12];
+   pco_instr *i = wait;
+   for (unsigned n = 0; n < ARRAY_SIZE(window); ++n) {
+      i = pco_next_instr(i);
+      if (!i || i->parent_block != block)
+         return;
+      window[n] = i;
+   }
+   pco_instr *wait_second = window[0], *wait_fourth = window[9];
+   pco_instr *pair[] = { window[1], window[5], window[10] };
+   pco_instr *blue[] = { window[2], window[6], window[11] };
+   prep[3] = window[3];
+   sample[3] = window[4];
+   prep[4] = window[7];
+   sample[4] = window[8];
+
+   if (sample[3]->op != PCO_OP_SMP || sample[4]->op != PCO_OP_SMP ||
+       !is_matching_sample_wait(wait, sample[1]) ||
+       !is_matching_sample_wait(wait_second, sample[0]) ||
+       !is_matching_sample_wait(wait_fourth, sample[3]) ||
+       !pco_refs_are_equal(sample[0]->src[0], sample[2]->src[0], false) ||
+       !pco_refs_are_equal(sample[0]->src[0], sample[4]->src[0], false) ||
+       !pco_refs_are_equal(sample[1]->src[0], sample[3]->src[0], false) ||
+       pco_refs_are_equal(sample[0]->src[0], sample[1]->src[0], false))
+      return;
+
+   pco_ref result[5][3], coord[5];
+   for (unsigned n = 0; n < ARRAY_SIZE(sample); ++n) {
+      struct sample_coordinate_value values[2];
+      if (!prep[n] || !free_counter_sample(sample[n]) ||
+          sample[n]->num_srcs != 6 ||
+          pco_ref_get_imm(sample[n]->src[5]) != 3 ||
+          !sample_coordinate_values(prep[n], values))
+         return;
+      coord[n] = sample[n]->src[2];
+      for (unsigned lane = 0; lane < 3; ++lane)
+         result[n][lane] = pco_ref_offset(pco_ref_chans(sample[n]->dest[0], 1), lane);
+   }
+
+   pco_ref sum[3][3];
+   for (unsigned n = 0; n < ARRAY_SIZE(pair); ++n) {
+      if (pair[n]->num_dests != 2 || blue[n]->num_dests != 1)
+         return;
+      sum[n][0] = pair[n]->dest[0];
+      sum[n][1] = pair[n]->dest[1];
+      sum[n][2] = blue[n]->dest[0];
+   }
+   pco_ref initial[] = { result[0][0], result[0][1], result[1][2] };
+   if (coord[1].val + 3 > func->temps ||
+       !rgb_sample_sum(pair[0], blue[0], result[0], result[1], result[0], result[1], false) ||
+       !rgb_sample_sum(pair[1], blue[1], result[2], sum[0], result[2], initial, false) ||
+       !rgb_sample_sum(pair[2], blue[2], result[3], sum[1], result[3], sum[1], false) ||
+       (group_temp_mask(initial, 2) & (group_temp_mask(&result[0][2], 1) |
+                                     group_temp_mask(&result[1][2], 1))))
+      return;
+
+   /* Prepare the rewrites in local instructions so the same independence
+    * proof used elsewhere can check the proposed pending spans.
+    */
+   pco_instr pending[5], coordinates[5];
+   pco_ref sources[5][6], destinations[5], coord_dests[5][2];
+   const unsigned new_base[] = { coord[0].val, result[1][0].val, coord[2].val,
+                                 coord[1].val, result[4][0].val };
+   for (unsigned n = 0; n < ARRAY_SIZE(sample); ++n) {
+      pending[n] = *sample[n];
+      coordinates[n] = *prep[n];
+      memcpy(sources[n], sample[n]->src, sizeof(sources[n]));
+      destinations[n] = sample[n]->dest[0];
+      if (n == 3)
+         destinations[n].val = new_base[n];
+      sources[n][2].val = new_base[n];
+      pending[n].src = sources[n];
+      pending[n].dest = &destinations[n];
+      for (unsigned d = 0; d < 2; ++d) {
+         coord_dests[n][d] = prep[n]->dest[d];
+         coord_dests[n][d].val = new_base[n] + prep[n]->dest[d].val - coord[n].val;
+      }
+      coordinates[n].dest = coord_dests[n];
+      for (unsigned old = 0; n < 4 && old < n; ++old) {
+         if (!independent_of_sample(&coordinates[n], &pending[old]) ||
+             !independent_sample_pair(&pending[old], &pending[n]))
+            return;
+      }
+   }
+
+   uint64_t deferred = group_temp_mask(&destinations[2], 2) |
+                       group_temp_mask(&sources[2][2], 1) |
+                       group_temp_mask(&sources[3][2], 1);
+   if ((group_temp_mask(initial, 3) & deferred) ||
+       (group_temp_mask(prep[3]->src, prep[3]->num_srcs) &
+        (group_temp_mask(sum[0], 3) | group_temp_mask(initial, 3))) ||
+       !independent_of_sample(pair[1], sample[3]) ||
+       !independent_of_sample(blue[1], sample[3]) ||
+       !independent_of_sample(prep[4], sample[3]) ||
+       !independent_sample_pair(sample[3], sample[4]))
+      return;
+
+   /* Check that the renamed values have no unseen consumer outside the
+    * three additions, including coordinate expressions reused by later SMPs.
+    */
+   uint64_t discarded = group_temp_mask(coord + 1, 1) |
+                        group_temp_mask(coord + 3, 2) |
+                        group_temp_mask(&destinations[3], 1) |
+                        group_temp_mask(result[3], 3) |
+                        group_temp_mask(sum[0], 3) |
+                        group_temp_mask(initial, 3);
+   discarded &= ~group_temp_mask(sum[2], 3);
+   if (!sample_dead_temps(pco_next_instr(blue[2]), discarded) ||
+       !sample_dead_temps(pco_next_instr(sample[1]), group_temp_mask(coord + 1, 1)) ||
+       (group_temp_mask(coord_dests[4], 2) &
+        (group_temp_mask(sum[1], 3) | group_temp_mask(sum[2], 3) |
+         group_temp_mask(&destinations[3], 1))))
+      return;
+
+   pco_ref relocated[3];
+   for (unsigned lane = 0; lane < 3; ++lane) {
+      relocated[lane] = result[3][lane];
+      relocated[lane].val = new_base[3] + lane;
+   }
+   rgb_sample_sum(pair[1], blue[1], result[2], sum[0], result[2], initial, true);
+   rgb_sample_sum(pair[2], blue[2], result[3], sum[1], relocated, sum[1], true);
+   pair[0]->dest[0].val = initial[0].val;
+   pair[0]->dest[1].val = initial[1].val;
+   blue[0]->dest[0].val = initial[2].val;
+   for (unsigned n = 1; n < ARRAY_SIZE(sample); ++n) {
+      sample[n]->src[2] = sources[n][2];
+      sample[n]->dest[0] = destinations[n];
+      for (unsigned d = 0; d < 2; ++d)
+         prep[n]->dest[d] = coord_dests[n][d];
+   }
+   sample[1]->src[0] = sample[0]->src[0];
+   sample[2]->src[0] = sample[3]->src[0];
+   for (unsigned n = 0; n < 4; ++n)
+      pco_instr_set_schedswap(sample[n], PCO_SCHEDSWAP_SWAP);
+   list_del(&prep[3]->link);
+   list_add(&prep[3]->link, wait->link.prev);
+   list_del(&sample[3]->link);
+   list_add(&sample[3]->link, wait->link.prev);
+   list_del(&wait->link);
+   list_add(&wait->link, &blue[0]->link);
+   pco_instr_delete(wait_fourth);
+}
+
+static bool try_share_sample_wait(pco_instr *wait, pco_instr *first)
+{
+   if (!free_counter_sample(first) || !is_sample_schedswap_mode(first) ||
+       pco_ref_get_imm(first->src[5]) != 3)
+      return false;
+
+   pco_instr *second = NULL, *first_use = NULL;
+   pco_instr *instr = wait;
+   for (unsigned steps = 0; steps < 16; ++steps) {
+      instr = pco_next_instr(instr);
+      if (!instr || instr->parent_block != wait->parent_block)
+         return false;
+      if (is_matching_sample_wait(instr, first)) {
+         if (!second)
+            return false;
+         if (first_use) {
+            list_del(&instr->link);
+            list_add(&instr->link, first_use->link.prev);
+         }
+         pco_instr_delete(wait);
+         return true;
+      }
+      if (instr->op == PCO_OP_WDF)
+         continue;
+
+      if (instr->op == PCO_OP_SMP) {
+         if (!has_known_reuse_spans(instr) ||
+             pco_instr_get_schedswap(instr) != PCO_SCHEDSWAP_NONE)
+            return false;
+         if (pco_refs_are_equal(instr->src[0], first->src[0], false)) {
+            if (second || !free_counter_sample(instr) ||
+                !is_sample_schedswap_mode(instr) ||
+                pco_ref_get_imm(instr->src[5]) != 3 ||
+                !independent_sample_pair(first, instr))
+               return false;
+            second = instr;
+         }
+      } else if (!is_sample_schedswap_prep(instr)) {
+         return false;
+      }
+
+      if (!independent_of_sample(instr, first)) {
+         if (!second)
+            return false;
+         if (!first_use)
+            first_use = instr;
+      }
+   }
+   return false;
+}
+
+static void share_sample_wait(pco_block *block)
+{
+   pco_shader *shader = block->parent_func->parent_shader;
+   if (pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183))
+      return;
+
+   pco_instr *pending[_PCO_DRC_COUNT] = {0};
+   pco_foreach_instr_in_block (instr, block) {
+      if (instr->op != PCO_OP_SMP && instr->op != PCO_OP_WDF)
+         continue;
+      enum pco_drc drc = pco_ref_get_drc(instr->src[0]);
+      if (instr->op == PCO_OP_SMP) {
+         pending[drc] = instr;
+      } else {
+         /* Keep the overlap window of an explicitly hinted request. */
+         pco_instr *other = pending[drc ^ 1];
+         if (pending[drc] &&
+             (!other || pco_instr_get_schedswap(other) == PCO_SCHEDSWAP_NONE) &&
+             try_share_sample_wait(instr, pending[drc]))
+            return;
+         pending[drc] = NULL;
+      }
+   }
 }
 
 /* Preserve both original waits. Only the second issue of a drained-to-drained
@@ -5635,7 +6406,7 @@ static bool pair_shared_copy(pco_block *block, unsigned temps)
 }
 
 /* Put the existing alpha +1 copy in the spare phase of the preceding
- * saturated color FMA, keeping both TEMP writebacks.
+ * saturated color arithmetic, keeping both TEMP writebacks.
  */
 static bool pair_terminal_alpha_copy(pco_block *block, unsigned temps)
 {
@@ -5646,11 +6417,12 @@ static bool pair_terminal_alpha_copy(pco_block *block, unsigned temps)
       const pco_instr *color = fma->instrs[PCO_OP_PHASE_0];
       if (fma->hdr.oporg != PCO_OPORG_P0 || fma->hdr.w1p ||
           !mask_prefix_group(fma, temps) ||
-          !color || color->op != PCO_OP_FMAD || !pco_instr_get_sat(color) ||
-          pco_instr_get_lp(color) ||
+          !color || (color->op != PCO_OP_FMAD && color->op != PCO_OP_FMUL) ||
+          !pco_instr_get_sat(color) ||
           !group_io_is(color->src[0], PCO_IO_S0) ||
           !group_io_is(color->src[1], PCO_IO_S1) ||
-          !group_io_is(color->src[2], PCO_IO_S2) ||
+          (color->op == PCO_OP_FMAD &&
+           (pco_instr_get_lp(color) || !group_io_is(color->src[2], PCO_IO_S2))) ||
           !group_io_is(color->dest[0], PCO_IO_FT0) ||
           !group_io_is(fma->iss.is[4], PCO_IO_FT0) ||
           !pco_ref_is_null(fma->iss.is[5]))
@@ -5787,6 +6559,159 @@ static bool fold_clamp_into_paired_fma(pco_block *block, unsigned temps)
 
       list_del(&clamp->link);
       ralloc_free(clamp);
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (group, block)
+         group->index = index++;
+      return true;
+   }
+   return false;
+}
+
+/* The admitted groups use only direct inputs and scalar TEMP writebacks. */
+static bool lighting_groups_commute(pco_igrp *left, pco_igrp *right)
+{
+   uint64_t lread = group_temp_mask(left->srcs.s, ARRAY_SIZE(left->srcs.s));
+   uint64_t lwrite = group_temp_mask(left->dests.w, ARRAY_SIZE(left->dests.w));
+   uint64_t rread = group_temp_mask(right->srcs.s, ARRAY_SIZE(right->srcs.s));
+   uint64_t rwrite = group_temp_mask(right->dests.w, ARRAY_SIZE(right->dests.w));
+   return !(lwrite & (rread | rwrite)) && !(rwrite & lread);
+}
+
+static bool lighting_phase1_inputs(pco_igrp *group, unsigned count)
+{
+   for (unsigned s = 0; s < count; ++s) {
+      pco_ref src = group->srcs.s[s];
+      if (!pco_ref_is_reg(src) || pco_ref_get_bits(src) != 32 ||
+          !pco_ref_is_scalar(src) ||
+          !ref_src_map_valid(src, PCO_IO_S3 + s, NULL))
+         return false;
+      enum pco_reg_class bank = pco_ref_get_reg_class(src);
+      if (bank != PCO_REG_CLASS_TEMP && bank != PCO_REG_CLASS_SHARED &&
+          bank != PCO_REG_CLASS_CONST)
+         return false;
+   }
+   return true;
+}
+
+static void move_lighting_phase1(pco_igrp *into, pco_igrp *from)
+{
+   const pco_ref dest = from->dests.w[0];
+   const pco_ref ft1 = pco_ref_io(PCO_IO_FT1);
+   pco_instr *op = from->instrs[PCO_OP_PHASE_0];
+   for (unsigned s = 0; s < op->num_srcs; ++s) {
+      op->src[s] = pco_ref_io(PCO_IO_S3 + s);
+      into->srcs.s[3 + s] = from->srcs.s[s];
+   }
+   op->dest[0] = ft1;
+   op->phase = PCO_OP_PHASE_1;
+   op->parent_igrp = into;
+   ralloc_steal(into, op);
+   ralloc_free(into->instrs[PCO_OP_PHASE_1]);
+   into->instrs[PCO_OP_PHASE_1] = op;
+   into->variant.instr[PCO_OP_PHASE_1].main =
+      op->op == PCO_OP_FMUL ? pco_fmul_variant(op) : pco_fmad_variant(op);
+
+   pco_instr *test = into->instrs[PCO_OP_PHASE_2_TST];
+   if (test) {
+      pco_instr *move = into->instrs[PCO_OP_PHASE_2_MOV];
+      pco_instr *pack = pco_pck_(into->parent_func, pco_ref_io(PCO_IO_FT2),
+                                pco_ref_null(), .pck_fmt = PCO_PCK_FMT_ZERO);
+      pack->phase = PCO_OP_PHASE_2_PCK;
+      pack->parent_igrp = into;
+      ralloc_steal(into, pack);
+      into->instrs[PCO_OP_PHASE_2_PCK] = pack;
+      into->variant.instr[PCO_OP_PHASE_2_PCK].main = pco_pck_variant(pack);
+      pco_instr_set_tst_op_main(test, PCO_TST_OP_MAIN_GZERO);
+      pco_instr_set_phase2end(test, false);
+      test->src[1] = pco_ref_null();
+      into->iss.is[2] = pco_ref_null();
+      into->iss.is[4] = pco_ref_io(PCO_IO_FT2);
+      into->variant.instr[PCO_OP_PHASE_2_TST].main = pco_tst_variant(test);
+      add_movc_writeback(into, move, dest, ft1, ft1);
+      into->variant.instr[PCO_OP_PHASE_2_MOV].main = pco_movc_variant(move);
+   } else {
+      into->hdr.oporg = PCO_OPORG_P0_P1;
+      into->hdr.w1p = true;
+      into->dests.w[1] = dest;
+      into->iss.is[5] = ft1;
+   }
+   into->variant.iss = pco_igrp_iss_variant(into);
+
+   list_del(&from->link);
+   ralloc_free(from);
+}
+
+/* Keep both F32 dot products in their original accumulation order:
+ * A; clamp(FMA(A)); B; FMA(B) -> A+B; clamp(FMA(A))+FMA(B).
+ */
+static bool pair_lighting_accumulators(pco_block *block, unsigned temps)
+{
+   if (!temps || temps > 64)
+      return false;
+
+   pco_foreach_igrp_in_block (first, block) {
+      pco_igrp *clamp = pco_next_igrp(first);
+      pco_igrp *mul = pco_next_igrp(clamp);
+      pco_igrp *second = pco_next_igrp(mul);
+      if (!second || second->parent_block != block)
+         return false;
+      pco_igrp *groups[] = { first, clamp, mul, second };
+      bool legal = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(groups); ++i) {
+         pco_igrp *group = groups[i];
+         legal &= mask_prefix_group(group, temps) && group->hdr.w0p &&
+                  !group->hdr.w1p && !group->hdr.atom &&
+                  group->hdr.oporg == (i == 1 ? PCO_OPORG_P0_P1_P2 : PCO_OPORG_P0);
+      }
+      if (!legal ||
+          !plain_phase_fma(first->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+          !plain_phase_fma(clamp->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+          !plain_phase_mul(mul->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+          !plain_phase_fma(second->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+          !group_io_is(first->iss.is[4], PCO_IO_FT0) ||
+          !group_io_is(mul->iss.is[4], PCO_IO_FT0) ||
+          !group_io_is(second->iss.is[4], PCO_IO_FT0) ||
+          !pco_refs_are_equal(first->dests.w[0], clamp->srcs.s[2], true) ||
+          !pco_refs_are_equal(mul->dests.w[0], second->srcs.s[2], true) ||
+          !lighting_phase1_inputs(mul, 2) || !lighting_phase1_inputs(second, 3) ||
+          !lighting_groups_commute(first, mul) ||
+          !lighting_groups_commute(clamp, mul) ||
+          !lighting_groups_commute(clamp, second))
+         continue;
+
+      const pco_instr *zero = clamp->instrs[PCO_OP_PHASE_1];
+      const pco_instr *test = clamp->instrs[PCO_OP_PHASE_2_TST];
+      const pco_instr *move = clamp->instrs[PCO_OP_PHASE_2_MOV];
+      if (!zero || zero->op != PCO_OP_MBYP ||
+          !group_io_is(zero->src[0], PCO_IO_S3) ||
+          !group_io_is(zero->dest[0], PCO_IO_FT1) ||
+          pco_ref_has_mods_set(zero->src[0]) ||
+          !pco_refs_are_equal(clamp->srcs.s[3], pco_zero, true) ||
+          !test || test->op != PCO_OP_TST ||
+          pco_instr_get_tst_type_main(test) != PCO_TST_TYPE_MAIN_F32 ||
+          pco_instr_get_tst_op_main(test) != PCO_TST_OP_MAIN_GREATER ||
+          !pco_ref_is_null(test->dest[1]) ||
+          !group_io_is(test->src[0], PCO_IO_IS1) ||
+          !group_io_is(test->src[1], PCO_IO_IS2) ||
+          pco_ref_has_mods_set(test->src[0]) || pco_ref_has_mods_set(test->src[1]) ||
+          !group_io_is(clamp->iss.is[1], PCO_IO_FT0) ||
+          !group_io_is(clamp->iss.is[2], PCO_IO_FT1) ||
+          !group_io_is(clamp->iss.is[4], PCO_IO_FT1) ||
+          clamp->instrs[PCO_OP_PHASE_2_PCK] ||
+          !movc_writes_full_word(move) ||
+          !group_io_is(move->dest[0], PCO_IO_W0) ||
+          !pco_ref_is_null(move->dest[1]) ||
+          !group_io_is(move->src[0], PCO_IO_FTT) ||
+          !group_io_is(move->src[1], PCO_IO_FT0) ||
+          !group_io_is(move->src[2], PCO_IO_IS4))
+         continue;
+
+      move_lighting_phase1(first, mul);
+      move_lighting_phase1(clamp, second);
       unsigned index = 0;
       pco_foreach_igrp_in_block (group, block)
          group->index = index++;
@@ -6372,6 +7297,2674 @@ static pco_igrp *fuse_packed_color_arithmetic(pco_igrp *ba, pco_igrp *select)
    return rg;
 }
 
+/* The seventh power of binary32 0.9 is below 1/2. An exponent of at
+ * least 245 gives a result below 2^-35. For a positive bias of at least
+ * 2^-7, half an F32 ULP is at least 2^-31, even before scaling by <= 1.
+ */
+static bool subulp_power_literals(const pco_common_data *common,
+                                  pco_ref exponent, pco_ref scale, pco_ref bias)
+{
+   if (!power_positive_literal(common, exponent) ||
+       !power_positive_literal(common, scale) ||
+       !power_positive_literal(common, bias))
+      return false;
+
+   unsigned start = common->fs_literals.start;
+   return common->fs_literal_values[exponent.val - start] >= fui(245.0f) &&
+          common->fs_literal_values[scale.val - start] <= fui(1.0f) &&
+          common->fs_literal_values[bias.val - start] >= fui(0x1p-7f);
+}
+
+/* Keep the reciprocal in the same internal register as the squared
+ * length. Keep each input in its original multiplication position.
+ * The old TEMP must be dead after those uses, and the old internal value
+ * must have no later use.
+ */
+static bool forward_normalization_reciprocal(pco_block *block, unsigned temps)
+{
+   if (!temps || temps > 64 ||
+       !output_sat_fp_allowed(block->parent_func->parent_shader))
+      return false;
+   pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   if (!ref_src_map_valid(internal, PCO_IO_S1, NULL) ||
+       !ref_src_map_valid(internal, PCO_IO_S4, NULL))
+      return false;
+
+   pco_foreach_igrp_in_block (rsq, block) {
+      const pco_instr *op = rsq->instrs[PCO_OP_PHASE_0];
+      pco_ref old = rsq->dests.w[0];
+      if (!op || op->op != PCO_OP_FRSQ || rsq->hdr.alutype != PCO_ALUTYPE_MAIN ||
+          rsq->hdr.oporg != PCO_OPORG_P0 || rsq->hdr.cc != PCO_CC_E1_ZX ||
+          rsq->hdr.rpt != 1 || rsq->hdr.atom || rsq->hdr.end || rsq->hdr.olchk ||
+          !rsq->hdr.w0p || rsq->hdr.w1p || !output_sat_temp(old, 1) || old.val >= temps ||
+          !pco_refs_are_equal(rsq->srcs.s[0], internal, true) ||
+          !group_io_is(op->src[0], PCO_IO_S0) ||
+          pco_ref_has_mods_set(op->src[0]) ||
+          !group_io_is(op->dest[0], PCO_IO_W0))
+         continue;
+
+      pco_igrp *first = pco_next_igrp(rsq);
+      pco_igrp *second = pco_next_igrp(first);
+      if (!second || second->parent_block != block ||
+          !mask_prefix_group(first, temps) || !mask_prefix_group(second, temps) ||
+          first->hdr.oporg != PCO_OPORG_P0_P1 ||
+          second->hdr.oporg != PCO_OPORG_P0_P1 ||
+          !plain_phase_mul(first->instrs[PCO_OP_PHASE_0], PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+          !plain_phase_mul(first->instrs[PCO_OP_PHASE_1], PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1) ||
+          !plain_phase_mul(second->instrs[PCO_OP_PHASE_0], PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+          !pco_refs_are_equal(first->srcs.s[1], old, true) ||
+          !pco_refs_are_equal(first->srcs.s[4], old, true) ||
+          !pco_refs_are_equal(second->srcs.s[1], old, true) ||
+          !output_sat_temp(first->srcs.s[0], 1) ||
+          !output_sat_temp(first->srcs.s[3], 1) ||
+          !output_sat_temp(second->srcs.s[0], 1))
+         continue;
+
+      bool valid = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(first->srcs.s); ++i) {
+         if (i != 1 && i != 4 && overlaps_temp(first->srcs.s[i], old))
+            valid = false;
+         if (i != 1 && overlaps_temp(second->srcs.s[i], old))
+            valid = false;
+      }
+      uint64_t old_bit = BITFIELD64_BIT(old.val);
+      if (group_temp_mask(first->dests.w, ARRAY_SIZE(first->dests.w)) & old_bit)
+         valid = false;
+      bool overwritten = group_temp_mask(second->dests.w, ARRAY_SIZE(second->dests.w)) & old_bit;
+      for (pco_igrp *next = pco_next_igrp(second); valid && next; next = pco_next_igrp(next)) {
+         if (!mask_slice_group(next, temps) ||
+             (!overwritten && (group_temp_mask(next->srcs.s, ARRAY_SIZE(next->srcs.s)) & old_bit)))
+            valid = false;
+         overwritten |= group_temp_mask(next->dests.w, ARRAY_SIZE(next->dests.w)) & old_bit;
+      }
+      if (!valid)
+         continue;
+
+      rsq->dests.w[0] = internal;
+      first->srcs.s[1] = internal;
+      first->srcs.s[4] = internal;
+      second->srcs.s[1] = internal;
+      return true;
+   }
+   return false;
+}
+
+/* Save the finite ambient literal in a word dead on both sides of the
+ * cutoff test. Use an otherwise empty phase beside an existing FMA/MUL.
+ */
+static pco_ref save_subulp_bias(pco_igrp *clamp, pco_ref bias, unsigned temps)
+{
+   if (!temps || temps > 64 || !ref_src_map_valid(bias, PCO_IO_S3, NULL))
+      return pco_ref_null();
+
+   pco_block *block = clamp->parent_block;
+   pco_igrp *slot = NULL;
+   uint64_t used = 0;
+   for (pco_igrp *g = pco_first_igrp(block); g != clamp; g = pco_next_igrp(g)) {
+      if (!internal_temp_group_safe(g, temps))
+         return pco_ref_null();
+
+      if (g->hdr.alutype == PCO_ALUTYPE_CONTROL) {
+         pco_ref dest = g->instrs[PCO_OP_PHASE_CTRL]->dest[0];
+         used |= group_temp_mask(&dest, 1);
+         continue;
+      }
+      used |= group_temp_mask(g->srcs.s, ARRAY_SIZE(g->srcs.s));
+      used |= group_temp_mask(g->dests.w, ARRAY_SIZE(g->dests.w));
+      if (!slot && g->hdr.oporg == PCO_OPORG_P0 && g->hdr.w0p && !g->hdr.w1p &&
+          g->hdr.cc == PCO_CC_E1_ZX && g->hdr.rpt == 1 &&
+          !g->hdr.end && !g->hdr.olchk && !g->hdr.atom &&
+          group_io_is(g->iss.is[4], PCO_IO_FT0) &&
+          (plain_phase_fma(g->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+           plain_phase_mul(g->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0)))
+         slot = g;
+   }
+   if (!slot)
+      return pco_ref_null();
+
+   uint64_t writes = 0;
+   for (pco_igrp *g = clamp; g; g = pco_next_igrp(g)) {
+      if (g->parent_block != block || !internal_temp_group_safe(g, temps))
+         return pco_ref_null();
+      used |= group_temp_mask(g->srcs.s, ARRAY_SIZE(g->srcs.s)) & ~writes;
+      writes |= group_temp_mask(g->dests.w, ARRAY_SIZE(g->dests.w));
+   }
+
+   uint64_t available = BITFIELD64_MASK(temps) & ~used;
+   if (!available)
+      return pco_ref_null();
+
+   pco_ref ref = pco_ref_hwreg(ffsll(available) - 1, PCO_REG_CLASS_TEMP);
+   if (!ref_src_map_valid(ref, PCO_IO_S4, NULL))
+      return pco_ref_null();
+
+   pco_instr *copy = pco_mbyp_(slot->parent_func,
+                                pco_ref_io(PCO_IO_FT1), pco_ref_io(PCO_IO_S3));
+   copy->phase = PCO_OP_PHASE_1;
+   copy->parent_igrp = slot;
+   ralloc_steal(slot, copy);
+   slot->instrs[PCO_OP_PHASE_1] = copy;
+   slot->variant.instr[PCO_OP_PHASE_1].main = pco_mbyp_variant(copy);
+   slot->srcs.s[3] = bias;
+   slot->dests.w[1] = ref;
+   slot->hdr.oporg = PCO_OPORG_P0_P1;
+   slot->hdr.w1p = true;
+   slot->iss.is[5] = pco_ref_io(PCO_IO_FT1);
+   slot->variant.iss = pco_igrp_iss_variant(slot);
+   return ref;
+}
+
+/* Reuse the dead reciprocal slot for the final normalized component.
+ * The original TEMP is overwritten by the unconditional cutoff select.
+ */
+static void forward_normal_component(pco_igrp *clamp, unsigned temps)
+{
+   pco_igrp *first = pco_prev_igrp(clamp);
+   pco_igrp *between = first ? pco_prev_igrp(first) : NULL;
+   pco_igrp *producer = between ? pco_prev_igrp(between) : NULL;
+   if (!producer || !mask_prefix_group(first, temps) ||
+       !mask_prefix_group(between, temps) || !internal_temp_group_safe(producer, temps) ||
+       producer->hdr.oporg != PCO_OPORG_P0_P1 || !producer->hdr.w0p ||
+       producer->hdr.rpt != 1 || producer->hdr.cc != PCO_CC_E1_ZX ||
+       producer->hdr.end || producer->hdr.olchk ||
+       !group_io_is(producer->iss.is[4], PCO_IO_FT0) ||
+       !plain_phase_mul(producer->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+       !plain_phase_fma(first->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+       !plain_phase_fma(clamp->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0))
+      return;
+
+   pco_ref normal = producer->dests.w[0];
+   pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   if (!output_sat_temp(normal, 1) ||
+       !pco_refs_are_equal(producer->srcs.s[1], internal, true) ||
+       !pco_refs_are_equal(first->srcs.s[1], normal, true) ||
+       !pco_refs_are_equal(clamp->srcs.s[1], normal, true) ||
+       !pco_refs_are_equal(clamp->dests.w[0], normal, true) ||
+       !ref_src_map_valid(internal, PCO_IO_S1, NULL))
+      return;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(producer->srcs.s); ++i) {
+      if ((i != 1 && (internal_temp_alias(producer->srcs.s[i]) ||
+                      overlaps_temp(first->srcs.s[i], normal) ||
+                      overlaps_temp(clamp->srcs.s[i], normal))) ||
+          overlaps_temp(between->srcs.s[i], normal))
+         return;
+   }
+   for (unsigned w = 0; w < ARRAY_SIZE(producer->dests.w); ++w) {
+      if (internal_temp_alias(producer->dests.w[w]) ||
+          (w != 0 && overlaps_temp(producer->dests.w[w], normal)) ||
+          overlaps_temp(between->dests.w[w], normal) ||
+          overlaps_temp(first->dests.w[w], normal))
+         return;
+   }
+
+   producer->dests.w[0] = internal;
+   first->srcs.s[1] = internal;
+   clamp->srcs.s[1] = internal;
+}
+
+static pco_igrp *mask_subulp_power(pco_block *block, unsigned temps)
+{
+   pco_shader *shader = block->parent_func->parent_shader;
+   if (!temps || temps > 64 || !output_sat_fp_allowed(shader))
+      return NULL;
+
+   const pco_common_data *data = &shader->data.common;
+   unsigned literal = 0;
+   while (literal < data->fs_literals.count &&
+          data->fs_literal_values[literal] != fui(0.9f))
+      literal++;
+   if (literal == data->fs_literals.count)
+      return NULL;
+   pco_ref cutoff = pco_ref_hwreg(data->fs_literals.start + literal,
+                                  PCO_REG_CLASS_SHARED);
+   if (!ref_src_map_valid(cutoff, PCO_IO_S3, NULL))
+      return NULL;
+
+   pco_foreach_igrp_in_block (clamp, block) {
+      pco_igrp *log = pco_next_igrp(clamp);
+      pco_igrp *mul = pco_next_igrp(log);
+      pco_igrp *exp = pco_next_igrp(mul);
+      pco_igrp *sum = pco_next_igrp(exp);
+      if (!sum || sum->parent_block != block)
+         return NULL;
+
+      if (clamp->hdr.oporg != PCO_OPORG_P0_P1_P2 || !clamp->hdr.w0p ||
+          clamp->hdr.w1p || !mask_prefix_group(clamp, temps) ||
+          !output_sat_temp(clamp->dests.w[0], 1) ||
+          !pco_refs_are_equal(clamp->srcs.s[3], pco_zero, true) ||
+          !group_io_is(clamp->iss.is[1], PCO_IO_FT0) ||
+          !group_io_is(clamp->iss.is[2], PCO_IO_FT1) ||
+          !group_io_is(clamp->iss.is[4], PCO_IO_FT1) ||
+          clamp->instrs[PCO_OP_PHASE_2_PCK])
+         continue;
+
+      pco_instr *test = clamp->instrs[PCO_OP_PHASE_2_TST];
+      const pco_instr *zero = clamp->instrs[PCO_OP_PHASE_1];
+      const pco_instr *move = clamp->instrs[PCO_OP_PHASE_2_MOV];
+      if (!test || test->op != PCO_OP_TST || !pco_ref_is_null(test->dest[1]) ||
+          pco_instr_get_tst_type_main(test) != PCO_TST_TYPE_MAIN_F32 ||
+          pco_instr_get_tst_op_main(test) != PCO_TST_OP_MAIN_GREATER ||
+          !group_io_is(test->src[0], PCO_IO_IS1) ||
+          !group_io_is(test->src[1], PCO_IO_IS2) ||
+          pco_ref_has_mods_set(test->src[0]) || pco_ref_has_mods_set(test->src[1]) ||
+          !zero || zero->op != PCO_OP_MBYP ||
+          !group_io_is(zero->src[0], PCO_IO_S3) ||
+          !group_io_is(zero->dest[0], PCO_IO_FT1) ||
+          pco_ref_has_mods_set(zero->src[0]) ||
+          !movc_writes_full_word(move) ||
+          !group_io_is(move->dest[0], PCO_IO_W0) || !pco_ref_is_null(move->dest[1]) ||
+          !group_io_is(move->src[0], PCO_IO_FTT) ||
+          !group_io_is(move->src[1], PCO_IO_FT0) ||
+          !group_io_is(move->src[2], PCO_IO_IS4))
+         continue;
+
+      const pco_ref accum = clamp->dests.w[0];
+      pco_igrp *chain[] = {log, mul, exp};
+      const enum pco_op ops[] = {PCO_OP_FLOG, PCO_OP_FMUL, PCO_OP_FEXP};
+      bool valid = true;
+      for (unsigned n = 0; n < ARRAY_SIZE(chain); ++n) {
+         pco_igrp *step = chain[n];
+         const pco_instr *op = step->instrs[PCO_OP_PHASE_0];
+         unsigned slot = n == 1 ? 1 : 0;
+         if (!op || op->op != ops[n] || step->hdr.oporg != PCO_OPORG_P0 ||
+             !step->hdr.w0p || step->hdr.w1p || !mask_prefix_group(step, temps) ||
+             !pco_refs_are_equal(step->dests.w[0], accum, true) ||
+             !pco_refs_are_equal(step->srcs.s[slot], accum, true) ||
+             !group_io_is(op->src[slot], PCO_IO_S0 + slot) ||
+             pco_ref_has_mods_set(op->src[0]) ||
+             (n == 1 && (pco_instr_get_sat(op) || pco_ref_has_mods_set(op->src[1]))))
+            valid = false;
+      }
+
+      if (!valid || sum->hdr.oporg != PCO_OPORG_P0 ||
+          !mask_prefix_group(sum, temps) || !sum->hdr.w0p || sum->hdr.w1p ||
+          !plain_phase_fma(sum->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+          !pco_refs_are_equal(sum->srcs.s[1], accum, true) ||
+          !pco_refs_are_equal(sum->dests.w[0], accum, true) ||
+          !subulp_power_literals(&shader->data.common, mul->srcs.s[0],
+                                 sum->srcs.s[0], sum->srcs.s[2]))
+         continue;
+
+      for (pco_igrp *next = sum; valid && next; next = pco_next_igrp(next)) {
+         if (!mask_slice_group(next, temps))
+            valid = false;
+         pco_foreach_phase_in_igrp (next, phase) {
+            pco_foreach_instr_src (src, next->instrs[phase])
+               if (pco_ref_is_pred(*src))
+                  valid = false;
+         }
+      }
+      if (!valid)
+         continue;
+
+      pco_ref bias = save_subulp_bias(clamp, sum->srcs.s[2], temps);
+      if (pco_ref_is_null(bias))
+         continue;
+
+      forward_normal_component(clamp, temps);
+      clamp->srcs.s[3] = cutoff;
+      clamp->srcs.s[4] = bias;
+      clamp->iss.is[0] = pco_ref_io(PCO_IO_S4);
+      clamp->iss.is[4] = pco_ref_io(PCO_IO_FTE);
+      test->dest[1] = pco_p0;
+      clamp->variant.instr[PCO_OP_PHASE_2_TST].main = pco_tst_variant(test);
+      clamp->variant.iss = pco_igrp_iss_variant(clamp);
+
+      for (unsigned n = 0; n < ARRAY_SIZE(chain); ++n)
+         chain[n]->hdr.cc = PCO_CC_E1_Z1;
+      sum->hdr.cc = PCO_CC_E1_Z1;
+      return sum;
+   }
+   return NULL;
+}
+
+/* Skip the whole masked power sequence if no active instance can
+ * contribute a visible specular term. Mixed waves keep the per-lane mask.
+ */
+static void branch_over_subulp_power(pco_igrp *last, unsigned *offset_bytes)
+{
+   pco_igrp *first = pco_prev_igrp(pco_prev_igrp(pco_prev_igrp(last)));
+   pco_func *func = last->parent_func;
+   pco_block *body = last->parent_block;
+   pco_block *merge = pco_block_create(func);
+   merge->cf_node.parent = &func->cf_node;
+   list_addtail(&merge->cf_node.link, &func->body);
+   while (pco_last_igrp(body) != last) {
+      pco_igrp *group = pco_last_igrp(body);
+      list_del(&group->link);
+      list_add(&group->link, &merge->instrs);
+      group->parent_block = merge;
+   }
+
+   pco_builder b = pco_builder_create(func, pco_cursor_before_igrp(first));
+   pco_instr *branch = pco_br_(func, &merge->cf_node,
+                              .exec_cnd = PCO_EXEC_CND_E1_Z0,
+                              .branch_cnd = PCO_BRANCH_CND_ALLINST);
+   list_inithead(&branch->link);
+   unsigned temporary_offset = 0;
+   pco_instr_to_igrp(&b, branch, pco_igrp_create(func), &temporary_offset);
+
+   recalculate_group_layout(body, offset_bytes);
+   pco_first_igrp(merge)->enc.offset = *offset_bytes;
+   recalculate_group_layout(merge, offset_bytes);
+   unsigned index = 0;
+   pco_foreach_igrp_in_func (group, func)
+      group->index = index++;
+}
+
+static void replace_terminal_f16_packs(pco_igrp *first, pco_igrp *last,
+                                       pco_ref blue, pco_ref alpha,
+                                       pco_ref red, pco_ref green,
+                                       bool variable_alpha)
+{
+   pco_instr *op = variable_alpha ?
+      pco_f16sop_rgba_var_alpha_(last->parent_func,
+                                    pco_ref_io(PCO_IO_FT0),
+                                    pco_ref_io(PCO_IO_FT1),
+                                    pco_ref_io(PCO_IO_S0),
+                                    pco_ref_io(PCO_IO_S1),
+                                    pco_ref_io(PCO_IO_S2),
+                                    pco_ref_io(PCO_IO_S3)) :
+      pco_f16sop_rgba_(last->parent_func,
+                                    pco_ref_io(PCO_IO_FT0),
+                                    pco_ref_io(PCO_IO_FT1),
+                                    pco_ref_io(PCO_IO_S0),
+                                    pco_ref_io(PCO_IO_S1),
+                                    pco_ref_io(PCO_IO_S2),
+                                    pco_ref_io(PCO_IO_S3));
+   op->phase = PCO_OP_PHASE_0;
+   op->parent_igrp = last;
+   ralloc_steal(last, op);
+   ralloc_free(last->instrs[PCO_OP_PHASE_2_PCK]);
+   last->instrs[PCO_OP_PHASE_2_PCK] = NULL;
+   last->enc.len.instrs[PCO_OP_PHASE_2_PCK] = 0;
+   last->instrs[PCO_OP_PHASE_0] = op;
+   last->variant.instr[PCO_OP_PHASE_0].main =
+      variable_alpha ? pco_f16sop_rgba_var_alpha_variant(op) :
+                       pco_f16sop_rgba_variant(op);
+   memset(&last->iss, 0, sizeof(last->iss));
+   last->iss.is[0] = pco_ref_io(PCO_IO_S0);
+   last->variant.iss = PCO_ISS_NONE;
+   last->srcs.s[0] = blue;
+   last->srcs.s[1] = alpha;
+   last->srcs.s[2] = red;
+   last->srcs.s[3] = green;
+   last->dests.w[1] = first->dests.w[0];
+   last->hdr.oporg = PCO_OPORG_P0;
+   last->hdr.w1p = true;
+   last->hdr.rpt = 1;
+
+   list_del(&first->link);
+   ralloc_free(first);
+   last->index--;
+}
+
+/* Give the packed output one fewer TEMP read when the preceding FMA
+ * produces its blue channel and INTL0 is free through the shader end.
+ */
+static bool forward_packed_blue(pco_igrp *pack, unsigned temps)
+{
+   const pco_instr *convert = pack->instrs[PCO_OP_PHASE_0];
+   pco_igrp *producer = pco_prev_igrp(pack);
+   if (!convert || convert->op != PCO_OP_F16SOP_RGBA_VAR_ALPHA || !pack->hdr.end ||
+       !producer || producer->parent_block != pack->parent_block ||
+       !mask_prefix_group(producer, temps) || !producer->hdr.w0p ||
+       !group_io_is(producer->iss.is[4], PCO_IO_FT0) ||
+       !producer->instrs[PCO_OP_PHASE_0] ||
+       producer->instrs[PCO_OP_PHASE_0]->op != PCO_OP_FMAD)
+      return false;
+
+   pco_ref blue = producer->dests.w[0];
+   pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   if (!output_sat_temp(blue, 1) ||
+       !pco_refs_are_equal(pack->srcs.s[0], blue, true) ||
+       !ref_src_map_valid(internal, PCO_IO_S0, NULL))
+      return false;
+   for (unsigned i = 1; i < ARRAY_SIZE(pack->srcs.s); ++i)
+      if (internal_temp_alias(pack->srcs.s[i]) ||
+          overlaps_temp(pack->srcs.s[i], blue))
+         return false;
+
+   producer->dests.w[0] = internal;
+   pack->srcs.s[0] = internal;
+   return true;
+}
+
+/* Keep an unpredicated sample accumulation in INTL0 through its final
+ * color operation. The arithmetic phases, operands and rounding stay fixed.
+ * Sample and wait groups may be crossed only with explicit disjoint spans.
+ */
+static bool forward_sample_sum(pco_igrp *pack, unsigned temps)
+{
+   pco_block *block = pack->parent_block;
+   pco_shader *shader = block->parent_func->parent_shader;
+   const pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   const pco_instr *convert = pack->instrs[PCO_OP_PHASE_0];
+   pco_igrp *scale = pco_prev_igrp(pack);
+   const pco_ref color = pack->srcs.s[0];
+   if (pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183) ||
+       !convert || convert->op != PCO_OP_F16SOP_RGBA || !pack->hdr.end ||
+       (!output_sat_temp(color, 1) && !pco_refs_are_equal(color, internal, true)) ||
+       !ref_src_map_valid(internal, PCO_IO_S0, NULL) ||
+       !scale || scale->parent_block != block || !internal_temp_group_safe(scale, temps) ||
+       scale->hdr.oporg != PCO_OPORG_P0 || scale->hdr.cc != PCO_CC_E1_ZX ||
+       scale->hdr.rpt != 1 || scale->hdr.end || scale->hdr.olchk ||
+       !pco_refs_are_equal(scale->dests.w[0], color, true) ||
+       !group_io_is(scale->iss.is[4], PCO_IO_FT0))
+      return false;
+
+   const pco_instr *op = scale->instrs[PCO_OP_PHASE_0];
+   if (!op || (op->op != PCO_OP_FMUL && op->op != PCO_OP_FMAD) ||
+       (op->op == PCO_OP_FMAD && pco_instr_get_lp(op)) ||
+       !pco_instr_get_sat(op) || !group_io_is(op->dest[0], PCO_IO_FT0))
+      return false;
+   unsigned slot = op->num_srcs - 1;
+   pco_ref sum = scale->srcs.s[slot];
+   if (!output_sat_temp(sum, 1) || !ref_src_map_valid(internal, PCO_IO_S0 + slot, NULL))
+      return false;
+   for (unsigned i = 0; i <= slot; ++i) {
+      if (!group_io_is(op->src[i], PCO_IO_S0 + i) ||
+          (i != slot && (internal_temp_alias(scale->srcs.s[i]) ||
+                         overlaps_temp(scale->srcs.s[i], sum))))
+         return false;
+   }
+   for (unsigned i = 1; i < ARRAY_SIZE(pack->srcs.s); ++i) {
+      pco_ref ref = pack->srcs.s[i];
+      if (internal_temp_alias(ref) || overlaps_temp(ref, color) || overlaps_temp(ref, sum))
+         return false;
+   }
+
+   struct {
+      pco_ref *write;
+      pco_ref *read;
+   } updates[32];
+   unsigned count = 0, groups = 0;
+   bool sampled = false, waited = false;
+   for (pco_igrp *g = pco_prev_igrp(scale); g; g = pco_prev_igrp(g)) {
+      if (g->parent_block != block || ++groups > 128)
+         return false;
+      if (g->hdr.alutype == PCO_ALUTYPE_CONTROL) {
+         pco_instr *ctrl = g->instrs[PCO_OP_PHASE_CTRL];
+         if (!ctrl || ctrl->op != PCO_OP_WDF || !has_known_reuse_spans(ctrl))
+            return false;
+         waited = true;
+         continue;
+      }
+
+      const pco_instr *sample = g->instrs[PCO_OP_PHASE_BACKEND];
+      bool sample_group = g->hdr.alutype == PCO_ALUTYPE_MAIN &&
+                          g->hdr.oporg == PCO_OPORG_BE && g->hdr.cc == PCO_CC_E1_ZX &&
+                          g->hdr.rpt == 1 && !g->hdr.atom && !g->hdr.end && !g->hdr.olchk &&
+                          sample && sample->op == PCO_OP_SMP;
+      if (!sample_group && !mask_prefix_group(g, temps))
+         return false;
+      sampled |= sample_group;
+
+      int read = -1, write = -1;
+      for (unsigned i = 0; i < ARRAY_SIZE(g->srcs.s); ++i) {
+         pco_ref ref = g->srcs.s[i];
+         if (internal_temp_alias(ref))
+            return false;
+         if (!overlaps_temp(ref, sum))
+            continue;
+         if (read >= 0 || !pco_refs_are_equal(ref, sum, true))
+            return false;
+         read = i;
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(g->dests.w); ++i) {
+         pco_ref ref = g->dests.w[i];
+         if (internal_temp_alias(ref))
+            return false;
+         if (!overlaps_temp(ref, sum))
+            continue;
+         if (write >= 0)
+            return false;
+         write = i;
+      }
+      if (write < 0) {
+         if (read >= 0)
+            return false;
+         continue;
+      }
+      if (sample_group || count == ARRAY_SIZE(updates) ||
+          (g->hdr.oporg != PCO_OPORG_P0 && g->hdr.oporg != PCO_OPORG_P0_P1))
+         return false;
+      const pco_instr *add = g->instrs[write ? PCO_OP_PHASE_1 : PCO_OP_PHASE_0];
+      enum pco_io result = write ? PCO_IO_FT1 : PCO_IO_FT0;
+      if (!add || (add->op != PCO_OP_FADD && add->op != PCO_OP_FMAD) ||
+          (add->op == PCO_OP_FMAD && pco_instr_get_lp(add)) || pco_instr_get_sat(add) ||
+          !pco_refs_are_equal(g->dests.w[write], sum, true) ||
+          !group_io_is(add->dest[0], result) || !group_io_is(g->iss.is[4 + write], result))
+         return false;
+      if (read >= 0 &&
+          (read < 3 * write || (unsigned)(read - 3 * write) >= add->num_srcs ||
+           !group_io_is(add->src[read - 3 * write], PCO_IO_S0 + read) ||
+           !ref_src_map_valid(internal, PCO_IO_S0 + read, NULL)))
+         return false;
+      updates[count].write = &g->dests.w[write];
+      updates[count++].read = read >= 0 ? &g->srcs.s[read] : NULL;
+      if (read >= 0)
+         continue;
+
+      if (count < 3 || !sampled || !waited)
+         return false;
+      for (unsigned i = 0; i < count; ++i) {
+         *updates[i].write = internal;
+         if (updates[i].read)
+            *updates[i].read = internal;
+      }
+      scale->srcs.s[slot] = internal;
+      scale->dests.w[0] = pack->srcs.s[0] = internal;
+      return true;
+   }
+   return false;
+}
+
+static bool terminal_colors_saturated(pco_igrp *first, const pco_ref *colors,
+                                     unsigned count, unsigned temps)
+{
+   unsigned remaining = BITFIELD_MASK(count);
+   pco_igrp *g = pco_prev_igrp(first);
+   for (unsigned i = 0; i < 4 && g && remaining; ++i, g = pco_prev_igrp(g)) {
+      if (g->parent_block != first->parent_block || !mask_prefix_group(g, temps) ||
+          (g->hdr.oporg != PCO_OPORG_P0 && g->hdr.oporg != PCO_OPORG_P0_P1))
+         return false;
+
+      for (unsigned slot = 0; slot < 2; ++slot) {
+         for (unsigned channel = 0; channel < count; ++channel) {
+            if (!(remaining & BITFIELD_BIT(channel)) ||
+                !pco_refs_are_equal(g->dests.w[slot], colors[channel], true))
+               continue;
+            const pco_instr *op =
+               g->instrs[slot == 0 ? PCO_OP_PHASE_0 : PCO_OP_PHASE_1];
+            if (!op || (op->op != PCO_OP_FMAD && op->op != PCO_OP_FMUL) ||
+                !pco_instr_get_sat(op) ||
+                !group_io_is(g->iss.is[4 + slot], slot == 0 ? PCO_IO_FT0 : PCO_IO_FT1))
+               return false;
+            remaining &= ~BITFIELD_BIT(channel);
+         }
+      }
+   }
+   return !remaining;
+}
+
+/* Use the fixed four-channel F32-to-F16 conversion with the same
+ * two PIXOUT words as the original terminal packs.
+ */
+static bool pack_f16sop_output(pco_igrp *last, unsigned temps, bool lighting,
+                               bool allow_variable_alpha)
+{
+   pco_igrp *first = pco_prev_igrp(last);
+   if (!first || first->parent_block != last->parent_block ||
+       !terminal_f16_pack(first, temps) || !terminal_f16_pack(last, temps) ||
+       first->hdr.end || !last->hdr.end ||
+       !first->hdr.olchk || !last->hdr.olchk ||
+       !pco_ref_is_temp(first->srcs.s[2]) ||
+       !pco_ref_is_temp(last->srcs.s[2]) ||
+       pco_ref_get_chans(first->srcs.s[2]) != 2 ||
+       pco_ref_get_chans(last->srcs.s[2]) != 2 ||
+       !pco_ref_is_reg(first->dests.w[0]) ||
+       !pco_ref_is_reg(last->dests.w[0]) ||
+       pco_ref_get_reg_class(first->dests.w[0]) != PCO_REG_CLASS_PIXOUT ||
+       pco_ref_get_reg_class(last->dests.w[0]) != PCO_REG_CLASS_PIXOUT ||
+       first->dests.w[0].val + 1 != last->dests.w[0].val)
+      return false;
+
+   const pco_instr *rg_pack = first->instrs[PCO_OP_PHASE_2_PCK];
+   const pco_instr *ba_pack = last->instrs[PCO_OP_PHASE_2_PCK];
+   if (pco_instr_get_roundzero(rg_pack) || pco_instr_get_scale(rg_pack) ||
+       pco_instr_get_roundzero(ba_pack) || pco_instr_get_scale(ba_pack))
+      return false;
+
+   pco_ref red = pco_ref_chans(first->srcs.s[2], 1);
+   pco_ref green = pco_ref_hwreg(red.val + 1, PCO_REG_CLASS_TEMP);
+   pco_ref blue = pco_ref_chans(last->srcs.s[2], 1);
+   pco_ref alpha = pco_ref_hwreg(blue.val + 1, PCO_REG_CLASS_TEMP);
+   pco_igrp *producer = pco_prev_igrp(first);
+   pco_instr *alpha_op = producer ? producer->instrs[PCO_OP_PHASE_1] : NULL;
+   if (!producer || producer->parent_block != last->parent_block ||
+       !mask_prefix_group(producer, temps) || producer->hdr.oporg != PCO_OPORG_P0_P1 ||
+       !pco_refs_are_equal(producer->dests.w[1], alpha, true) ||
+       !group_io_is(producer->iss.is[5], PCO_IO_FT1) ||
+       !alpha_op || alpha_op->op != PCO_OP_MBYP ||
+       !group_io_is(alpha_op->dest[0], PCO_IO_FT1) ||
+       !group_io_is(alpha_op->src[0], PCO_IO_S3) ||
+       pco_ref_has_mods_set(alpha_op->src[0]) ||
+       !pco_refs_are_equal(producer->srcs.s[3], pco_fone, true)) {
+      const pco_ref colors[] = { blue, alpha, red, green };
+      if (!allow_variable_alpha ||
+          !terminal_colors_saturated(first, colors, ARRAY_SIZE(colors), temps))
+         return false;
+      for (unsigned i = 0; i < ARRAY_SIZE(colors); ++i)
+         if (!ref_src_map_valid(colors[i], PCO_IO_S0 + i, NULL))
+            return false;
+      replace_terminal_f16_packs(first, last, blue, alpha, red, green, true);
+      return true;
+   }
+
+   if (!producer->hdr.w0p ||
+       !pco_refs_are_equal(producer->dests.w[0], blue, true) ||
+       !group_io_is(producer->iss.is[4], PCO_IO_FT0))
+      return false;
+   pco_ref blue_word = blue;
+   if (lighting) {
+      blue_word = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+      if (!ref_src_map_valid(blue_word, PCO_IO_S0, NULL))
+         return false;
+   } else {
+      const pco_ref colors[] = { blue, red, green };
+      if (!terminal_colors_saturated(first, colors, ARRAY_SIZE(colors), temps))
+         return false;
+   }
+
+   replace_terminal_f16_packs(first, last, blue_word, pco_fone, red, green, false);
+
+   /* The lighting path keeps its existing forwarding through INTL0. */
+   producer->dests.w[0] = blue_word;
+   /* The conversion reads +1 directly and the old alpha TEMP is dead. */
+   ralloc_free(alpha_op);
+   producer->instrs[PCO_OP_PHASE_1] = NULL;
+   producer->enc.len.instrs[PCO_OP_PHASE_1] = 0;
+   producer->srcs.s[3] = pco_ref_null();
+   producer->dests.w[1] = pco_ref_null();
+   producer->iss.is[5] = pco_ref_null();
+   producer->hdr.oporg = PCO_OPORG_P0;
+   producer->hdr.w1p = false;
+   producer->variant.iss = pco_igrp_iss_variant(producer);
+
+   return true;
+}
+
+/* Keep the saved ambient word for inactive lanes and overwrite it only
+ * after the masked power chain. The terminal pack consumes the old slot
+ * only as red, so use the now-dead power word for that channel instead.
+ */
+static bool separate_masked_power_ambient(pco_igrp *sum, pco_igrp *pack)
+{
+   pco_igrp *log = pco_prev_igrp(pco_prev_igrp(pco_prev_igrp(sum)));
+   pco_igrp *clamp = pco_prev_igrp(log);
+   pco_igrp *rg = pco_next_igrp(sum);
+   pco_igrp *blue = rg ? pco_next_igrp(rg) : NULL;
+   if (!rg || !blue || pco_next_igrp(blue) != pack || !pack->hdr.end ||
+       rg->hdr.oporg != PCO_OPORG_P0_P1 || blue->hdr.oporg != PCO_OPORG_P0 ||
+       rg->hdr.cc != PCO_CC_E1_ZX || blue->hdr.cc != PCO_CC_E1_ZX ||
+       rg->hdr.rpt != 1 || blue->hdr.rpt != 1 ||
+       !rg->hdr.w0p || !rg->hdr.w1p || !blue->hdr.w0p)
+      return false;
+
+   pco_ref power = sum->dests.w[0];
+   pco_ref ambient = clamp->srcs.s[4];
+   if (!output_sat_temp(ambient, 1) || !output_sat_temp(power, 1) ||
+       overlaps_temp(ambient, power) ||
+       !pco_refs_are_equal(rg->srcs.s[2], power, true) ||
+       !pco_refs_are_equal(rg->srcs.s[5], power, true) ||
+       !pco_refs_are_equal(blue->srcs.s[2], power, true) ||
+       !pco_refs_are_equal(rg->dests.w[0], ambient, true) ||
+       !pco_refs_are_equal(pack->srcs.s[2], ambient, true) ||
+       overlaps_temp(rg->dests.w[1], power) ||
+       overlaps_temp(rg->dests.w[1], ambient) ||
+       overlaps_temp(blue->dests.w[0], power) ||
+       overlaps_temp(blue->dests.w[0], ambient))
+      return false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(rg->srcs.s); ++i) {
+      if (i != 2 && i != 5 &&
+          (overlaps_temp(rg->srcs.s[i], power) || overlaps_temp(rg->srcs.s[i], ambient)))
+         return false;
+      if (i != 2 && (overlaps_temp(blue->srcs.s[i], power) ||
+                     overlaps_temp(blue->srcs.s[i], ambient) ||
+                     overlaps_temp(pack->srcs.s[i], power) ||
+                     overlaps_temp(pack->srcs.s[i], ambient)))
+         return false;
+   }
+
+   pco_instr *move = clamp->instrs[PCO_OP_PHASE_2_MOV];
+   pco_instr *test = clamp->instrs[PCO_OP_PHASE_2_TST];
+   clamp->srcs.s[4] = pco_ref_null();
+   clamp->iss.is[0] = pco_ref_null();
+   clamp->iss.is[4] = pco_ref_io(PCO_IO_FT0);
+   clamp->variant.iss = pco_igrp_iss_variant(clamp);
+   pco_instr_set_phase2end(test, true);
+   clamp->variant.instr[PCO_OP_PHASE_2_TST].main = pco_tst_variant(test);
+   clamp->instrs[PCO_OP_PHASE_2_MOV] = NULL;
+   clamp->enc.len.instrs[PCO_OP_PHASE_2_MOV] = 0;
+   ralloc_free(move);
+
+   sum->dests.w[0] = ambient;
+   rg->srcs.s[2] = ambient;
+   rg->srcs.s[5] = ambient;
+   blue->srcs.s[2] = ambient;
+   rg->dests.w[0] = power;
+   pack->srcs.s[2] = power;
+   return true;
+}
+
+/* Source +0 directly from the spare port instead of running P2 PCK. */
+static void forward_diffuse_clamp_zero(pco_igrp *group)
+{
+   const pco_instr *test = group->instrs[PCO_OP_PHASE_2_TST];
+   const pco_instr *select = group->instrs[PCO_OP_PHASE_2_MOV];
+   if (!packed_zero_ft2(group) || !test || test->op != PCO_OP_TST ||
+       pco_instr_get_tst_type_main(test) != PCO_TST_TYPE_MAIN_F32 ||
+       pco_instr_get_tst_op_main(test) != PCO_TST_OP_MAIN_GZERO ||
+       !group_io_is(test->src[0], PCO_IO_IS1) || !pco_ref_is_null(test->src[1]) ||
+       !group_io_is(group->iss.is[1], PCO_IO_FT0) ||
+       !group_io_is(select->src[2], PCO_IO_IS4) ||
+       !group_io_is(group->iss.is[4], PCO_IO_FT2) ||
+       !pco_ref_is_null(group->iss.is[0]) || !pco_ref_is_null(group->srcs.s[5]) ||
+       !ref_src_map_valid(pco_zero, PCO_IO_S5, NULL))
+      return;
+
+   group->srcs.s[5] = pco_zero;
+   group->iss.is[0] = pco_ref_io(PCO_IO_S5);
+   group->iss.is[4] = pco_ref_io(PCO_IO_FTE);
+   group->variant.iss = pco_igrp_iss_variant(group);
+   ralloc_free(group->instrs[PCO_OP_PHASE_2_PCK]);
+   group->instrs[PCO_OP_PHASE_2_PCK] = NULL;
+   group->enc.len.instrs[PCO_OP_PHASE_2_PCK] = 0;
+}
+
+/* The saved ambient moved out of this group, leaving FTE available
+ * to feed the ordered cutoff test directly from the shared source.
+ */
+static void forward_power_cutoff(pco_igrp *compare)
+{
+   pco_instr *copy = compare->instrs[PCO_OP_PHASE_1];
+   const pco_instr *test = compare->instrs[PCO_OP_PHASE_2_TST];
+   if (compare->hdr.oporg != PCO_OPORG_P0_P1_P2 || compare->hdr.w1p ||
+       compare->instrs[PCO_OP_PHASE_2_PCK] || compare->instrs[PCO_OP_PHASE_2_MOV] ||
+       !copy || copy->op != PCO_OP_MBYP ||
+       !group_io_is(copy->dest[0], PCO_IO_FT1) ||
+       !group_io_is(copy->src[0], PCO_IO_S3) || pco_ref_has_mods_set(copy->src[0]) ||
+       !test || test->op != PCO_OP_TST || !group_io_is(test->src[1], PCO_IO_IS2) ||
+       !group_io_is(compare->iss.is[2], PCO_IO_FT1) ||
+       !group_io_is(compare->iss.is[4], PCO_IO_FT0) ||
+       !pco_ref_is_null(compare->iss.is[0]))
+      return;
+
+   compare->iss.is[0] = pco_ref_io(PCO_IO_S3);
+   compare->iss.is[2] = pco_ref_io(PCO_IO_FTE);
+   compare->variant.iss = pco_igrp_iss_variant(compare);
+   compare->hdr.oporg = PCO_OPORG_P0_P2;
+   compare->instrs[PCO_OP_PHASE_1] = NULL;
+   compare->enc.len.instrs[PCO_OP_PHASE_1] = 0;
+   ralloc_free(copy);
+}
+
+/* The packed output reads each scalar separately. When the two RG
+ * results occupy the same TEMP parity, place green in a dead odd word.
+ */
+static void balance_packed_color_writeback(pco_igrp *pack, unsigned temps)
+{
+   if (!temps || temps > 64 || !pack->hdr.end ||
+       !pack->instrs[PCO_OP_PHASE_0] ||
+       pack->instrs[PCO_OP_PHASE_0]->op != PCO_OP_F16SOP_RGBA)
+      return;
+
+   pco_igrp *blue = pco_prev_igrp(pack);
+   pco_igrp *rg = blue ? pco_prev_igrp(blue) : NULL;
+   if (!rg || rg->hdr.oporg != PCO_OPORG_P0_P1 ||
+       !rg->hdr.w0p || !rg->hdr.w1p ||
+       !group_io_is(rg->iss.is[5], PCO_IO_FT1) ||
+       !output_sat_temp(rg->dests.w[0], 1) || !output_sat_temp(rg->dests.w[1], 1) ||
+       (rg->dests.w[0].val & 1) || (rg->dests.w[1].val & 1) ||
+       !pco_refs_are_equal(rg->dests.w[0], pack->srcs.s[2], true) ||
+       !pco_refs_are_equal(rg->dests.w[1], pack->srcs.s[3], true))
+      return;
+
+   uint64_t used = 0;
+   for (pco_igrp *g = rg; g; g = pco_next_igrp(g)) {
+      if (g->hdr.alutype != PCO_ALUTYPE_MAIN || g->hdr.rpt != 1)
+         return;
+      for (unsigned i = 0; i < ARRAY_SIZE(g->srcs.s); ++i)
+         if (pco_ref_is_idx_reg(g->srcs.s[i]) ||
+             (g != rg && !(g == pack && i == 3) &&
+              overlaps_temp(g->srcs.s[i], rg->dests.w[1])))
+            return;
+      for (unsigned i = 0; i < ARRAY_SIZE(g->dests.w); ++i)
+         if (pco_ref_is_idx_reg(g->dests.w[i]))
+            return;
+      used |= group_temp_mask(g->srcs.s, ARRAY_SIZE(g->srcs.s));
+      used |= group_temp_mask(g->dests.w, ARRAY_SIZE(g->dests.w));
+   }
+
+   uint64_t available = BITFIELD64_MASK(temps) & ~used;
+   for (unsigned slot = 1; slot < temps; slot += 2) {
+      if (!(available & BITFIELD64_BIT(slot)))
+         continue;
+      pco_ref green = pco_ref_hwreg(slot, PCO_REG_CLASS_TEMP);
+      if (!ref_src_map_valid(green, PCO_IO_S3, NULL))
+         return;
+      rg->dests.w[1] = green;
+      pack->srcs.s[3] = green;
+      return;
+   }
+}
+
+/* The dot and diffuse chains are independent until color assembly.
+ * Issue the diffuse clamp alongside the power multiply, retaining the
+ * per-lane SFU masks. The multiply's inactive result is dead at the merge.
+ */
+static bool schedule_diffuse_during_power(pco_igrp *sum, unsigned temps)
+{
+   pco_igrp *exp = pco_prev_igrp(sum);
+   pco_igrp *mul = pco_prev_igrp(exp);
+   pco_igrp *log = pco_prev_igrp(mul);
+   pco_igrp *compare = pco_prev_igrp(log);
+   pco_igrp *paired = pco_prev_igrp(compare);
+   pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   if (!paired || paired->hdr.oporg != PCO_OPORG_P0_P1_P2 ||
+       paired->hdr.cc != PCO_CC_E1_ZX || paired->hdr.rpt != 1 ||
+       !paired->hdr.w0p || !paired->hdr.w1p ||
+       !pco_refs_are_equal(paired->srcs.s[1], internal, true) ||
+       !plain_phase_fma(paired->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+       !plain_phase_fma(paired->instrs[PCO_OP_PHASE_1],
+                        PCO_IO_S3, PCO_IO_S4, PCO_IO_S5, PCO_IO_FT1) ||
+       !plain_phase_mul(mul->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0))
+      return false;
+
+   pco_instr *select = paired->instrs[PCO_OP_PHASE_2_MOV];
+   const pco_instr *test = paired->instrs[PCO_OP_PHASE_2_TST];
+   if (!test || test->op != PCO_OP_TST || !pco_ref_is_null(test->dest[1]) ||
+       !movc_writes_full_word(select) ||
+       !group_io_is(select->dest[1], PCO_IO_W1) ||
+       !group_io_is(select->src[3], PCO_IO_FT1) ||
+       !group_io_is(select->src[4], PCO_IO_IS5) ||
+       !group_io_is(paired->iss.is[5], PCO_IO_FT1))
+      return false;
+
+   pco_ref diffuse = paired->dests.w[0];
+   pco_ref power = mul->dests.w[0];
+   if (!output_sat_temp(diffuse, 1) || diffuse.val >= temps ||
+       !output_sat_temp(power, 1) || overlaps_temp(diffuse, power) ||
+       overlaps_temp(paired->dests.w[1], diffuse) ||
+       !pco_refs_are_equal(exp->srcs.s[0], power, true) ||
+       !ref_src_map_valid(internal, PCO_IO_S0, NULL) ||
+       !ref_src_map_valid(mul->srcs.s[0], PCO_IO_S3, NULL) ||
+       !ref_src_map_valid(mul->srcs.s[1], PCO_IO_S4, NULL))
+      return false;
+
+   pco_igrp *crossed[] = { compare, log };
+   const uint64_t diffuse_bit = BITFIELD64_BIT(diffuse.val);
+   for (unsigned i = 0; i < ARRAY_SIZE(crossed); ++i) {
+      pco_igrp *g = crossed[i];
+      if (!internal_temp_group_safe(g, temps) ||
+          ((group_temp_mask(g->srcs.s, ARRAY_SIZE(g->srcs.s)) |
+            group_temp_mask(g->dests.w, ARRAY_SIZE(g->dests.w))) & diffuse_bit))
+         return false;
+      for (unsigned w = 0; w < ARRAY_SIZE(g->dests.w); ++w)
+         if (internal_temp_alias(g->dests.w[w]))
+            return false;
+   }
+   if (!pco_refs_are_equal(paired->srcs.s[2], diffuse, true) ||
+       !ref_src_map_valid(paired->srcs.s[3], PCO_IO_S0, NULL) ||
+       !ref_src_map_valid(paired->srcs.s[4], PCO_IO_S1, NULL) ||
+       !ref_src_map_valid(paired->srcs.s[5], PCO_IO_S2, NULL))
+      return false;
+
+   pco_func *func = paired->parent_func;
+   pco_builder b = pco_builder_create(func, pco_cursor_before_igrp(paired));
+   pco_instr *specular = pco_fmad_(func, paired->dests.w[1], paired->srcs.s[3],
+                                   paired->srcs.s[4], paired->srcs.s[5]);
+   list_inithead(&specular->link);
+   unsigned offset = 0;
+   pco_instr_to_igrp(&b, specular, pco_igrp_create(func), &offset);
+
+   pco_instr *exponent = pco_fmul_(func, pco_ref_io(PCO_IO_FT1),
+                                   pco_ref_io(PCO_IO_S3), pco_ref_io(PCO_IO_S4));
+   exponent->phase = PCO_OP_PHASE_1;
+   exponent->parent_igrp = paired;
+   ralloc_steal(paired, exponent);
+   ralloc_free(paired->instrs[PCO_OP_PHASE_1]);
+   paired->instrs[PCO_OP_PHASE_1] = exponent;
+   paired->variant.instr[PCO_OP_PHASE_1].main = pco_fmul_variant(exponent);
+   paired->srcs.s[3] = mul->srcs.s[0];
+   paired->srcs.s[4] = mul->srcs.s[1];
+   paired->srcs.s[5] = pco_ref_null();
+   /* The diffuse FMA has read the normalized component before writeback. */
+   paired->dests.w[1] = internal;
+   exp->srcs.s[0] = internal;
+   forward_diffuse_clamp_zero(paired);
+   forward_power_cutoff(compare);
+   list_del(&paired->link);
+   list_addtail(&paired->link, &mul->link);
+   list_del(&mul->link);
+   ralloc_free(mul);
+   unsigned index = 0;
+   pco_foreach_igrp_in_func (group, func)
+      group->index = index++;
+   return true;
+}
+
+static void move_lighting_phase(pco_igrp *dst, pco_igrp *src,
+                                enum pco_op_phase phase)
+{
+   pco_instr *op = src->instrs[phase];
+   ralloc_steal(dst, op);
+   op->parent_igrp = dst;
+   dst->instrs[phase] = op;
+   dst->variant.instr[phase] = src->variant.instr[phase];
+   src->instrs[phase] = NULL;
+   src->enc.len.instrs[phase] = 0;
+}
+
+static void attach_lighting_packed_zero(pco_igrp *group)
+{
+   pco_instr *zero = pco_pck_(group->parent_func, pco_ref_io(PCO_IO_FT2),
+                              pco_ref_null(), .pck_fmt = PCO_PCK_FMT_ZERO);
+   zero->phase = PCO_OP_PHASE_2_PCK;
+   zero->parent_igrp = group;
+   ralloc_steal(group, zero);
+   group->instrs[PCO_OP_PHASE_2_PCK] = zero;
+   group->variant.instr[PCO_OP_PHASE_2_PCK].main = pco_pck_variant(zero);
+}
+
+/* Pair the final diffuse clamp with the specular FMA. Schedule diffuse Y
+ * beside the power multiply, and make the skipped specular lanes retain +0
+ * until the FMA. The latter uses a proven finite positive scale and bias.
+ */
+static bool pair_specular_with_diffuse_clamp(pco_igrp *sum, unsigned temps)
+{
+   pco_igrp *exp = pco_prev_igrp(sum);
+   pco_igrp *power = pco_prev_igrp(exp);
+   pco_igrp *log = pco_prev_igrp(power);
+   pco_igrp *cutoff = pco_prev_igrp(log);
+   pco_igrp *spec_y = pco_prev_igrp(cutoff);
+   pco_igrp *paired = pco_prev_igrp(spec_y);
+   pco_igrp *initial = pco_prev_igrp(paired);
+   if (!initial)
+      return false;
+
+   pco_igrp *region[] = {initial, paired, spec_y, cutoff, log, power, exp, sum};
+   const enum pco_oporg layouts[] = {
+      PCO_OPORG_P0_P1, PCO_OPORG_P0_P1, PCO_OPORG_P0, PCO_OPORG_P0_P2,
+      PCO_OPORG_P0, PCO_OPORG_P0_P1_P2, PCO_OPORG_P0, PCO_OPORG_P0,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(region); ++i) {
+      const bool masked = region[i] == log || region[i] == exp || region[i] == sum;
+      if (region[i]->parent_block != sum->parent_block ||
+          !internal_temp_group_safe(region[i], temps) ||
+          region[i]->hdr.oporg != layouts[i] || region[i]->hdr.rpt != 1 ||
+          !region[i]->hdr.w0p || region[i]->hdr.end || region[i]->hdr.olchk ||
+          region[i]->hdr.cc != (masked ? PCO_CC_E1_Z1 : PCO_CC_E1_ZX))
+         return false;
+   }
+
+   const pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   const pco_ref diffuse = initial->dests.w[1];
+   const pco_ref spec_partial = paired->dests.w[1];
+   const pco_ref spec = cutoff->dests.w[0];
+   const pco_ref ambient = sum->dests.w[0];
+   const pco_ref values[] = {diffuse, spec_partial, spec, ambient};
+   for (unsigned i = 0; i < ARRAY_SIZE(values); ++i) {
+      if (!output_sat_temp(values[i], 1) || values[i].val >= temps)
+         return false;
+      for (unsigned j = 0; j < i; ++j)
+         if (overlaps_temp(values[i], values[j]))
+            return false;
+   }
+   if (!initial->hdr.w1p || !paired->hdr.w1p || !power->hdr.w1p ||
+       cutoff->hdr.w1p || spec_y->hdr.w1p || log->hdr.w1p ||
+       exp->hdr.w1p || sum->hdr.w1p ||
+       !plain_phase_mul(initial->instrs[PCO_OP_PHASE_1],
+                        PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1) ||
+       !plain_phase_mul(paired->instrs[PCO_OP_PHASE_1],
+                        PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1) ||
+       !plain_phase_mul(power->instrs[PCO_OP_PHASE_1],
+                        PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1) ||
+       !plain_phase_fma(paired->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+       !plain_phase_fma(spec_y->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+       !plain_phase_fma(cutoff->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+       !plain_phase_fma(power->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+       !plain_phase_fma(sum->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0))
+      return false;
+
+   const struct {
+      pco_ref actual, expected;
+   } edges[] = {
+      {initial->dests.w[0], internal},
+      {paired->srcs.s[2], diffuse}, {paired->dests.w[0], diffuse},
+      {spec_y->srcs.s[2], spec_partial}, {spec_y->dests.w[0], spec_partial},
+      {cutoff->srcs.s[1], internal}, {cutoff->srcs.s[2], spec_partial},
+      {log->srcs.s[0], spec}, {log->dests.w[0], spec},
+      {power->srcs.s[1], internal}, {power->srcs.s[2], diffuse},
+      {power->srcs.s[4], spec}, {power->dests.w[0], diffuse},
+      {power->dests.w[1], internal},
+      {exp->srcs.s[0], internal}, {exp->dests.w[0], spec},
+      {sum->srcs.s[1], spec},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(edges); ++i)
+      if (!pco_refs_are_equal(edges[i].actual, edges[i].expected, true))
+         return false;
+
+   for (unsigned i = 0; i < 3; ++i) {
+      if (overlaps_temp(initial->srcs.s[i], spec_partial) ||
+          overlaps_temp(paired->srcs.s[i], spec_partial) ||
+          overlaps_temp(spec_y->srcs.s[i], diffuse) ||
+          (i != 2 && overlaps_temp(paired->srcs.s[i], diffuse)) ||
+          (i != 2 && overlaps_temp(cutoff->srcs.s[i], diffuse)))
+         return false;
+   }
+   if (!pco_refs_are_equal(initial->srcs.s[3], paired->srcs.s[4], true) ||
+       !pco_refs_are_equal(spec_y->srcs.s[1], paired->srcs.s[1], true) ||
+       overlaps_temp(initial->srcs.s[3], diffuse) ||
+       overlaps_temp(initial->srcs.s[4], spec_partial) ||
+       overlaps_temp(initial->srcs.s[4], diffuse) ||
+       log->instrs[PCO_OP_PHASE_0]->op != PCO_OP_FLOG ||
+       exp->instrs[PCO_OP_PHASE_0]->op != PCO_OP_FEXP ||
+       !group_io_is(log->instrs[PCO_OP_PHASE_0]->src[0], PCO_IO_S0) ||
+       !group_io_is(exp->instrs[PCO_OP_PHASE_0]->src[0], PCO_IO_S0))
+      return false;
+
+   pco_instr *cutoff_test = cutoff->instrs[PCO_OP_PHASE_2_TST];
+   pco_instr *diffuse_test = power->instrs[PCO_OP_PHASE_2_TST];
+   pco_instr *diffuse_select = power->instrs[PCO_OP_PHASE_2_MOV];
+   if (!cutoff_test || cutoff_test->op != PCO_OP_TST ||
+       !pco_refs_are_equal(cutoff_test->dest[1], pco_p0, true) ||
+       pco_instr_get_tst_type_main(cutoff_test) != PCO_TST_TYPE_MAIN_F32 ||
+       pco_instr_get_tst_op_main(cutoff_test) != PCO_TST_OP_MAIN_GREATER ||
+       !group_io_is(cutoff->iss.is[0], PCO_IO_S3) ||
+       !group_io_is(cutoff->iss.is[1], PCO_IO_FT0) ||
+       !group_io_is(cutoff->iss.is[2], PCO_IO_FTE) ||
+       cutoff->instrs[PCO_OP_PHASE_2_PCK] || cutoff->instrs[PCO_OP_PHASE_2_MOV] ||
+       !diffuse_test || diffuse_test->op != PCO_OP_TST ||
+       pco_instr_get_tst_type_main(diffuse_test) != PCO_TST_TYPE_MAIN_F32 ||
+       pco_instr_get_tst_op_main(diffuse_test) != PCO_TST_OP_MAIN_GZERO ||
+       !pco_ref_is_null(diffuse_test->dest[1]) ||
+       !group_io_is(power->iss.is[1], PCO_IO_FT0) ||
+       !group_io_is(power->iss.is[4], PCO_IO_FTE) ||
+       !group_io_is(power->iss.is[5], PCO_IO_FT1) ||
+       !pco_refs_are_equal(power->srcs.s[5], pco_zero, true) ||
+       power->instrs[PCO_OP_PHASE_2_PCK] ||
+       !movc_writes_full_word(diffuse_select) ||
+       !group_io_is(diffuse_select->src[1], PCO_IO_FT0) ||
+       !group_io_is(diffuse_select->src[3], PCO_IO_FT1))
+      return false;
+
+   pco_common_data *common = &sum->parent_func->parent_shader->data.common;
+   const pco_ref scale = sum->srcs.s[0];
+   const pco_ref bias = sum->srcs.s[2];
+   if (!subulp_power_literals(common, power->srcs.s[3], scale, bias) ||
+       !ref_src_map_valid(scale, PCO_IO_S3, NULL))
+      return false;
+
+   bool ambient_ready = false;
+   for (pco_igrp *g = pco_first_igrp(sum->parent_block); g != sum;
+        g = pco_next_igrp(g)) {
+      for (unsigned w = 0; w < ARRAY_SIZE(g->dests.w); ++w) {
+         if (!overlaps_temp(g->dests.w[w], ambient))
+            continue;
+         const pco_instr *copy = g->instrs[PCO_OP_PHASE_1];
+         if (ambient_ready || g->hdr.cc != PCO_CC_E1_ZX || w != 1 ||
+             !pco_refs_are_equal(g->dests.w[w], ambient, true) ||
+             !copy || copy->op != PCO_OP_MBYP ||
+             !group_io_is(copy->dest[0], PCO_IO_FT1) ||
+             !group_io_is(copy->src[0], PCO_IO_S3) ||
+             pco_ref_has_mods_set(copy->src[0]) ||
+             !group_io_is(g->iss.is[5], PCO_IO_FT1) ||
+             !pco_refs_are_equal(g->srcs.s[3], bias, true))
+            return false;
+         ambient_ready = true;
+      }
+   }
+   if (!ambient_ready)
+      return false;
+
+   pco_ref diffuse_y[3];
+   memcpy(diffuse_y, paired->srcs.s, sizeof(diffuse_y));
+   const pco_ref diffuse_z_a = initial->srcs.s[3];
+   const pco_ref diffuse_z_b = initial->srcs.s[4];
+   const pco_ref spec_z_a = paired->srcs.s[3];
+   const pco_ref spec_z_b = paired->srcs.s[4];
+
+   ralloc_free(initial->instrs[PCO_OP_PHASE_1]);
+   attach_phase1_mul(initial, spec_partial, spec_z_a, spec_z_b);
+   ralloc_free(paired->instrs[PCO_OP_PHASE_1]);
+   attach_phase1_mul(paired, diffuse, diffuse_z_a, diffuse_z_b);
+
+   pco_instr *spec_fma = sum->instrs[PCO_OP_PHASE_0];
+   spec_fma->phase = PCO_OP_PHASE_1;
+   spec_fma->dest[0] = pco_ref_io(PCO_IO_FT1);
+   for (unsigned i = 0; i < 3; ++i)
+      spec_fma->src[i] = pco_ref_io(PCO_IO_S3 + i);
+   sum->instrs[PCO_OP_PHASE_1] = spec_fma;
+   sum->variant.instr[PCO_OP_PHASE_1].main = pco_fmad_variant(spec_fma);
+   memcpy(sum->srcs.s, power->srcs.s, sizeof(diffuse_y));
+   sum->srcs.s[3] = scale;
+   sum->srcs.s[4] = spec;
+   sum->srcs.s[5] = ambient;
+   sum->dests.w[0] = diffuse;
+   sum->dests.w[1] = ambient;
+   sum->hdr.cc = PCO_CC_E1_ZX;
+   sum->hdr.oporg = PCO_OPORG_P0_P1_P2;
+   sum->hdr.w1p = true;
+   sum->iss.is[1] = pco_ref_io(PCO_IO_FT0);
+   sum->iss.is[4] = pco_ref_io(PCO_IO_FT2);
+   sum->iss.is[5] = pco_ref_io(PCO_IO_FT1);
+   move_lighting_phase(sum, power, PCO_OP_PHASE_0);
+   move_lighting_phase(sum, power, PCO_OP_PHASE_2_TST);
+   move_lighting_phase(sum, power, PCO_OP_PHASE_2_MOV);
+   attach_lighting_packed_zero(sum);
+   sum->variant.iss = pco_igrp_iss_variant(sum);
+
+   move_lighting_phase(power, paired, PCO_OP_PHASE_0);
+   memcpy(power->srcs.s, diffuse_y, sizeof(diffuse_y));
+   power->srcs.s[5] = pco_ref_null();
+   power->dests.w[1] = spec_partial;
+   power->hdr.oporg = PCO_OPORG_P0_P1;
+   power->iss.is[0] = pco_ref_null();
+   power->iss.is[1] = pco_ref_null();
+   power->iss.is[4] = pco_ref_io(PCO_IO_FT0);
+   power->variant.iss = pco_igrp_iss_variant(power);
+   exp->srcs.s[0] = spec_partial;
+
+   move_lighting_phase(paired, spec_y, PCO_OP_PHASE_0);
+   memcpy(paired->srcs.s, spec_y->srcs.s, sizeof(diffuse_y));
+   paired->dests.w[0] = spec_partial;
+
+   pco_instr *select = pco_movc_(cutoff->parent_func, pco_ref_io(PCO_IO_W0),
+                                 pco_ref_null(), pco_ref_io(PCO_IO_FTT),
+                                 pco_ref_io(PCO_IO_FT0), pco_ref_io(PCO_IO_IS4),
+                                 pco_ref_null(), pco_ref_null());
+   select->phase = PCO_OP_PHASE_2_MOV;
+   select->parent_igrp = cutoff;
+   ralloc_steal(cutoff, select);
+   cutoff->instrs[PCO_OP_PHASE_2_MOV] = select;
+   cutoff->variant.instr[PCO_OP_PHASE_2_MOV].main = pco_movc_variant(select);
+   attach_lighting_packed_zero(cutoff);
+   pco_instr_set_phase2end(cutoff_test, false);
+   cutoff->variant.instr[PCO_OP_PHASE_2_TST].main = pco_tst_variant(cutoff_test);
+   cutoff->iss.is[4] = pco_ref_io(PCO_IO_FT2);
+   cutoff->variant.iss = pco_igrp_iss_variant(cutoff);
+
+   list_del(&spec_y->link);
+   ralloc_free(spec_y);
+   unsigned index = 0;
+   pco_foreach_igrp_in_block (g, sum->parent_block)
+      g->index = index++;
+   return true;
+}
+
+/* Schedule the independent max(0, x) alongside the power multiply.
+ * Preserve the original ordered 0 > x test as x < 0, including NaNs
+ * and the signed-zero path. Pass the exponent product through W1.
+ */
+static bool pair_diffuse_clamp_with_exponent(pco_block *block, unsigned temps)
+{
+   if (!temps || temps > 64)
+      return false;
+
+   pco_foreach_igrp_in_block (log, block) {
+      const pco_instr *log_op = log->instrs[PCO_OP_PHASE_0];
+      if (!log_op || log_op->op != PCO_OP_FLOG)
+         continue;
+
+      pco_igrp *clamp = pco_prev_igrp(log);
+      pco_igrp *scale = pco_next_igrp(log);
+      pco_igrp *exp = pco_next_igrp(scale);
+      if (!clamp || !exp)
+         continue;
+
+      pco_igrp *window[] = { clamp, log, scale, exp };
+      bool valid = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(window); ++i) {
+         pco_igrp *g = window[i];
+         if (g->parent_block != block || !g->hdr.w0p || g->hdr.w1p ||
+             !mask_prefix_group(g, temps) || !internal_temp_group_safe(g, 0) ||
+             !output_sat_temp(g->dests.w[0], 1))
+            valid = false;
+      }
+
+      const pco_instr *exp_op = exp->instrs[PCO_OP_PHASE_0];
+      const pco_instr *zero = clamp->instrs[PCO_OP_PHASE_0];
+      const pco_instr *copy = clamp->instrs[PCO_OP_PHASE_1];
+      pco_instr *test = clamp->instrs[PCO_OP_PHASE_2_TST];
+      pco_instr *select = clamp->instrs[PCO_OP_PHASE_2_MOV];
+      if (!valid || clamp->hdr.oporg != PCO_OPORG_P0_P1_P2 ||
+          log->hdr.oporg != PCO_OPORG_P0 || scale->hdr.oporg != PCO_OPORG_P0 ||
+          exp->hdr.oporg != PCO_OPORG_P0 || !exp_op || exp_op->op != PCO_OP_FEXP ||
+          !zero || zero->op != PCO_OP_MBYP || !copy || copy->op != PCO_OP_MBYP ||
+          !group_io_is(zero->src[0], PCO_IO_S0) ||
+          !group_io_is(copy->src[0], PCO_IO_S3) ||
+          !group_io_is(zero->dest[0], PCO_IO_FT0) ||
+          !group_io_is(copy->dest[0], PCO_IO_FT1) ||
+          pco_ref_has_mods_set(zero->src[0]) || pco_ref_has_mods_set(copy->src[0]) ||
+          !pco_refs_are_equal(clamp->srcs.s[0], pco_zero, true) ||
+          !output_sat_temp(clamp->srcs.s[3], 1) ||
+          !test || test->op != PCO_OP_TST || !pco_ref_is_null(test->dest[1]) ||
+          pco_instr_get_tst_type_main(test) != PCO_TST_TYPE_MAIN_F32 ||
+          pco_instr_get_tst_op_main(test) != PCO_TST_OP_MAIN_GREATER ||
+          !group_io_is(test->src[0], PCO_IO_IS1) ||
+          !group_io_is(test->src[1], PCO_IO_IS2) ||
+          !group_io_is(clamp->iss.is[1], PCO_IO_FT0) ||
+          !group_io_is(clamp->iss.is[2], PCO_IO_FT1) ||
+          !group_io_is(clamp->iss.is[4], PCO_IO_FT1) ||
+          clamp->instrs[PCO_OP_PHASE_2_PCK] ||
+          !movc_writes_full_word(select) ||
+          !group_io_is(select->dest[0], PCO_IO_W0) ||
+          !pco_ref_is_null(select->dest[1]) ||
+          !group_io_is(select->src[0], PCO_IO_FTT) ||
+          !group_io_is(select->src[1], PCO_IO_FT0) ||
+          !group_io_is(select->src[2], PCO_IO_IS4) ||
+          !pco_refs_are_equal(log->dests.w[0], scale->srcs.s[1], true) ||
+          !pco_refs_are_equal(scale->dests.w[0], exp->srcs.s[0], true) ||
+          !plain_phase_mul(scale->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+          !lighting_phase1_inputs(scale, 2) ||
+          !lighting_groups_commute(clamp, log) ||
+          !lighting_groups_commute(clamp, scale))
+         continue;
+
+      const pco_ref exponent = scale->dests.w[0];
+      const pco_ref a = scale->srcs.s[0], b = scale->srcs.s[1];
+      pco_instr *value = pco_mbyp_(scale->parent_func, pco_ref_io(PCO_IO_FT0),
+                                   pco_ref_io(PCO_IO_S0));
+      value->phase = PCO_OP_PHASE_0;
+      value->parent_igrp = scale;
+      ralloc_steal(scale, value);
+      ralloc_free(scale->instrs[PCO_OP_PHASE_0]);
+      scale->instrs[PCO_OP_PHASE_0] = value;
+      scale->variant.instr[PCO_OP_PHASE_0].main = pco_mbyp_variant(value);
+      scale->srcs.s[0] = clamp->srcs.s[3];
+      scale->srcs.s[1] = pco_ref_null();
+      scale->srcs.s[5] = pco_zero;
+      scale->dests.w[0] = clamp->dests.w[0];
+      scale->hdr.oporg = PCO_OPORG_P0_P1_P2;
+      scale->iss.is[0] = pco_ref_io(PCO_IO_S5);
+      scale->iss.is[1] = pco_ref_io(PCO_IO_FT0);
+      scale->iss.is[2] = pco_ref_io(PCO_IO_FTE);
+      scale->iss.is[4] = pco_ref_io(PCO_IO_FT0);
+      attach_phase1_mul(scale, exponent, a, b);
+      move_lighting_phase(scale, clamp, PCO_OP_PHASE_2_TST);
+      move_lighting_phase(scale, clamp, PCO_OP_PHASE_2_MOV);
+      pco_instr_set_tst_op_main(test, PCO_TST_OP_MAIN_LESS);
+      select->src[1] = pco_ref_io(PCO_IO_FTE);
+      add_movc_writeback(scale, select, exponent,
+                         pco_ref_io(PCO_IO_FT1), pco_ref_io(PCO_IO_FT1));
+      scale->variant.instr[PCO_OP_PHASE_2_TST].main = pco_tst_variant(test);
+      scale->variant.instr[PCO_OP_PHASE_2_MOV].main = pco_movc_variant(select);
+      list_del(&clamp->link);
+      ralloc_free(clamp);
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (g, block)
+         g->index = index++;
+      return true;
+   }
+   return false;
+}
+
+/* Skip a power whose contribution rounds away at both the RGB bias and
+ * the separate alpha addition. Keep unordered values on the original SFU
+ * path by using the inverse of an ordered <= comparison as the lane mask.
+ */
+static bool mask_subulp_power_with_alpha(pco_block *block, unsigned temps)
+{
+   pco_shader *shader = block->parent_func->parent_shader;
+   if (!temps || temps > 64 || !output_sat_fp_allowed(shader))
+      return false;
+
+   const pco_common_data *common = &shader->data.common;
+   unsigned literal = 0;
+   while (literal < common->fs_literals.count &&
+          common->fs_literal_values[literal] != fui(0.9f))
+      ++literal;
+   if (literal == common->fs_literals.count)
+      return false;
+
+   pco_ref cutoff = pco_ref_hwreg(common->fs_literals.start + literal,
+                                  PCO_REG_CLASS_SHARED);
+   if (!ref_src_map_valid(cutoff, PCO_IO_S3, NULL))
+      return false;
+
+   pco_foreach_igrp_in_block (clamp, block) {
+      pco_igrp *middle = pco_next_igrp(clamp);
+      pco_igrp *log = middle;
+      const pco_instr *next_op = middle ? middle->instrs[PCO_OP_PHASE_0] : NULL;
+      if (next_op && next_op->op == PCO_OP_FLOG)
+         middle = NULL;
+      else
+         log = pco_next_igrp(middle);
+      pco_igrp *mul = pco_next_igrp(log);
+      pco_igrp *exp = pco_next_igrp(mul);
+      pco_igrp *sum = pco_next_igrp(exp);
+      if (!sum || sum->parent_block != block)
+         return false;
+
+      const pco_instr *dot = clamp->instrs[PCO_OP_PHASE_0];
+      if (clamp->hdr.oporg != PCO_OPORG_P0_P1_P2 ||
+          !clamp->hdr.w0p || clamp->hdr.w1p ||
+          !mask_prefix_group(clamp, temps) || !internal_temp_group_safe(clamp, 0) ||
+          !output_sat_temp(clamp->dests.w[0], 1) ||
+          !dot || dot->op != PCO_OP_FMAD ||
+          !group_io_is(dot->dest[0], PCO_IO_FT0))
+         continue;
+
+      pco_instr *test = clamp->instrs[PCO_OP_PHASE_2_TST];
+      pco_instr *select = clamp->instrs[PCO_OP_PHASE_2_MOV];
+      pco_instr *zero = clamp->instrs[PCO_OP_PHASE_1];
+      if (!test || test->op != PCO_OP_TST || !pco_ref_is_null(test->dest[1]) ||
+          pco_instr_get_tst_type_main(test) != PCO_TST_TYPE_MAIN_F32 ||
+          pco_instr_get_tst_op_main(test) != PCO_TST_OP_MAIN_LESS ||
+          !group_io_is(test->src[0], PCO_IO_IS1) ||
+          !group_io_is(test->src[1], PCO_IO_IS2) ||
+          pco_ref_has_mods_set(test->src[0]) || pco_ref_has_mods_set(test->src[1]) ||
+          !zero || zero->op != PCO_OP_MBYP ||
+          !group_io_is(zero->src[0], PCO_IO_S3) ||
+          !group_io_is(zero->dest[0], PCO_IO_FT1) ||
+          pco_ref_has_mods_set(zero->src[0]) ||
+          !pco_refs_are_equal(clamp->srcs.s[3], pco_zero, true) ||
+          !group_io_is(clamp->iss.is[1], PCO_IO_FT0) ||
+          !group_io_is(clamp->iss.is[2], PCO_IO_FT1) ||
+          !group_io_is(clamp->iss.is[4], PCO_IO_FT0) ||
+          clamp->instrs[PCO_OP_PHASE_2_PCK] ||
+          !movc_writes_full_word(select) ||
+          !group_io_is(select->dest[0], PCO_IO_W0) ||
+          !pco_ref_is_null(select->dest[1]) ||
+          !group_io_is(select->src[0], PCO_IO_FTT) ||
+          !group_io_is(select->src[1], PCO_IO_FT1) ||
+          !group_io_is(select->src[2], PCO_IO_IS4))
+         continue;
+
+      const pco_ref power = clamp->dests.w[0];
+      const uint64_t power_bit = BITFIELD64_BIT(power.val);
+      if (middle &&
+          (!mask_prefix_group(middle, temps) || !internal_temp_group_safe(middle, 0) ||
+           ((group_temp_mask(middle->srcs.s, ARRAY_SIZE(middle->srcs.s)) |
+             group_temp_mask(middle->dests.w, ARRAY_SIZE(middle->dests.w))) & power_bit)))
+         continue;
+
+      const bool paired = mul->hdr.oporg == PCO_OPORG_P0_P1_P2;
+      if (paired) {
+         const pco_instr *writeback = mul->instrs[PCO_OP_PHASE_2_MOV];
+         if (!movc_writes_full_word(writeback) ||
+             !group_io_is(writeback->dest[1], PCO_IO_W1) ||
+             !group_io_is(writeback->src[3], PCO_IO_FT1) ||
+             !group_io_is(writeback->src[4], PCO_IO_IS5) ||
+             !group_io_is(mul->iss.is[5], PCO_IO_FT1) ||
+             overlaps_temp(mul->dests.w[0], power))
+            continue;
+         bool separate = true;
+         for (unsigned i = 0; i < ARRAY_SIZE(mul->srcs.s); ++i)
+            if (i != 4 && overlaps_temp(mul->srcs.s[i], power))
+               separate = false;
+         if (!separate)
+            continue;
+      }
+
+      pco_igrp *chain[] = {log, mul, exp};
+      const enum pco_op ops[] = {PCO_OP_FLOG, PCO_OP_FMUL, PCO_OP_FEXP};
+      bool valid = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(chain); ++i) {
+         pco_igrp *g = chain[i];
+         const bool dual = paired && i == 1;
+         const pco_instr *op = g->instrs[dual ? PCO_OP_PHASE_1 : PCO_OP_PHASE_0];
+         const unsigned operand = i == 1 ? 1 : 0;
+         const unsigned port = dual ? 4 : operand;
+         if (g->hdr.oporg != (dual ? PCO_OPORG_P0_P1_P2 : PCO_OPORG_P0) ||
+             !g->hdr.w0p || g->hdr.w1p != dual ||
+             !mask_prefix_group(g, temps) || !internal_temp_group_safe(g, 0) ||
+             !op || op->op != ops[i] ||
+             !group_io_is(op->src[operand], PCO_IO_S0 + port) ||
+             pco_ref_has_mods_set(op->src[operand]) ||
+             !pco_refs_are_equal(g->srcs.s[port], power, true) ||
+             !pco_refs_are_equal(g->dests.w[dual ? 1 : 0], power, true))
+            valid = false;
+      }
+
+      const pco_ref exponent = mul->srcs.s[paired ? 3 : 0];
+      const pco_ref scale = sum->srcs.s[0];
+      const pco_ref bias = sum->srcs.s[2];
+      if (!valid ||
+          !(paired ? plain_phase_mul(mul->instrs[PCO_OP_PHASE_1],
+                                     PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1) :
+                     plain_phase_mul(mul->instrs[PCO_OP_PHASE_0],
+                                     PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0)) ||
+          sum->hdr.oporg != PCO_OPORG_P0 || !sum->hdr.w0p || sum->hdr.w1p ||
+          !mask_prefix_group(sum, temps) || !internal_temp_group_safe(sum, 0) ||
+          !plain_phase_fma(sum->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+          !pco_refs_are_equal(sum->srcs.s[1], power, true) ||
+          overlaps_temp(sum->dests.w[0], power) ||
+          !power_positive_literal(common, exponent) ||
+          !power_positive_literal(common, scale) || !power_positive_literal(common, bias))
+         continue;
+
+      /* 0.9^7 < 0.5. With exponent >= 245 the unscaled contribution
+       * is below 2^-35, versus half an ulp of at least 2^-33 at 2^-9.
+       */
+      const unsigned start = common->fs_literals.start;
+      const uint32_t *literals = common->fs_literal_values;
+      if (literals[exponent.val - start] < fui(245.0f) ||
+          literals[scale.val - start] > fui(1.0f) ||
+          literals[bias.val - start] < fui(0x1p-9f))
+         continue;
+
+      bool alpha_verified = false;
+      for (pco_igrp *g = pco_next_igrp(sum); g && g->parent_block == block;
+           g = pco_next_igrp(g)) {
+         if (!mask_prefix_group(g, temps) || !internal_temp_group_safe(g, 0))
+            break;
+         uint64_t reads = group_temp_mask(g->srcs.s, ARRAY_SIZE(g->srcs.s));
+         uint64_t writes = group_temp_mask(g->dests.w, ARRAY_SIZE(g->dests.w));
+         if (!((reads | writes) & power_bit))
+            continue;
+         const pco_instr *add = g->instrs[PCO_OP_PHASE_0];
+         alpha_verified = g->hdr.oporg == PCO_OPORG_P0 && g->hdr.w0p && !g->hdr.w1p &&
+            add && add->op == PCO_OP_FADD && !pco_instr_get_sat(add) &&
+            group_io_is(add->src[0], PCO_IO_S0) && group_io_is(add->src[1], PCO_IO_S1) &&
+            !pco_ref_has_mods_set(add->src[0]) && !pco_ref_has_mods_set(add->src[1]) &&
+            pco_refs_are_equal(g->srcs.s[0], power, true) &&
+            pco_refs_are_equal(g->srcs.s[1], pco_fone, true) &&
+            pco_refs_are_equal(g->dests.w[0], power, true);
+         break;
+      }
+      if (!alpha_verified)
+         continue;
+
+      /* Lanes with p0 set keep the +0 written here through all three
+       * predicated SFU groups. Other lanes still see the original dot.
+       */
+      ralloc_free(zero);
+      clamp->instrs[PCO_OP_PHASE_1] = NULL;
+      clamp->enc.len.instrs[PCO_OP_PHASE_1] = 0;
+      clamp->hdr.oporg = PCO_OPORG_P0_P2;
+      clamp->srcs.s[3] = cutoff;
+      clamp->iss.is[0] = pco_ref_io(PCO_IO_S3);
+      clamp->iss.is[2] = pco_ref_io(PCO_IO_FTE);
+      pco_instr_set_tst_op_main(test, PCO_TST_OP_MAIN_LEQUAL);
+      pco_instr_set_phase2end(test, false);
+      test->dest[1] = pco_p0;
+      clamp->variant.instr[PCO_OP_PHASE_2_TST].main = pco_tst_variant(test);
+      attach_lighting_packed_zero(clamp);
+      select->src[1] = pco_ref_io(PCO_IO_FT2);
+      clamp->variant.instr[PCO_OP_PHASE_2_MOV].main = pco_movc_variant(select);
+      clamp->variant.iss = pco_igrp_iss_variant(clamp);
+      for (unsigned i = 0; i < ARRAY_SIZE(chain); ++i)
+         if (!(paired && i == 1))
+            chain[i]->hdr.cc = PCO_CC_E1_Z0;
+      return true;
+   }
+   return false;
+}
+
+/* Pair the two independent bias operations and then the final B/A
+ * arithmetic. Both bias operations read the original power before
+ * either phase writes back; each saturated color keeps its operands.
+ */
+static bool pair_dynamic_alpha_arithmetic(pco_igrp *pack, unsigned temps)
+{
+   const pco_instr *convert = pack->instrs[PCO_OP_PHASE_0];
+   if (!convert || convert->op != PCO_OP_F16SOP_RGBA_VAR_ALPHA || !pack->hdr.end)
+      return false;
+
+   pco_igrp *alpha = pco_prev_igrp(pack);
+   pco_igrp *add = pco_prev_igrp(alpha);
+   pco_igrp *blue = pco_prev_igrp(add);
+   pco_igrp *rg = pco_prev_igrp(blue);
+   pco_igrp *sum = pco_prev_igrp(rg);
+   if (!sum || sum->parent_block != pack->parent_block)
+      return false;
+
+   pco_igrp *region[] = { sum, rg, blue, add, alpha };
+   for (unsigned i = 0; i < ARRAY_SIZE(region); ++i) {
+      pco_igrp *g = region[i];
+      if (g->parent_block != pack->parent_block ||
+          g->hdr.oporg != (g == rg ? PCO_OPORG_P0_P1 : PCO_OPORG_P0) ||
+          !g->hdr.w0p || (g != rg && g->hdr.w1p) ||
+          !mask_prefix_group(g, temps) || !internal_temp_group_safe(g, 0) ||
+          !group_io_is(g->iss.is[4], PCO_IO_FT0))
+         return false;
+   }
+
+   const pco_instr *bias = add->instrs[PCO_OP_PHASE_0];
+   const pco_instr *a = alpha->instrs[PCO_OP_PHASE_0];
+   const pco_instr *b = blue->instrs[PCO_OP_PHASE_0];
+   if (!bias || bias->op != PCO_OP_FADD || pco_instr_get_sat(bias) ||
+       !group_io_is(bias->dest[0], PCO_IO_FT0) ||
+       !group_io_is(bias->src[0], PCO_IO_S0) ||
+       !group_io_is(bias->src[1], PCO_IO_S1) ||
+       pco_ref_has_mods_set(bias->src[0]) || pco_ref_has_mods_set(bias->src[1]) ||
+       !a || a->op != PCO_OP_FMAD || !pco_instr_get_sat(a) ||
+       !group_io_is(a->dest[0], PCO_IO_FT0) ||
+       !b || b->op != PCO_OP_FMAD || !pco_instr_get_sat(b) ||
+       !plain_phase_fma(sum->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+       !pco_refs_are_equal(add->srcs.s[0], sum->srcs.s[1], true) ||
+       !pco_refs_are_equal(add->srcs.s[1], pco_fone, true) ||
+       !pco_refs_are_equal(add->dests.w[0], alpha->srcs.s[2], true) ||
+       !pco_refs_are_equal(alpha->dests.w[0], pack->srcs.s[1], true) ||
+       !pco_refs_are_equal(blue->dests.w[0], pack->srcs.s[0], true) ||
+       !output_sat_temp(sum->dests.w[0], 1) ||
+       !output_sat_temp(add->dests.w[0], 1) ||
+       overlaps_temp(sum->dests.w[0], add->srcs.s[0]) ||
+       overlaps_temp(sum->dests.w[0], add->dests.w[0]) ||
+       !lighting_phase1_inputs(add, 2) || !lighting_phase1_inputs(alpha, 3) ||
+       !lighting_groups_commute(add, rg) || !lighting_groups_commute(add, blue) ||
+       !lighting_groups_commute(blue, alpha))
+      return false;
+
+   for (unsigned i = 0; i < 3; ++i)
+      if (!group_io_is(a->src[i], PCO_IO_S0 + i) ||
+          pco_ref_has_mods_set(a->src[i]))
+         return false;
+
+   pco_instr *paired = pco_fadd_(sum->parent_func, pco_ref_io(PCO_IO_FT1),
+                                 pco_ref_io(PCO_IO_S3), pco_ref_io(PCO_IO_S4));
+   paired->phase = PCO_OP_PHASE_1;
+   paired->parent_igrp = sum;
+   ralloc_steal(sum, paired);
+   sum->instrs[PCO_OP_PHASE_1] = paired;
+   sum->variant.instr[PCO_OP_PHASE_1].main = pco_fadd_variant(paired);
+   sum->srcs.s[3] = add->srcs.s[0];
+   sum->srcs.s[4] = add->srcs.s[1];
+   sum->dests.w[1] = add->dests.w[0];
+   sum->hdr.w1p = true;
+   sum->hdr.oporg = PCO_OPORG_P0_P1;
+   sum->iss.is[5] = pco_ref_io(PCO_IO_FT1);
+   sum->variant.iss = pco_igrp_iss_variant(sum);
+
+   list_del(&add->link);
+   ralloc_free(add);
+   move_lighting_phase1(blue, alpha);
+   unsigned index = 0;
+   pco_foreach_igrp_in_block (g, pack->parent_block)
+      g->index = index++;
+   return true;
+}
+
+/* Carry the power chain in INTL0, including the zero established by the
+ * cutoff for lanes where FLOG/FEXP are masked. The final paired bias
+ * still writes the separate alpha result back to the original TEMP.
+ */
+static bool forward_paired_power_through_internal(pco_igrp *pack, unsigned temps)
+{
+   if (!temps || temps > 64 || !pack->instrs[PCO_OP_PHASE_0] ||
+       pack->instrs[PCO_OP_PHASE_0]->op != PCO_OP_F16SOP_RGBA_VAR_ALPHA)
+      return false;
+
+   pco_igrp *ba = pco_prev_igrp(pack);
+   pco_igrp *rg = pco_prev_igrp(ba);
+   pco_igrp *bias = pco_prev_igrp(rg);
+   pco_igrp *exp = pco_prev_igrp(bias);
+   pco_igrp *scale = pco_prev_igrp(exp);
+   pco_igrp *log = pco_prev_igrp(scale);
+   pco_igrp *clamp = pco_prev_igrp(log);
+   if (!clamp || clamp->parent_block != pack->parent_block)
+      return false;
+
+   const pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   const pco_ref power = log->dests.w[0];
+   if (!output_sat_temp(power, 1) ||
+       !ref_src_map_valid(internal, PCO_IO_S0, NULL) ||
+       !ref_src_map_valid(internal, PCO_IO_S1, NULL) ||
+       !ref_src_map_valid(internal, PCO_IO_S3, NULL) ||
+       !ref_src_map_valid(internal, PCO_IO_S4, NULL) ||
+       !pco_refs_are_equal(clamp->dests.w[0], power, true) ||
+       !pco_refs_are_equal(log->srcs.s[0], power, true) ||
+       !pco_refs_are_equal(scale->srcs.s[4], power, true) ||
+       !pco_refs_are_equal(scale->dests.w[1], power, true) ||
+       !pco_refs_are_equal(exp->srcs.s[0], power, true) ||
+       !pco_refs_are_equal(exp->dests.w[0], power, true) ||
+       !pco_refs_are_equal(bias->srcs.s[1], power, true) ||
+       !pco_refs_are_equal(bias->srcs.s[3], power, true) ||
+       !pco_refs_are_equal(bias->dests.w[1], power, true))
+      return false;
+
+   for (pco_igrp *g = clamp; g; g = pco_next_igrp(g)) {
+      if (g->parent_block != pack->parent_block ||
+          (g != pack && !internal_temp_group_safe(g, 0)))
+         return false;
+      for (unsigned i = 0; i < ARRAY_SIZE(g->srcs.s); ++i)
+         if (internal_temp_alias(g->srcs.s[i]))
+            return false;
+      for (unsigned i = 0; i < ARRAY_SIZE(g->dests.w); ++i)
+         if (internal_temp_alias(g->dests.w[i]))
+            return false;
+      if (g == pack)
+         break;
+   }
+
+   const pco_instr *log_op = log->instrs[PCO_OP_PHASE_0];
+   const pco_instr *exp_op = exp->instrs[PCO_OP_PHASE_0];
+   const pco_instr *alpha = bias->instrs[PCO_OP_PHASE_1];
+   const pco_instr *select = scale->instrs[PCO_OP_PHASE_2_MOV];
+   if (clamp->hdr.oporg != PCO_OPORG_P0_P2 || !clamp->hdr.w0p || clamp->hdr.w1p ||
+       clamp->hdr.cc != PCO_CC_E1_ZX || clamp->hdr.rpt != 1 ||
+       log->hdr.oporg != PCO_OPORG_P0 || exp->hdr.oporg != PCO_OPORG_P0 ||
+       log->hdr.rpt != 1 || exp->hdr.rpt != 1 ||
+       log->hdr.cc != PCO_CC_E1_Z0 || exp->hdr.cc != PCO_CC_E1_Z0 ||
+       !log_op || log_op->op != PCO_OP_FLOG || !exp_op || exp_op->op != PCO_OP_FEXP ||
+       !group_io_is(log_op->src[0], PCO_IO_S0) ||
+       !group_io_is(exp_op->src[0], PCO_IO_S0) ||
+       !group_io_is(log_op->dest[0], PCO_IO_W0) ||
+       !group_io_is(exp_op->dest[0], PCO_IO_W0) ||
+       scale->hdr.oporg != PCO_OPORG_P0_P1_P2 ||
+       scale->hdr.cc != PCO_CC_E1_ZX || scale->hdr.rpt != 1 ||
+       !plain_phase_mul(scale->instrs[PCO_OP_PHASE_1],
+                        PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1) ||
+       !movc_writes_full_word(select) ||
+       !group_io_is(select->dest[1], PCO_IO_W1) ||
+       !group_io_is(select->src[3], PCO_IO_FT1) ||
+       !group_io_is(select->src[4], PCO_IO_IS5) ||
+       !group_io_is(scale->iss.is[5], PCO_IO_FT1) ||
+       overlaps_temp(scale->dests.w[0], power) ||
+       bias->hdr.oporg != PCO_OPORG_P0_P1 ||
+       bias->hdr.cc != PCO_CC_E1_ZX || bias->hdr.rpt != 1 ||
+       !plain_phase_fma(bias->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+       !alpha || alpha->op != PCO_OP_FADD ||
+       !group_io_is(alpha->src[0], PCO_IO_S3))
+      return false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(scale->srcs.s); ++i) {
+      if ((i != 4 && overlaps_temp(scale->srcs.s[i], power)) ||
+          (i != 1 && i != 3 && overlaps_temp(bias->srcs.s[i], power)))
+         return false;
+   }
+
+   clamp->dests.w[0] = internal;
+   log->srcs.s[0] = log->dests.w[0] = internal;
+   scale->srcs.s[4] = scale->dests.w[1] = internal;
+   exp->srcs.s[0] = exp->dests.w[0] = internal;
+   bias->srcs.s[1] = bias->srcs.s[3] = internal;
+   return true;
+}
+
+/* Preserve the normalized component in the TEMP released by the
+ * reflection chain. The final diffuse FMA can then replace the
+ * bypass feeding the ordered clamp alongside the exponent multiply.
+ */
+static void pair_diffuse_fma_with_power(pco_igrp *dot, pco_igrp *pack,
+                                       pco_ref scratch, unsigned temps)
+{
+   pco_igrp *middle = pco_prev_igrp(dot);
+   pco_igrp *norm = middle ? pco_prev_igrp(middle) : NULL;
+   pco_igrp *clamp = pack;
+   for (unsigned i = 0; clamp && i < 5; ++i)
+      clamp = pco_prev_igrp(clamp);
+   if (!norm || !clamp || norm->parent_block != pack->parent_block)
+      return;
+
+   pco_instr *fma = dot->instrs[PCO_OP_PHASE_1];
+   const pco_instr *bypass = clamp->instrs[PCO_OP_PHASE_0];
+   pco_ref x = dot->srcs.s[3], factor = dot->srcs.s[4], diffuse = dot->srcs.s[5];
+   if (dot->hdr.oporg != PCO_OPORG_P0_P1 ||
+       clamp->hdr.oporg != PCO_OPORG_P0_P1_P2 ||
+       norm->hdr.cc != PCO_CC_E1_ZX || dot->hdr.cc != PCO_CC_E1_ZX ||
+       clamp->hdr.cc != PCO_CC_E1_ZX ||
+       !plain_phase_fma(fma, PCO_IO_S3, PCO_IO_S4, PCO_IO_S5, PCO_IO_FT1) ||
+       !plain_phase_mul(norm->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+       !bypass || bypass->op != PCO_OP_MBYP ||
+       !group_io_is(bypass->dest[0], PCO_IO_FT0) ||
+       !group_io_is(bypass->src[0], PCO_IO_S0) ||
+       pco_ref_has_mods_set(bypass->src[0]) ||
+       !output_sat_temp(x, 1) || !output_sat_temp(factor, 1) ||
+       !output_sat_temp(diffuse, 1) ||
+       !pco_refs_are_equal(norm->dests.w[0], x, true) ||
+       !pco_refs_are_equal(dot->dests.w[1], diffuse, true) ||
+       !pco_refs_are_equal(clamp->srcs.s[0], diffuse, true) ||
+       overlaps_temp(scratch, x) || overlaps_temp(scratch, diffuse) ||
+       overlaps_temp(scratch, factor) || overlaps_temp(x, diffuse) ||
+       overlaps_temp(x, factor) || overlaps_temp(factor, diffuse) ||
+       !ref_src_map_valid(scratch, PCO_IO_S0, NULL) ||
+       !ref_src_map_valid(factor, PCO_IO_S1, NULL) ||
+       !ref_src_map_valid(diffuse, PCO_IO_S2, NULL))
+      return;
+
+   pco_igrp *x_end = NULL;
+   for (pco_igrp *g = norm; ; g = pco_next_igrp(g)) {
+      if (!internal_temp_group_safe(g, 0) || g->hdr.rpt != 1)
+         return;
+      for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s) {
+         const pco_ref ref = g->srcs.s[s];
+         if (pco_ref_is_idx_reg(ref) || overlaps_temp(ref, scratch) ||
+             (g->index > dot->index && !(g == clamp && !s) &&
+              overlaps_temp(ref, diffuse)) ||
+             (g != norm && !x_end && overlaps_temp(ref, x) &&
+              (!pco_refs_are_equal(ref, x, true) ||
+               !ref_src_map_valid(scratch, PCO_IO_S0 + s, NULL))))
+            return;
+      }
+      for (unsigned w = 0; w < ARRAY_SIZE(g->dests.w); ++w) {
+         const pco_ref ref = g->dests.w[w];
+         if (pco_ref_is_idx_reg(ref) || overlaps_temp(ref, scratch) ||
+             (g->index >= dot->index && overlaps_temp(ref, factor)) ||
+             (g->index > dot->index && g != clamp && overlaps_temp(ref, diffuse)))
+            return;
+         if (g != norm && !x_end && overlaps_temp(ref, x)) {
+            if (g->index <= dot->index || !pco_refs_are_equal(ref, x, true) ||
+                g->hdr.cc != PCO_CC_E1_ZX ||
+                (g->hdr.oporg != PCO_OPORG_P0 && g->hdr.oporg != PCO_OPORG_P0_P1))
+               return;
+            x_end = g;
+         }
+      }
+      if (g == clamp)
+         break;
+   }
+   if (!x_end)
+      return;
+
+   uint64_t live = BITFIELD64_BIT(scratch.val);
+   if (!overlaps_temp(clamp->dests.w[0], diffuse))
+      live |= BITFIELD64_BIT(diffuse.val);
+   for (pco_igrp *g = pco_next_igrp(clamp); g && live; g = pco_next_igrp(g)) {
+      if (!internal_temp_group_safe(g, 0) || g->hdr.rpt != 1)
+         return;
+      for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s)
+         if (pco_ref_is_idx_reg(g->srcs.s[s]))
+            return;
+      if (group_temp_mask(g->srcs.s, ARRAY_SIZE(g->srcs.s)) & live)
+         return;
+      if (mask_prefix_group(g, temps) &&
+          (g->hdr.oporg == PCO_OPORG_P0 || g->hdr.oporg == PCO_OPORG_P0_P1))
+         live &= ~group_temp_mask(g->dests.w, ARRAY_SIZE(g->dests.w));
+   }
+   if (live)
+      return;
+
+   norm->dests.w[0] = scratch;
+   for (pco_igrp *g = pco_next_igrp(norm); ; g = pco_next_igrp(g)) {
+      for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s)
+         if (pco_refs_are_equal(g->srcs.s[s], x, true))
+            g->srcs.s[s] = scratch;
+      if (g == x_end)
+         break;
+   }
+   dot->hdr.oporg = PCO_OPORG_P0;
+   dot->hdr.w1p = false;
+   dot->dests.w[1] = pco_ref_null();
+   dot->iss.is[5] = pco_ref_null();
+   for (unsigned s = 3; s < 6; ++s)
+      dot->srcs.s[s] = pco_ref_null();
+   dot->variant.iss = pco_igrp_iss_variant(dot);
+   dot->instrs[PCO_OP_PHASE_1] = NULL;
+   dot->enc.len.instrs[PCO_OP_PHASE_1] = 0;
+   ralloc_free(clamp->instrs[PCO_OP_PHASE_0]);
+   ralloc_steal(clamp, fma);
+   fma->parent_igrp = clamp;
+   clamp->instrs[PCO_OP_PHASE_0] = fma;
+   fma->phase = PCO_OP_PHASE_0;
+   fma->dest[0] = pco_ref_io(PCO_IO_FT0);
+   for (unsigned s = 0; s < 3; ++s)
+      fma->src[s] = pco_ref_io(PCO_IO_S0 + s);
+   clamp->srcs.s[0] = scratch;
+   clamp->srcs.s[1] = factor;
+   clamp->srcs.s[2] = diffuse;
+   clamp->variant.instr[PCO_OP_PHASE_0].main = pco_fmad_variant(fma);
+}
+
+/* The last reflection FMA consumes the scale before the power cutoff
+ * initializes INTL0 again.
+ */
+static bool forward_paired_reflection_scale(pco_igrp *pack, unsigned temps)
+{
+   pco_igrp *cutoff = pack;
+   for (unsigned n = 0; n < 7 && cutoff; ++n)
+      cutoff = pco_prev_igrp(cutoff);
+   pco_igrp *partial = cutoff ? pco_prev_igrp(cutoff) : NULL;
+   pco_igrp *dot = partial ? pco_prev_igrp(partial) : NULL;
+   pco_igrp *reflect = dot ? pco_prev_igrp(dot) : NULL;
+   pco_igrp *mul = reflect ? pco_prev_igrp(reflect) : NULL;
+   if (!mul || mul->parent_block != pack->parent_block)
+      return false;
+
+   pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   pco_ref scale = mul->dests.w[0];
+   if (!output_sat_temp(scale, 1) ||
+       !plain_phase_mul(mul->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+       mul->hdr.oporg != PCO_OPORG_P0 || !mul->hdr.w0p ||
+       !group_io_is(mul->iss.is[4], PCO_IO_FT0) ||
+       !pco_refs_are_equal(reflect->srcs.s[1], scale, true) ||
+       !pco_refs_are_equal(reflect->srcs.s[4], scale, true) ||
+       !pco_refs_are_equal(dot->srcs.s[1], scale, true) ||
+       !pco_refs_are_equal(cutoff->dests.w[0], internal, true) ||
+       !ref_src_map_valid(internal, PCO_IO_S1, NULL) ||
+       !ref_src_map_valid(internal, PCO_IO_S4, NULL))
+      return false;
+
+   for (pco_igrp *g = mul; g != cutoff; g = pco_next_igrp(g)) {
+      if (!mask_prefix_group(g, temps) || !internal_temp_group_safe(g, 0))
+         return false;
+   }
+
+   bool overwritten = false;
+   for (pco_igrp *g = pco_next_igrp(mul); g != pack; g = pco_next_igrp(g)) {
+      if (!internal_temp_group_safe(g, 0))
+         return false;
+      for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s) {
+         const bool replaced = (s == 1 && (g == reflect || g == dot)) ||
+                               (s == 4 && g == reflect);
+         if (pco_ref_is_idx_reg(g->srcs.s[s]) ||
+             (!replaced && overlaps_temp(g->srcs.s[s], scale)))
+            return false;
+      }
+      for (unsigned w = 0; w < ARRAY_SIZE(g->dests.w); ++w) {
+         pco_ref dest = g->dests.w[w];
+         if (pco_ref_is_idx_reg(dest))
+            return false;
+         if (!overlaps_temp(dest, scale))
+            continue;
+         if (!pco_refs_are_equal(dest, scale, true) || !mask_prefix_group(g, temps) ||
+             (g->hdr.oporg != PCO_OPORG_P0 && g->hdr.oporg != PCO_OPORG_P0_P1))
+            return false;
+         overwritten = true;
+      }
+      if (overwritten)
+         break;
+   }
+   if (!overwritten)
+      return false;
+
+   pco_igrp *last_add = pco_prev_igrp(mul);
+   pco_igrp *first_add = last_add ? pco_prev_igrp(last_add) : NULL;
+   bool forwarded_dot = false;
+   if (first_add && first_add->parent_block == pack->parent_block &&
+       pco_refs_are_equal(mul->srcs.s[0], scale, true) &&
+       ref_src_map_valid(internal, PCO_IO_S0, NULL) &&
+       ref_src_map_valid(internal, PCO_IO_S2, NULL)) {
+      pco_igrp *adds[] = {first_add, last_add};
+      bool forward = pco_refs_are_equal(last_add->srcs.s[2], scale, true);
+      for (unsigned i = 0; i < ARRAY_SIZE(adds); ++i) {
+         pco_igrp *g = adds[i];
+         const pco_instr *op = g->instrs[PCO_OP_PHASE_0];
+         if (!mask_prefix_group(g, temps) || !internal_temp_group_safe(g, 0) ||
+             g->hdr.oporg != PCO_OPORG_P0_P1 || !g->hdr.w0p ||
+             !op || op->op != PCO_OP_FMAD ||
+             !group_io_is(op->dest[0], PCO_IO_FT0) ||
+             !group_io_is(g->iss.is[4], PCO_IO_FT0) ||
+             !pco_refs_are_equal(g->dests.w[0], scale, true) ||
+             overlaps_temp(g->dests.w[1], scale))
+            forward = false;
+         for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s)
+            if (pco_ref_is_idx_reg(g->srcs.s[s]) ||
+                (overlaps_temp(g->srcs.s[s], scale) && (i != 1 || s != 2)))
+               forward = false;
+      }
+      if (forward) {
+         first_add->dests.w[0] = last_add->dests.w[0] = internal;
+         last_add->srcs.s[2] = mul->srcs.s[0] = internal;
+         forwarded_dot = true;
+      }
+   }
+
+   mul->dests.w[0] = internal;
+   reflect->srcs.s[1] = reflect->srcs.s[4] = dot->srcs.s[1] = internal;
+   if (forwarded_dot)
+      pair_diffuse_fma_with_power(last_add, pack, scale, temps);
+   return true;
+}
+
+/* Keep the first reciprocal in INTL0 while the two independent
+ * light-vector FMAs consume the two scalar normalization products in P1.
+ * This retains the original FMA and normalization operand order.
+ */
+static bool pair_normalization_with_light_vector(pco_block *block, unsigned temps)
+{
+   if (!temps || temps > 64)
+      return false;
+
+   const pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   if (!ref_src_map_valid(internal, PCO_IO_S1, NULL) ||
+       !ref_src_map_valid(internal, PCO_IO_S4, NULL))
+      return false;
+
+   pco_foreach_igrp_in_block (rsq, block) {
+      const pco_instr *op = rsq->instrs[PCO_OP_PHASE_0];
+      const pco_ref old = rsq->dests.w[0];
+      if (!op || op->op != PCO_OP_FRSQ || rsq->hdr.alutype != PCO_ALUTYPE_MAIN ||
+          rsq->hdr.oporg != PCO_OPORG_P0 || rsq->hdr.cc != PCO_CC_E1_ZX ||
+          rsq->hdr.rpt != 1 || rsq->hdr.atom || rsq->hdr.end || rsq->hdr.olchk ||
+          !rsq->hdr.w0p || rsq->hdr.w1p || !output_sat_temp(old, 1) || old.val >= temps ||
+          !pco_refs_are_equal(rsq->srcs.s[0], internal, true) ||
+          !group_io_is(op->src[0], PCO_IO_S0) ||
+          !group_io_is(op->dest[0], PCO_IO_W0))
+         continue;
+
+      pco_igrp *other_rsq = pco_next_igrp(rsq);
+      pco_igrp *pair = pco_next_igrp(other_rsq);
+      pco_igrp *normal_x = pco_next_igrp(pair);
+      pco_igrp *rcp = pco_next_igrp(normal_x);
+      pco_igrp *light_x = pco_next_igrp(rcp);
+      pco_igrp *eye_yz = pco_next_igrp(light_x);
+      pco_igrp *light_z = pco_next_igrp(eye_yz);
+      if (!light_z || light_z->parent_block != block)
+         continue;
+
+      pco_igrp *region[] = { other_rsq, pair, normal_x, rcp, light_x, eye_yz, light_z };
+      bool valid = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(region); ++i) {
+         pco_igrp *g = region[i];
+         if (g->parent_block != block || !mask_prefix_group(g, temps) ||
+             !internal_temp_group_safe(g, 0))
+            valid = false;
+      }
+      if (!valid || !other_rsq->instrs[PCO_OP_PHASE_0] ||
+          other_rsq->instrs[PCO_OP_PHASE_0]->op != PCO_OP_FRSQ ||
+          !rcp->instrs[PCO_OP_PHASE_0] ||
+          rcp->instrs[PCO_OP_PHASE_0]->op != PCO_OP_FRCP ||
+          pair->hdr.oporg != PCO_OPORG_P0_P1 || !pair->hdr.w0p || !pair->hdr.w1p ||
+          normal_x->hdr.oporg != PCO_OPORG_P0_P1 || !normal_x->hdr.w0p ||
+          !plain_phase_mul(pair->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+          !plain_phase_mul(pair->instrs[PCO_OP_PHASE_1],
+                           PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1) ||
+          !plain_phase_mul(normal_x->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+          !group_io_is(pair->iss.is[4], PCO_IO_FT0) ||
+          !group_io_is(pair->iss.is[5], PCO_IO_FT1) ||
+          !pco_refs_are_equal(pair->srcs.s[1], old, true) ||
+          !pco_refs_are_equal(pair->srcs.s[4], old, true) ||
+          !pco_refs_are_equal(normal_x->srcs.s[1], old, true) ||
+          !pco_refs_are_equal(normal_x->dests.w[0], old, true) ||
+          !output_sat_temp(pair->srcs.s[0], 1) ||
+          !output_sat_temp(pair->srcs.s[3], 1) ||
+          !output_sat_temp(pair->dests.w[0], 1) ||
+          !output_sat_temp(pair->dests.w[1], 1) ||
+          !ref_src_map_valid(pair->srcs.s[0], PCO_IO_S3, NULL) ||
+          !ref_src_map_valid(pair->srcs.s[3], PCO_IO_S3, NULL) ||
+          !lighting_groups_commute(light_z, eye_yz))
+         continue;
+
+      pco_igrp *lights[] = { light_x, light_z };
+      for (unsigned i = 0; i < ARRAY_SIZE(lights); ++i) {
+         pco_igrp *g = lights[i];
+         const pco_instr *fma = g->instrs[PCO_OP_PHASE_0];
+         if (g->hdr.oporg != PCO_OPORG_P0 || !g->hdr.w0p || g->hdr.w1p ||
+             !fma || fma->op != PCO_OP_FMAD ||
+             !group_io_is(g->iss.is[4], PCO_IO_FT0))
+            valid = false;
+      }
+
+      uint64_t old_bit = BITFIELD64_BIT(old.val);
+      const uint64_t nr = group_temp_mask(pair->srcs.s, ARRAY_SIZE(pair->srcs.s)) & ~old_bit;
+      const uint64_t nw = group_temp_mask(pair->dests.w, ARRAY_SIZE(pair->dests.w));
+      if ((nw & old_bit) ||
+          (group_temp_mask(other_rsq->srcs.s, ARRAY_SIZE(other_rsq->srcs.s)) & old_bit) ||
+          (group_temp_mask(other_rsq->dests.w, ARRAY_SIZE(other_rsq->dests.w)) & old_bit))
+         valid = false;
+      for (unsigned i = 0; i < ARRAY_SIZE(normal_x->srcs.s); ++i)
+         if (i != 1 && overlaps_temp(normal_x->srcs.s[i], old))
+            valid = false;
+      pco_igrp *crossed[] = { normal_x, rcp, light_x, light_z };
+      for (unsigned i = 0; i < ARRAY_SIZE(crossed); ++i) {
+         pco_igrp *g = crossed[i];
+         const uint64_t reads = group_temp_mask(g->srcs.s, ARRAY_SIZE(g->srcs.s));
+         const uint64_t writes = group_temp_mask(g->dests.w, ARRAY_SIZE(g->dests.w));
+         if ((nw & (reads | writes)) || (nr & writes))
+            valid = false;
+      }
+
+      for (pco_igrp *g = pco_next_igrp(light_z); valid && g; g = pco_next_igrp(g)) {
+         if (g->parent_block != block || !internal_temp_group_safe(g, 0) ||
+             g->hdr.cc != PCO_CC_E1_ZX || g->hdr.rpt != 1) {
+            valid = false;
+            break;
+         }
+         for (unsigned i = 0; i < ARRAY_SIZE(g->srcs.s); ++i)
+            if (internal_temp_alias(g->srcs.s[i]))
+               valid = false;
+         if (pco_refs_are_equal(g->dests.w[0], internal, true) ||
+             pco_refs_are_equal(g->dests.w[1], internal, true))
+            break;
+      }
+      if (!valid)
+         continue;
+
+      rsq->dests.w[0] = internal;
+      normal_x->srcs.s[1] = internal;
+      light_x->hdr.oporg = light_z->hdr.oporg = PCO_OPORG_P0_P1;
+      attach_phase1_mul(light_x, pair->dests.w[0], pair->srcs.s[0], internal);
+      attach_phase1_mul(light_z, pair->dests.w[1], pair->srcs.s[3], internal);
+      list_del(&light_z->link);
+      list_addtail(&light_z->link, &eye_yz->link);
+      list_del(&pair->link);
+      ralloc_free(pair);
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (g, block)
+         g->index = index++;
+      return true;
+   }
+   return false;
+}
+
+/* Reuse the dead reciprocal input when its result is the only value in
+ * the highest TEMP word. All readers before the next input definition
+ * must use explicit scalar slots under the same execution mask.
+ */
+static bool reuse_reciprocal_input(pco_block *block)
+{
+   pco_func *func = block->parent_func;
+   pco_shader *shader = func->parent_shader;
+   const unsigned temps = func->temps;
+   if (!temps || temps > 64 || temps != shader->data.common.temps ||
+       shader->data.common.spilled_temps ||
+       temps % ROGUE_USRM_GRANULARITY_IN_REGISTERS != 1)
+      return false;
+
+   pco_ref high = pco_ref_hwreg(temps - 1, PCO_REG_CLASS_TEMP);
+   pco_ref input = pco_ref_null();
+   pco_igrp *rcp = NULL;
+   pco_igrp *end = NULL;
+   bool read = false;
+   pco_foreach_igrp_in_block (group, block) {
+      const pco_instr *op = group->instrs[PCO_OP_PHASE_0];
+      const bool terminal_pack = group->hdr.end && op &&
+         (op->op == PCO_OP_F16SOP_RGBA || op->op == PCO_OP_F16SOP_RGBA_VAR_ALPHA);
+      if (!terminal_pack && !internal_temp_group_safe(group, temps - 1))
+         return false;
+
+      const bool live = rcp && !end;
+      if (live && (group->hdr.alutype != PCO_ALUTYPE_MAIN ||
+                   group->hdr.cc != rcp->hdr.cc || group->hdr.rpt != 1 ||
+                   (group->hdr.oporg != PCO_OPORG_P0 &&
+                    group->hdr.oporg != PCO_OPORG_P0_P1) ||
+                   group_writes_predicate(group)))
+         return false;
+      if (live) {
+         pco_foreach_phase_in_igrp (group, phase) {
+            pco_instr *instr = group->instrs[phase];
+            pco_foreach_instr_src (ref, instr)
+               if (overlaps_temp(*ref, input))
+                  return false;
+            pco_foreach_instr_dest (ref, instr)
+               if (overlaps_temp(*ref, input))
+                  return false;
+         }
+      }
+
+      for (unsigned s = 0; s < ARRAY_SIZE(group->srcs.s); ++s) {
+         pco_ref ref = group->srcs.s[s];
+         if (pco_ref_is_idx_reg(ref) || (live && overlaps_temp(ref, input)))
+            return false;
+         if (overlaps_temp(ref, high)) {
+            if (!live || !pco_refs_are_equal(ref, high, true) ||
+                !ref_src_map_valid(input, PCO_IO_S0 + s, NULL))
+               return false;
+            read = true;
+         }
+      }
+      for (unsigned w = 0; w < ARRAY_SIZE(group->dests.w); ++w) {
+         pco_ref ref = group->dests.w[w];
+         if (pco_ref_is_idx_reg(ref))
+            return false;
+         if (live && overlaps_temp(ref, input)) {
+            if (!pco_refs_are_equal(ref, input, true))
+               return false;
+            end = group;
+         }
+         if (!overlaps_temp(ref, high))
+            continue;
+         if (rcp || w || !pco_refs_are_equal(ref, high, true) ||
+             !mask_prefix_group(group, temps) || group->hdr.oporg != PCO_OPORG_P0 ||
+             !group->hdr.w0p || group->hdr.w1p || !op || op->op != PCO_OP_FRCP ||
+             !group_io_is(op->src[0], PCO_IO_S0) ||
+             !group_io_is(op->dest[0], PCO_IO_W0) ||
+             !output_sat_temp(group->srcs.s[0], 1))
+            return false;
+         rcp = group;
+         input = group->srcs.s[0];
+      }
+   }
+   if (!read || !end)
+      return false;
+
+   rcp->dests.w[0] = input;
+   for (pco_igrp *group = pco_next_igrp(rcp); ; group = pco_next_igrp(group)) {
+      for (unsigned s = 0; s < ARRAY_SIZE(group->srcs.s); ++s)
+         if (pco_refs_are_equal(group->srcs.s[s], high, true))
+            group->srcs.s[s] = input;
+      if (group == end)
+         break;
+   }
+   func->temps = shader->data.common.temps = temps - 1;
+   return true;
+}
+
+/* Reuse the last reciprocal input and the pending second product's
+ * destination for the two light values. This keeps both original
+ * normalization operands alive across light reconstruction.
+ */
+static bool pair_products_with_length(pco_block *block, unsigned temps)
+{
+   const pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   pco_foreach_igrp_in_block (products, block) {
+      pco_igrp *light = pco_next_igrp(products);
+      pco_igrp *length_y = light ? pco_next_igrp(light) : NULL;
+      pco_igrp *length_x = length_y ? pco_next_igrp(length_y) : NULL;
+      pco_igrp *rsq = length_x ? pco_next_igrp(length_x) : NULL;
+      pco_igrp *normalize = rsq ? pco_next_igrp(rsq) : NULL;
+      if (!normalize || normalize->parent_block != block)
+         return false;
+
+      if (products->hdr.oporg != PCO_OPORG_P0_P1 ||
+          light->hdr.oporg != PCO_OPORG_P0_P1 ||
+          length_y->hdr.oporg != PCO_OPORG_P0 ||
+          length_x->hdr.oporg != PCO_OPORG_P0 ||
+          rsq->hdr.oporg != PCO_OPORG_P0 ||
+          normalize->hdr.oporg != PCO_OPORG_P0_P1 ||
+          !plain_phase_mul(products->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+          !plain_phase_mul(products->instrs[PCO_OP_PHASE_1],
+                           PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1) ||
+          !plain_phase_fma(length_y->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+          !plain_phase_fma(length_x->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+          !rsq->instrs[PCO_OP_PHASE_0] ||
+          rsq->instrs[PCO_OP_PHASE_0]->op != PCO_OP_FRSQ ||
+          !plain_phase_mul(normalize->instrs[PCO_OP_PHASE_1],
+                           PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1) ||
+          !pco_refs_are_equal(length_y->dests.w[0], internal, true) ||
+          !pco_refs_are_equal(length_x->srcs.s[2], internal, true) ||
+          !pco_refs_are_equal(length_x->dests.w[0], internal, true) ||
+          !pco_refs_are_equal(rsq->srcs.s[0], internal, true) ||
+          !pco_refs_are_equal(rsq->dests.w[0], internal, true) ||
+          !pco_refs_are_equal(normalize->srcs.s[4], internal, true))
+         continue;
+
+      pco_ref y = light->dests.w[0], square = light->dests.w[1];
+      pco_ref recip = light->srcs.s[1];
+      pco_ref a = products->dests.w[0], b = products->dests.w[1];
+      pco_ref scale = products->srcs.s[1];
+      pco_ref refs[] = {y, square, recip, a, b, scale};
+      uint64_t used = 0;
+      bool valid = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(refs); ++i) {
+         if (!output_sat_temp(refs[i], 1) || refs[i].val >= temps ||
+             (used & BITFIELD64_BIT(refs[i].val))) {
+            valid = false;
+            break;
+         }
+         used |= BITFIELD64_BIT(refs[i].val);
+      }
+      if (!valid ||
+          !pco_refs_are_equal(products->srcs.s[0], square, true) ||
+          !pco_refs_are_equal(products->srcs.s[3], y, true) ||
+          !pco_refs_are_equal(products->srcs.s[4], scale, true) ||
+          !pco_refs_are_equal(length_y->srcs.s[0], y, true) ||
+          !pco_refs_are_equal(length_y->srcs.s[1], y, true) ||
+          !pco_refs_are_equal(length_y->srcs.s[2], square, true) ||
+          !pco_refs_are_equal(normalize->srcs.s[3], y, true) ||
+          !pco_refs_are_equal(normalize->dests.w[1], y, true) ||
+          !ref_src_map_valid(square, PCO_IO_S3, NULL) ||
+          !ref_src_map_valid(y, PCO_IO_S3, NULL) ||
+          !ref_src_map_valid(scale, PCO_IO_S4, NULL) ||
+          !ref_src_map_valid(recip, PCO_IO_S1, NULL) ||
+          !ref_src_map_valid(recip, PCO_IO_S3, NULL) ||
+          !ref_src_map_valid(b, PCO_IO_S2, NULL))
+         continue;
+
+      for (pco_igrp *g = products; g != pco_next_igrp(normalize); g = pco_next_igrp(g)) {
+         if (g->hdr.cc != PCO_CC_E1_ZX || g->hdr.rpt != 1 ||
+             g->hdr.end || g->hdr.olchk || !g->hdr.w0p ||
+             !internal_temp_group_safe(g, 0) ||
+             (g->hdr.oporg == PCO_OPORG_P0_P1 &&
+              (!g->hdr.w1p || !group_io_is(g->iss.is[5], PCO_IO_FT1))))
+            valid = false;
+         for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s)
+            if (pco_ref_is_idx_reg(g->srcs.s[s]))
+               valid = false;
+         for (unsigned w = 0; w < ARRAY_SIZE(g->dests.w); ++w)
+            if (pco_ref_is_idx_reg(g->dests.w[w]))
+               valid = false;
+      }
+      if (length_y->hdr.w1p || length_x->hdr.w1p)
+         valid = false;
+      const uint64_t moved_products = BITFIELD64_BIT(a.val) | BITFIELD64_BIT(b.val);
+      for (pco_igrp *g = light; g != rsq; g = pco_next_igrp(g)) {
+         if ((group_temp_mask(g->srcs.s, ARRAY_SIZE(g->srcs.s)) |
+              group_temp_mask(g->dests.w, ARRAY_SIZE(g->dests.w))) & moved_products)
+            valid = false;
+      }
+      if (!valid)
+         continue;
+
+      uint64_t live = BITFIELD64_BIT(y.val) | BITFIELD64_BIT(square.val) |
+                      BITFIELD64_BIT(recip.val);
+      for (pco_igrp *g = length_y; g && live; g = pco_next_igrp(g)) {
+         if (g->parent_block != block || !internal_temp_group_safe(g, 0) ||
+             g->hdr.cc != PCO_CC_E1_ZX || g->hdr.rpt != 1 ||
+             (g->hdr.oporg != PCO_OPORG_P0 && g->hdr.oporg != PCO_OPORG_P0_P1)) {
+            valid = false;
+            break;
+         }
+         for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s) {
+            const bool replaced = (g == length_y && s < 3) ||
+                                  (g == normalize && s == 3);
+            pco_ref src = g->srcs.s[s];
+            if (pco_ref_is_idx_reg(src) ||
+                (!replaced && (group_temp_mask(&src, 1) & live)))
+               valid = false;
+         }
+         for (unsigned w = 0; w < ARRAY_SIZE(g->dests.w); ++w) {
+            pco_ref dest = g->dests.w[w];
+            const uint64_t writes = group_temp_mask(&dest, 1) & live;
+            if (pco_ref_is_idx_reg(dest) ||
+                (writes && (!output_sat_temp(dest, 1) ||
+                            (g != normalize && g->index <= normalize->index))))
+               valid = false;
+            live &= ~writes;
+         }
+      }
+      if (!valid || live)
+         continue;
+
+      light->dests.w[0] = recip;
+      light->dests.w[1] = b;
+      length_y->srcs.s[0] = length_y->srcs.s[1] = recip;
+      length_y->srcs.s[2] = b;
+      normalize->srcs.s[3] = recip;
+      length_y->hdr.oporg = length_x->hdr.oporg = PCO_OPORG_P0_P1;
+      attach_phase1_mul(length_y, a, square, scale);
+      attach_phase1_mul(length_x, b, y, scale);
+      list_del(&products->link);
+      ralloc_free(products);
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (g, block)
+         g->index = index++;
+      return true;
+   }
+   return false;
+}
+
+/* The multiply's other phase can still read the old INTL0. Its W1
+ * write then feeds one or two consecutive FMAs that already replace
+ * INTL0 at the end of the chain.
+ */
+static bool forward_dot_product(pco_igrp *mul, pco_igrp *pack, unsigned temps)
+{
+   const pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   const pco_ref part = mul->dests.w[1];
+   const pco_instr *product = mul->instrs[PCO_OP_PHASE_1];
+   if (!output_sat_temp(part, 1) || part.val >= temps ||
+       mul->hdr.oporg != PCO_OPORG_P0_P1 || !mul->hdr.w1p ||
+       mul->hdr.cc != PCO_CC_E1_ZX || mul->hdr.rpt != 1 ||
+       !internal_temp_group_safe(mul, 0) ||
+       !plain_phase_mul(product, PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1) ||
+       !group_io_is(mul->iss.is[5], PCO_IO_FT1) ||
+       internal_temp_alias(mul->dests.w[0]) ||
+       overlaps_temp(mul->dests.w[0], part) ||
+       !ref_src_map_valid(internal, PCO_IO_S2, NULL))
+      return false;
+
+   pco_igrp *first = pco_next_igrp(mul);
+   pco_igrp *last = first;
+   if (first && pco_refs_are_equal(first->dests.w[0], part, true))
+      last = pco_next_igrp(first);
+   if (!last || last->parent_block != pack->parent_block ||
+       !pco_refs_are_equal(last->dests.w[0], internal, true))
+      return false;
+
+   for (pco_igrp *g = first; ; g = pco_next_igrp(g)) {
+      const pco_instr *add = g->instrs[PCO_OP_PHASE_0];
+      if (g->hdr.cc != PCO_CC_E1_ZX || g->hdr.rpt != 1 || !g->hdr.w0p ||
+          !internal_temp_group_safe(g, 0) || !add || add->op != PCO_OP_FMAD ||
+          !group_io_is(add->src[2], PCO_IO_S2) ||
+          !pco_refs_are_equal(g->srcs.s[2], part, true) ||
+          internal_temp_alias(g->dests.w[1]) || overlaps_temp(g->dests.w[1], part) ||
+          (g != last && (g->hdr.oporg != PCO_OPORG_P0 ||
+                         !group_io_is(add->dest[0], PCO_IO_FT0) ||
+                         !group_io_is(g->iss.is[4], PCO_IO_FT0))))
+         return false;
+      for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s) {
+         const pco_ref src = g->srcs.s[s];
+         if (internal_temp_alias(src) ||
+             (s != 2 && overlaps_temp(src, part) &&
+              (g != last || g != first || s != 5 ||
+               !pco_refs_are_equal(src, part, true) ||
+               !ref_src_map_valid(internal, PCO_IO_S5, NULL))))
+            return false;
+      }
+      if (g == last)
+         break;
+   }
+
+   for (pco_igrp *g = pco_next_igrp(last); g; g = pco_next_igrp(g)) {
+      if (g != pack && !internal_temp_group_safe(g, 0))
+         return false;
+      for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s)
+         if (pco_ref_is_idx_reg(g->srcs.s[s]) || overlaps_temp(g->srcs.s[s], part))
+            return false;
+      bool killed = false;
+      for (unsigned w = 0; w < ARRAY_SIZE(g->dests.w); ++w) {
+         pco_ref dest = g->dests.w[w];
+         if (pco_ref_is_idx_reg(dest))
+            return false;
+         if (!overlaps_temp(dest, part))
+            continue;
+         const pco_instr *move = g->instrs[PCO_OP_PHASE_2_MOV];
+         if (!pco_refs_are_equal(dest, part, true) || g->hdr.cc != PCO_CC_E1_ZX ||
+             g->hdr.rpt != 1 || (move && (w || !movc_writes_full_word(move))))
+            return false;
+         killed = true;
+      }
+      if (g == pack || killed)
+         break;
+   }
+
+   mul->dests.w[1] = internal;
+   first->srcs.s[2] = internal;
+   if (first != last) {
+      first->dests.w[0] = internal;
+      last->srcs.s[2] = internal;
+   } else if (pco_refs_are_equal(first->srcs.s[5], part, true)) {
+      first->srcs.s[5] = internal;
+   }
+   return true;
+}
+
+static void forward_dot_products(pco_igrp *pack, unsigned temps)
+{
+   pco_igrp *cutoff = pack;
+   for (unsigned i = 0; cutoff && i < 7; ++i)
+      cutoff = pco_prev_igrp(cutoff);
+   pco_igrp *specular = cutoff ? pco_prev_igrp(cutoff) : NULL;
+   specular = specular ? pco_prev_igrp(specular) : NULL;
+   if (!specular || specular->parent_block != pack->parent_block)
+      return;
+   pco_igrp *diffuse = specular;
+   for (unsigned i = 0; diffuse && i < 5; ++i)
+      diffuse = pco_prev_igrp(diffuse);
+   if (diffuse)
+      forward_dot_product(diffuse, pack, temps);
+   forward_dot_product(specular, pack, temps);
+}
+
+/* Issue an independent reciprocal before the first reads of two
+ * square-root reciprocals. Preserve both product lanes and their inputs.
+ */
+static bool fill_normalization_rsq_latency(pco_block *block, unsigned temps)
+{
+   pco_foreach_igrp_in_block (rcp, block) {
+      const pco_instr *op = rcp->instrs[PCO_OP_PHASE_0];
+      if (!op || op->op != PCO_OP_FRCP || rcp->hdr.oporg != PCO_OPORG_P0 ||
+          !mask_prefix_group(rcp, temps))
+         continue;
+      pco_igrp *products = pco_prev_igrp(rcp);
+      pco_igrp *last_rsq = products ? pco_prev_igrp(products) : NULL;
+      pco_igrp *first_rsq = last_rsq ? pco_prev_igrp(last_rsq) : NULL;
+      if (!first_rsq || first_rsq->parent_block != block ||
+          products->hdr.oporg != PCO_OPORG_P0_P1 ||
+          products->hdr.cc != rcp->hdr.cc || products->hdr.rpt != 1 ||
+          products->hdr.olchk || products->hdr.end ||
+          !internal_temp_group_safe(products, 0) ||
+          !lighting_groups_commute(products, rcp))
+         continue;
+      const pco_instr *a = first_rsq->instrs[PCO_OP_PHASE_0];
+      const pco_instr *b = last_rsq->instrs[PCO_OP_PHASE_0];
+      if (!a || a->op != PCO_OP_FRSQ || !b || b->op != PCO_OP_FRSQ ||
+          !plain_phase_mul(products->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+          !plain_phase_mul(products->instrs[PCO_OP_PHASE_1],
+                           PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1) ||
+          !pco_refs_are_equal(first_rsq->dests.w[0], products->srcs.s[1], true) ||
+          !pco_refs_are_equal(last_rsq->dests.w[0], products->srcs.s[4], true))
+         continue;
+
+      list_del(&rcp->link);
+      list_addtail(&rcp->link, &products->link);
+      SWAP(rcp->index, products->index);
+      return true;
+   }
+   return false;
+}
+
+static bool vertex_output_temp_dead_after(pco_igrp *write, pco_ref value)
+{
+   unsigned temps = write->parent_func->temps;
+   for (pco_igrp *g = pco_next_igrp(write); g; g = pco_next_igrp(g)) {
+      const pco_instr *be = g->instrs[PCO_OP_PHASE_BACKEND];
+      bool direct_output = g->hdr.oporg == PCO_OPORG_BE && be &&
+                           (be->op == PCO_OP_UVSW_WRITE ||
+                            be->op == PCO_OP_UVSW_EMIT_ENDTASK ||
+                            be->op == PCO_OP_UVSW_WRITE_EMIT_ENDTASK);
+      if (!direct_output &&
+          (g->hdr.rpt != 1 || !internal_temp_group_safe(g, temps)))
+         return false;
+
+      for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s) {
+         pco_ref src = g->srcs.s[s];
+         if (pco_ref_is_idx_reg(src) || overlaps_temp(src, value))
+            return false;
+      }
+
+      if (g->hdr.cc != PCO_CC_E1_ZX)
+         continue;
+      for (unsigned d = 0; d < ARRAY_SIZE(g->dests.w); ++d)
+         if (output_sat_temp(g->dests.w[d], 1) &&
+             pco_refs_are_equal(g->dests.w[d], value, true))
+            return true;
+   }
+   return true;
+}
+
+/* Forward the final lane of a repeated UVSW write through MOVWM. The
+ * other lanes may issue first only if neither ALU writes their TEMP span.
+ */
+static pco_igrp *forward_vertex_output_lane(pco_igrp *write, pco_igrp *end)
+{
+   pco_igrp *alu = pco_prev_igrp(write);
+   if (!alu || alu == pco_first_igrp(write->parent_block) ||
+       write->hdr.oporg != PCO_OPORG_BE || write->hdr.rpt < 2 ||
+       write->hdr.cc != PCO_CC_E1_ZX || write->hdr.end ||
+       alu->hdr.rpt != 1 ||
+       alu->hdr.cc != PCO_CC_E1_ZX || alu->hdr.end || alu->hdr.atom ||
+       alu->hdr.olchk || !alu->hdr.w0p ||
+       !group_io_is(alu->iss.is[4], PCO_IO_FT0) ||
+       !plain_phase_fma(alu->instrs[PCO_OP_PHASE_0],
+                        PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0))
+      return NULL;
+
+   bool dual = alu->hdr.oporg == PCO_OPORG_P0_P1;
+   if (dual) {
+      if (!alu->hdr.w1p || !group_io_is(alu->iss.is[5], PCO_IO_FT1) ||
+          !plain_phase_fma(alu->instrs[PCO_OP_PHASE_1],
+                           PCO_IO_S3, PCO_IO_S4, PCO_IO_S5, PCO_IO_FT1) ||
+          !output_sat_temp(alu->dests.w[1], 1))
+         return NULL;
+   } else if (alu->hdr.oporg != PCO_OPORG_P0 || alu->hdr.w1p) {
+      return NULL;
+   }
+
+   const pco_instr *store = write->instrs[PCO_OP_PHASE_BACKEND];
+   unsigned prefix = write->hdr.rpt - 1;
+   pco_ref lanes = write->srcs.s[0];
+   if (!store || store->op != PCO_OP_UVSW_WRITE ||
+       !output_sat_temp(lanes, write->hdr.rpt) ||
+       !output_sat_temp(alu->dests.w[0], 1) ||
+       pco_ref_get_imm(store->src[1]) + prefix > UINT8_MAX)
+      return NULL;
+
+   pco_ref earlier = pco_ref_chans(lanes, prefix);
+   pco_ref final = pco_ref_hwreg(lanes.val + prefix, PCO_REG_CLASS_TEMP);
+   bool from_second = dual && pco_refs_are_equal(alu->dests.w[1], final, true);
+   if ((!from_second && !pco_refs_are_equal(alu->dests.w[0], final, true)) ||
+       overlaps_temp(alu->dests.w[0], earlier) ||
+       (dual && overlaps_temp(alu->dests.w[1], earlier)) ||
+       (!end && !vertex_output_temp_dead_after(write, final)))
+      return NULL;
+
+   pco_func *func = alu->parent_func;
+   pco_ref addr = pco_ref_imm32(pco_ref_get_imm(store->src[1]) + prefix);
+   pco_ref w0 = pco_ref_io(PCO_IO_W0);
+   pco_ref source = pco_ref_io(from_second ? PCO_IO_FT1 : PCO_IO_FT0);
+   pco_instr *move = pco_movwm_(func, w0, source,
+                              pco_ref_io(PCO_IO_IS4), .phase2end = true);
+   pco_instr *output = end ? pco_uvsw_write_emit_endtask_(func, w0, addr, .end = true)
+                           : pco_uvsw_write_(func, w0, addr);
+   move->phase = PCO_OP_PHASE_2_MOV;
+   move->parent_igrp = alu;
+   output->phase = PCO_OP_PHASE_BACKEND;
+   output->parent_igrp = alu;
+   ralloc_steal(alu, move);
+   ralloc_steal(alu, output);
+
+   write->hdr.rpt = prefix;
+   write->srcs.s[0] = earlier;
+   list_del(&write->link);
+   list_addtail(&write->link, &alu->link);
+   SWAP(write->index, alu->index);
+
+   alu->hdr.oporg = dual ? PCO_OPORG_P0_P1_P2_BE : PCO_OPORG_P0_P2_BE;
+   alu->hdr.end = end != NULL;
+   alu->hdr.w0p = false;
+   if (from_second) {
+      alu->dests.w[1] = alu->dests.w[0];
+      alu->iss.is[5] = pco_ref_io(PCO_IO_FT0);
+   }
+   alu->dests.w[0] = pco_ref_null();
+   alu->iss.is[4] = pco_ref_null();
+   alu->variant.iss = pco_igrp_iss_variant(alu);
+   alu->instrs[PCO_OP_PHASE_2_MOV] = move;
+   alu->variant.instr[PCO_OP_PHASE_2_MOV].main = pco_movwm_variant(move);
+   alu->instrs[PCO_OP_PHASE_BACKEND] = output;
+   alu->variant.instr[PCO_OP_PHASE_BACKEND].backend =
+      end ? pco_uvsw_write_emit_endtask_variant(output)
+          : pco_uvsw_write_variant(output);
+   if (end) {
+      list_del(&end->link);
+      ralloc_free(end);
+   }
+   return alu;
+}
+
+static pco_igrp *forward_vertex_outputs(pco_igrp *last, unsigned *offset_bytes)
+{
+   pco_block *block = last->parent_block;
+   pco_igrp *terminal_write = pco_prev_igrp(last);
+   const pco_instr *emit = last->instrs[PCO_OP_PHASE_BACKEND];
+   bool changed = false;
+   for (pco_igrp *write = pco_first_igrp(block); write && write != last;) {
+      pco_igrp *next = pco_next_igrp(write);
+      bool ends_task = write == terminal_write && last->hdr.end &&
+                       emit && emit->op == PCO_OP_UVSW_EMIT_ENDTASK;
+      pco_igrp *output = forward_vertex_output_lane(write, ends_task ? last : NULL);
+      if (output && ends_task) {
+         last = output;
+         changed = true;
+         break;
+      }
+      changed |= output != NULL;
+      write = next;
+   }
+   if (changed)
+      recalculate_group_layout(block, offset_bytes);
+   return last;
+}
+
+/* Reuse the upper words of the existing VTXIN allocation after their
+ * original inputs die. Preserve each repeated UVSW source as a span.
+ */
+static bool reuse_dead_vertex_inputs(pco_igrp *last, unsigned *offset_bytes)
+{
+   pco_func *func = last->parent_func;
+   pco_shader *shader = func->parent_shader;
+   unsigned temps = func->temps;
+   unsigned vtxins = ALIGN_POT(shader->data.common.vtxins, 4);
+   if (pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183) ||
+       shader->data.common.spilled_temps || temps != shader->data.common.temps ||
+       temps <= 4 || temps > 8 || vtxins < temps || vtxins > 8)
+      return false;
+
+   pco_block *block = last->parent_block;
+   unsigned written = 0;
+   pco_foreach_igrp_in_block (g, block) {
+      const pco_instr *be = g->instrs[PCO_OP_PHASE_BACKEND];
+      if (g->hdr.alutype != PCO_ALUTYPE_MAIN || g->hdr.cc != PCO_CC_E1_ZX ||
+          g->hdr.atom ||
+          (g->hdr.rpt > 1 && (!be || be->op != PCO_OP_UVSW_WRITE ||
+                             g->hdr.oporg != PCO_OPORG_BE)))
+         return false;
+      pco_foreach_phase_in_igrp (g, phase) {
+         pco_instr *op = g->instrs[phase];
+         switch (op->op) {
+         case PCO_OP_FADD: case PCO_OP_FMUL: case PCO_OP_FMAD: case PCO_OP_FRSQ:
+         case PCO_OP_MBYP: case PCO_OP_MOVWM: case PCO_OP_UVSW_WRITE:
+         case PCO_OP_UVSW_EMIT_ENDTASK: case PCO_OP_UVSW_WRITE_EMIT_ENDTASK:
+            break;
+         default:
+            return false;
+         }
+         pco_foreach_instr_src (src, op)
+            if (pco_ref_is_idx_reg(*src) || pco_ref_is_temp(*src) ||
+                pco_ref_is_vtxin(*src))
+               return false;
+         pco_foreach_instr_dest (dest, op)
+            if (pco_ref_is_idx_reg(*dest) || pco_ref_is_temp(*dest) ||
+                pco_ref_is_vtxin(*dest))
+               return false;
+      }
+
+      for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s) {
+         pco_ref src = g->srcs.s[s];
+         if (pco_ref_is_idx_reg(src))
+            return false;
+         if (!pco_ref_is_temp(src) && !pco_ref_is_vtxin(src))
+            continue;
+         unsigned chans = pco_ref_get_chans(src);
+         if (src.val + chans > (pco_ref_is_temp(src) ? temps : vtxins))
+            return false;
+         unsigned mask = BITFIELD_RANGE(src.val, chans);
+         if (pco_ref_is_vtxin(src)) {
+            if (written & mask)
+               return false;
+         } else if (src.val + chans > 4) {
+            if (src.val < 4 || pco_ref_get_bits(src) != 32 || (mask & ~written))
+               return false;
+            src.reg_class = PCO_REG_CLASS_VTXIN;
+            if (!ref_src_map_valid(src, PCO_IO_S0 + s, NULL))
+               return false;
+         }
+      }
+      for (unsigned w = 0; w < ARRAY_SIZE(g->dests.w); ++w) {
+         pco_ref dest = g->dests.w[w];
+         if (pco_ref_is_idx_reg(dest) || pco_ref_is_vtxin(dest))
+            return false;
+         if (!pco_ref_is_temp(dest))
+            continue;
+         unsigned chans = pco_ref_get_chans(dest);
+         if (dest.val + chans > temps)
+            return false;
+         if (dest.val + chans > 4) {
+            if (dest.val < 4 || pco_ref_get_bits(dest) != 32)
+               return false;
+            written |= BITFIELD_RANGE(dest.val, chans);
+         }
+      }
+   }
+   if (!written)
+      return false;
+
+   pco_foreach_igrp_in_block (g, block) {
+      pco_ref *sets[] = { g->srcs.s, g->dests.w };
+      const unsigned counts[] = { ARRAY_SIZE(g->srcs.s), ARRAY_SIZE(g->dests.w) };
+      for (unsigned set = 0; set < ARRAY_SIZE(sets); ++set)
+         for (unsigned i = 0; i < counts[set]; ++i)
+            if (pco_ref_is_temp(sets[set][i]) && sets[set][i].val >= 4)
+               sets[set][i].reg_class = PCO_REG_CLASS_VTXIN;
+   }
+   func->temps = shader->data.common.temps = 4;
+   recalculate_group_layout(block, offset_bytes);
+   return true;
+}
+
 bool pco_group_instrs(pco_shader *shader)
 {
    pco_builder b;
@@ -6404,6 +9997,8 @@ bool pco_group_instrs(pco_shader *shader)
          pack_scalar_alu_selects(block, dual_alu);
          if (dual_alu)
             pair_scalar_alu_in_block(block);
+         if (dual_alu && shader->stage == MESA_SHADER_VERTEX && !shader->is_internal)
+            pair_mixed_scalar_alu_in_block(block);
          if (dual_alu && shader->stage == MESA_SHADER_FRAGMENT &&
              !shader->is_internal) {
             pair_mixed_scalar_alu_in_block(block);
@@ -6435,13 +10030,22 @@ bool pco_group_instrs(pco_shader *shader)
             /* Use the already-proven actual return spans for subsequent
              * scheduling. No new channel omissions are introduced here.
              */
+            bool allow_scheduled = pvr_get_packed_bvnc(shader->ctx->dev_info) ==
+                                   PVR_BVNC_PACK(36, 56, 104, 183);
             pco_foreach_instr_in_block (instr, block)
-               trim_unread_sample_alpha(instr);
+               trim_unread_sample_alpha(instr, allow_scheduled);
          }
          if (block == sample_waits_block && paired_sample_waits)
             schedule_ready_sample_issues(block);
-         if (block == sample_waits_block && paired_sample_waits)
+         if (block == sample_waits_block && paired_sample_waits) {
             schedule_free_counter_issues(block);
+            separate_sample_coordinates(block);
+            share_sample_wait(block);
+            pair_sample_coordinate_prepares(block);
+            pair_final_sample_coordinate_adds(block);
+            reuse_sample_coordinate_values(block);
+            batch_first_sample_quartet(block);
+         }
 
          pack_alu_zero_selects(block);
          pack_alu_minmax(block);
@@ -6482,12 +10086,67 @@ bool pco_group_instrs(pco_shader *shader)
             recalculate_group_layout(igrp->parent_block, &offset_bytes);
          } else {
             pco_block *block = igrp->parent_block;
-            bool changed = pair_shared_copy(block, func->temps);
+            bool changed = shader->uniform_preamble &&
+                           pair_lighting_accumulators(block, func->temps);
+            changed |= pair_shared_copy(block, func->temps);
             changed |= fold_clamp_into_paired_fma(block, func->temps);
             changed |= pair_terminal_alpha_copy(block, func->temps);
+            if (shader->uniform_preamble)
+               changed |= forward_normalization_reciprocal(block, func->temps);
+            if (shader->uniform_preamble)
+               changed |= pair_normalization_with_light_vector(block, func->temps);
+            pco_igrp *power = shader->uniform_preamble ?
+               mask_subulp_power(block, func->temps) : NULL;
+            changed |= power != NULL;
+            if (!power) {
+               changed |= pair_diffuse_clamp_with_exponent(block, func->temps);
+               if (shader->uniform_preamble)
+                  changed |= mask_subulp_power_with_alpha(block, func->temps);
+            }
+            bool scheduled_diffuse = false, forwarded_power = false;
+            if (shader->uniform_preamble &&
+                PVR_HAS_FEATURE(shader->ctx->dev_info, usc_f16sop_u8) &&
+                pack_f16sop_output(igrp, func->temps, true, !power)) {
+               changed = true;
+               if (!power && pair_dynamic_alpha_arithmetic(igrp, func->temps))
+                  forwarded_power = forward_paired_power_through_internal(igrp, func->temps);
+               if (power && separate_masked_power_ambient(power, igrp))
+                  scheduled_diffuse = schedule_diffuse_during_power(power, func->temps);
+               if (scheduled_diffuse) {
+                  balance_packed_color_writeback(igrp, func->temps);
+                  pair_specular_with_diffuse_clamp(power, func->temps);
+               }
+            } else if (!shader->uniform_preamble &&
+                       shader->nir->info.float_controls_execution_mode == 0 &&
+                       PVR_HAS_FEATURE(shader->ctx->dev_info, usc_f16sop_u8)) {
+               changed |= pack_f16sop_output(igrp, func->temps, false, false);
+            }
+            bool reused_reciprocal = !power && reuse_reciprocal_input(block);
+            if (reused_reciprocal) {
+               changed = true;
+               pair_products_with_length(block, func->temps);
+            }
+            if (forwarded_power)
+               forward_paired_reflection_scale(igrp, func->temps);
+            if (forwarded_power && reused_reciprocal) {
+               balance_scalar_read_parity(block, func->temps);
+               forward_dot_products(igrp, func->temps);
+               fill_normalization_rsq_latency(block, func->temps);
+               changed |= forward_packed_blue(igrp, func->temps);
+            }
+            if (block == sample_waits_block)
+               changed |= forward_sample_sum(igrp, func->temps);
             if (changed)
                recalculate_group_layout(block, &offset_bytes);
+            if (power && !scheduled_diffuse)
+               branch_over_subulp_power(power, &offset_bytes);
          }
+      }
+      if (shader->stage == MESA_SHADER_VERTEX && !shader->is_internal &&
+          list_is_singular(&shader->funcs) && list_is_singular(&func->body) &&
+          pco_cf_node_head(&func->body) == &igrp->parent_block->cf_node) {
+         igrp = forward_vertex_outputs(igrp, &offset_bytes);
+         reuse_dead_vertex_inputs(igrp, &offset_bytes);
       }
       calc_align_padding(igrp, &offset_bytes);
    }

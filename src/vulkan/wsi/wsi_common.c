@@ -1919,6 +1919,11 @@ wsi_signal_semaphore_for_image(struct vk_device *device,
       return result;
 #endif
 
+   if (chain->image_info.image_type == WSI_IMAGE_TYPE_HEADLESS_PRIVATE) {
+      semaphore->temporary = &vk_sync_dummy_signaled;
+      return VK_SUCCESS;
+   }
+
    return vk_sync_create(device, &vk_sync_dummy_type,
                          0 /* flags */, 0 /* initial_value */,
                          &semaphore->temporary);
@@ -1948,6 +1953,11 @@ wsi_signal_fence_for_image(struct vk_device *device,
    if (result != VK_ERROR_FEATURE_NOT_PRESENT)
       return result;
 #endif
+
+   if (chain->image_info.image_type == WSI_IMAGE_TYPE_HEADLESS_PRIVATE) {
+      fence->temporary = &vk_sync_dummy_signaled;
+      return VK_SUCCESS;
+   }
 
    return vk_sync_create(device, &vk_sync_dummy_type,
                          0 /* flags */, 0 /* initial_value */,

@@ -4735,9 +4735,7 @@ pvr_create_pass(struct pvr_transfer_custom_mapping *custom_mapping,
    assert(custom_mapping->pass_count < PVR_TRANSFER_MAX_PASSES);
 
    pass = &custom_mapping->passes[custom_mapping->pass_count];
-   pass->clip_rects_count = 0U;
-   pass->dst_offset = dst_offset;
-   pass->source_count = 0U;
+   *pass = (struct pvr_transfer_pass){ .dst_offset = dst_offset };
 
    custom_mapping->pass_count++;
 
@@ -5953,9 +5951,13 @@ static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
  * the clip to blocks and use the clip blit, whose background loads the
  * destination.
  */
-static bool pvr_fbc_dst_needs_load(struct pvr_transfer_cmd *transfer_cmd)
+static bool pvr_fbc_widen_scissor(const struct pvr_transfer_cmd *transfer_cmd,
+                                 VkRect2D *widened)
 {
-   VkRect2D *rect = &transfer_cmd->scissor;
+   if (!transfer_cmd->dst.fbc || transfer_cmd->source_count != 1)
+      return false;
+
+   const VkRect2D *rect = &transfer_cmd->scissor;
    const uint32_t x0 = rect->offset.x & ~7;
    const uint32_t y0 = rect->offset.y & ~7;
    const uint32_t x1 = MIN2(ALIGN_POT(rect->offset.x + rect->extent.width, 8),
@@ -5963,13 +5965,12 @@ static bool pvr_fbc_dst_needs_load(struct pvr_transfer_cmd *transfer_cmd)
    const uint32_t y1 = MIN2(ALIGN_POT(rect->offset.y + rect->extent.height, 8),
                             transfer_cmd->dst.height);
 
-   if (!transfer_cmd->dst.fbc || transfer_cmd->source_count != 1 ||
-       (x0 == rect->offset.x && y0 == rect->offset.y &&
-        x1 == rect->offset.x + rect->extent.width &&
-        y1 == rect->offset.y + rect->extent.height))
+   if (x0 == rect->offset.x && y0 == rect->offset.y &&
+       x1 == rect->offset.x + rect->extent.width &&
+       y1 == rect->offset.y + rect->extent.height)
       return false;
 
-   *rect = (VkRect2D){ { x0, y0 }, { x1 - x0, y1 - y0 } };
+   *widened = (VkRect2D){ { x0, y0 }, { x1 - x0, y1 - y0 } };
    return true;
 }
 
@@ -5980,10 +5981,13 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
 {
    struct pvr_transfer_prep_data *prep_data = NULL;
    struct pvr_transfer_prep_data *prev_prep_data;
-   struct pvr_transfer_submit submit = { 0U };
+   struct pvr_transfer_submit submit;
    bool finished = false;
    uint32_t pass = 0U;
    VkResult result;
+
+   /* Only entries prepared below are read by the submit path. */
+   submit.prep_count = 0U;
 
    /* Transfer queue might decide to do a blit in multiple passes. When the
     * prepare doesn't set the finished flag this code will keep calling the
@@ -6007,17 +6011,25 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
 
    /* A recorded command may be submitted again or simultaneously. */
    struct pvr_transfer_cmd fbc_cmd;
-   if (transfer_cmd->dst.fbc) {
+   VkRect2D fbc_scissor;
+   const bool fbc_clip = pvr_fbc_widen_scissor(transfer_cmd, &fbc_scissor);
+   if (fbc_clip) {
       fbc_cmd = *transfer_cmd;
+      fbc_cmd.scissor = fbc_scissor;
       transfer_cmd = &fbc_cmd;
    }
-   const bool fbc_clip = pvr_fbc_dst_needs_load(transfer_cmd);
+   const size_t mappings_offset =
+      offsetof(struct pvr_transfer_prep_data, state.custom_mapping.passes);
+   const size_t mappings_end =
+      mappings_offset + sizeof(prep_data->state.custom_mapping.passes);
    while (!finished) {
       prev_prep_data = prep_data;
       prep_data = &submit.prep_array[submit.prep_count++];
 
-      /* Clear down the memory before we write to this prep. */
-      memset(prep_data, 0U, sizeof(*prep_data));
+      /* Mapping records are initialized by pvr_create_pass when used. */
+      memset(prep_data, 0U, mappings_offset);
+      memset((uint8_t *)prep_data + mappings_end, 0U,
+             sizeof(*prep_data) - mappings_end);
 
       if (pass == 0U) {
          if (!pvr_3d_validate_addr(transfer_cmd))

@@ -232,6 +232,53 @@ static bool preload_fs_literal(pco_shader *shader, pco_instr *instr)
    return true;
 }
 
+/* Both FMA multiplicands encode source negation even when the bank
+ * legalizer commutes them. Leave other uses on the literal path.
+ */
+static bool fold_negated_constant(pco_instr *mov, bool *progress)
+{
+   pco_ref dest = mov->dest[0];
+   pco_ref imm = mov->src[0];
+   if (!pco_ref_is_ssa(dest) || pco_ref_get_dtype(dest) != PCO_DTYPE_FLOAT ||
+       pco_ref_get_bits(dest) != 32 || pco_ref_get_chans(dest) != 1 ||
+       pco_ref_has_mods_set(dest) || pco_ref_has_mods_set(imm) ||
+       !pco_instr_has_default_exec(mov) || pco_instr_get_rpt(mov) != 1 ||
+       pco_instr_get_olchk(mov) || pco_instr_get_atom(mov) || pco_instr_get_end(mov))
+      return false;
+
+   uint32_t bits = pco_ref_get_imm(imm);
+   uint32_t magnitude = bits & 0x7fffffff;
+   if (bits == magnitude || magnitude < 0x00800000 || magnitude >= 0x7f800000)
+      return false;
+
+   const struct const_reg_def *constant = constreg_lookup(magnitude);
+   if (!constant || constant->flr || constant->neg)
+      return false;
+
+   pco_ref neg = pco_ref_neg(pco_ref_hwreg(constant->idx, PCO_REG_CLASS_CONST));
+   bool needs_literal = false;
+   pco_foreach_instr_in_func (instr, mov->parent_func) {
+      pco_foreach_instr_src_ssa (src, instr) {
+         if (src->val != dest.val)
+            continue;
+         if (instr->op != PCO_OP_FMAD || src - instr->src >= 2 ||
+             pco_instr_get_lp(instr) ||
+             pco_instr_get_rpt(instr) != 1 || !pco_refs_are_equal(*src, dest, true)) {
+            needs_literal = true;
+            continue;
+         }
+         *src = neg;
+         *progress = true;
+      }
+   }
+   if (needs_literal)
+      return false;
+
+   pco_instr_delete(mov);
+   *progress = true;
+   return true;
+}
+
 /** Convert immediates to hardware constants or approved immutable SHAREDs. */
 bool pco_const_imms(pco_shader *shader)
 {
@@ -248,6 +295,8 @@ bool pco_const_imms(pco_shader *shader)
             constreg_lookup(pco_ref_get_imm(instr->src[0]));
 
          if (!const_reg_def) {
+            if (allow_fs_pool && fold_negated_constant(instr, &progress))
+               continue;
             if (allow_fs_pool)
                progress |= preload_fs_literal(shader, instr);
             continue;

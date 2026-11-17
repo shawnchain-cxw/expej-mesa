@@ -139,6 +139,9 @@ void
 vk_sync_destroy(struct vk_device *device,
                 struct vk_sync *sync)
 {
+   if (sync == &vk_sync_dummy_signaled)
+      return;
+
    vk_sync_finish(device, sync);
    vk_free(&device->alloc, sync);
 }

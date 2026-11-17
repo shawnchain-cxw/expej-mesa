@@ -383,6 +383,9 @@ O_IMADD64 = hw_op('imadd64', OM_ALU + [OM_S], 2, 5, [], [[RM_ABS, RM_NEG], [RM_A
 O_IMADD32 = hw_op('imadd32', OM_ALU + [OM_S], 1, 4, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_UNPCK = hw_op('unpck', OM_ALU + [OM_PCK_FMT, OM_ROUNDZERO, OM_SCALE], 1, 1, [], [[RM_ELEM]])
 
+O_F16SOP_RGBA = hw_direct_op('f16sop.rgba', [], 2, 4)
+O_F16SOP_RGBA_VAR_ALPHA = hw_direct_op('f16sop.rgba.var_alpha', [], 2, 4)
+
 O_TST = hw_direct_op('tst', [OM_TST_OP_MAIN, OM_PHASE2END, OM_TST_TYPE_MAIN], 2, 2, [], [[RM_ELEM], [RM_ELEM]])
 O_MOVC = hw_direct_op('movc', [OM_PHASE2END], 2, 5, [[RM_ELEM]])
 
@@ -522,6 +525,7 @@ O_MBYP2 = hw_op('mbyp2', OM_ALU, 2, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_FADD_PAIR = pseudo_op('fadd.pair', [OM_SAT], 2, 4, [], O_FADD.src_mods * 2)
 O_FMUL_PAIR = pseudo_op('fmul.pair', [OM_SAT], 2, 4, [], O_FMUL.src_mods * 2)
 O_FMAD_PAIR = pseudo_op('fmad.pair', [OM_SAT], 2, 6, [], O_FMAD.src_mods * 2)
+O_FADD_MBYP = pseudo_op('fadd.mbyp', [], 2, 3, [], O_FADD.src_mods + O_MBYP.src_mods)
 
 # Adjacent scalar ALU result selected in phase 2, with no intermediate write.
 # The final two sources are the other select arm and the unchanged condition.

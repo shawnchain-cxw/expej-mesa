@@ -57,3 +57,7 @@ const struct vk_sync_type vk_sync_dummy_type = {
    .finish = vk_sync_dummy_finish,
    .wait_many = vk_sync_dummy_wait_many,
 };
+
+struct vk_sync vk_sync_dummy_signaled = {
+   .type = &vk_sync_dummy_type,
+};

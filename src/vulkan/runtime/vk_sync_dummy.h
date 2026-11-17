@@ -31,6 +31,9 @@ extern "C" {
 
 extern const struct vk_sync_type vk_sync_dummy_type;
 
+/* Immutable completed payload for temporary WSI syncs without a kernel fence. */
+extern struct vk_sync vk_sync_dummy_signaled;
+
 static inline bool
 vk_sync_type_is_dummy(const struct vk_sync_type *type)
 {

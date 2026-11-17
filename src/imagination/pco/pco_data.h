@@ -38,6 +38,8 @@ typedef struct _pco_range {
 
 /** PCO vertex shader-specific data. */
 typedef struct _pco_vs_data {
+   bool omit_default_point_size;
+
    /** Attributes/input mappings. */
    pco_range attribs[VERT_ATTRIB_MAX];
 
@@ -101,6 +103,7 @@ typedef struct _pco_fs_data {
    uint8_t blend_consts_needed;
 
    uint16_t rasterization_samples;
+   unsigned uniform_preamble_offset; /** Zero when no fragment preamble. */
 
    /* Unspecified state remains dynamic, including non-Vulkan callers. */
    struct {
@@ -135,6 +138,7 @@ typedef struct _pco_fs_data {
    struct {
       bool color_write_enable;
    } meta_present;
+   bool pixel_merge_allowed;
 } pco_fs_data;
 
 /** PCO compute shader-specific data. */

@@ -1135,6 +1135,9 @@ pieces=[
 
    ('pck_format', (1, '4:0')),
 
+   # F16SOP fixed conversion recipe bytes.
+   *[(f'sop_byte{i}', (i, '7:0')) for i in range(1, 14)],
+
    # int8_16
    ('int8_16_op', (0, '3:2')),
    ('s_i816', (0, '1')),
@@ -1200,6 +1203,8 @@ pieces=[
    ('tst_op_3', (1, '0')),
 ],
 fields=[
+   *[(f'sop_byte{i}', (F_UINT8, [f'sop_byte{i}'])) for i in range(1, 14)],
+
    ('main_op', (F_MAIN_OP, ['main_op'])),
    ('ext0', (F_BOOL, ['ext0'])),
 
@@ -1380,8 +1385,34 @@ field_mappings=[
    ('s0abs', 's0abs_sngl'),
 ])
 
-# F16SOP
-# TODO
+# Convert the four F32 inputs (B, A, R, G) into two F16 words
+# (BA, RG). This is the fixed RGBA conversion recipe, with no blending.
+I_F16SOP_RGBA = bit_struct(
+name='f16sop_rgba',
+bit_set=I_MAIN,
+field_mappings=[
+   ('main_op', 'main_op', 'sngl'),
+   ('ext0', 'ext0', 1),
+   ('sngl_op', 'sngl_op', 'f16sop'),
+   *[(f'sop_byte{i}', f'sop_byte{i}', value)
+     for i, value in enumerate(
+        (0x99, 0x99, 0x0f, 0x07, 0x4b, 0x32, 0x42,
+         0x00, 0x00, 0x0b, 0x99, 0x99, 0xf0), 1)],
+])
+
+# The dynamic-alpha conversion recipe reads A from S1 as F32.
+I_F16SOP_RGBA_VAR_ALPHA = bit_struct(
+name='f16sop_rgba_var_alpha',
+bit_set=I_MAIN,
+field_mappings=[
+   ('main_op', 'main_op', 'sngl'),
+   ('ext0', 'ext0', 1),
+   ('sngl_op', 'sngl_op', 'f16sop'),
+   *[(f'sop_byte{i}', f'sop_byte{i}', value)
+     for i, value in enumerate(
+        (0x99, 0x99, 0x0f, 0x07, 0x4f, 0x32, 0x42,
+         0x00, 0x00, 0x0b, 0x99, 0x99, 0xf0), 1)],
+])
 
 # GCMP
 I_GCMP = bit_struct(

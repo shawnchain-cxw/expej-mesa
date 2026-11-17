@@ -518,6 +518,9 @@ static bool check_mem_writes(nir_builder *b,
    return false;
 }
 
+static bool preserve_uniform_coordinate_scale(nir_builder *b, nir_alu_instr *alu,
+                                               void *data);
+
 /**
  * \brief Runs pre-processing passes on a NIR shader.
  *
@@ -526,6 +529,11 @@ static bool check_mem_writes(nir_builder *b,
  */
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir)
 {
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
+       !nir->info.float_controls_execution_mode)
+      NIR_PASS(_, nir, nir_shader_alu_pass, preserve_uniform_coordinate_scale,
+               nir_metadata_all, NULL);
+
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       nir_shader_intrinsics_pass(nir, check_mem_writes, nir_metadata_all, NULL);
 
@@ -1023,7 +1031,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                PVR_POINT_SIZE_RANGE_MIN,
                PVR_POINT_SIZE_RANGE_MAX);
 
-      if (!nir->info.internal)
+      if (!nir->info.internal && !data->vs.omit_default_point_size)
          NIR_PASS(_, nir, pco_nir_point_size);
 
       NIR_PASS(_, nir, pco_nir_pvi, &data->vs);
@@ -1362,6 +1370,103 @@ static bool simplify_literal_color(nir_builder *b, nir_alu_instr *alu,
    b->cursor = nir_before_instr(&alu->instr);
    nir_def_replace(&alu->def, nir_channel(b, source.def, source.comp));
    return true;
+}
+
+static bool feeds_texture_coordinate(nir_def *def, unsigned depth)
+{
+   nir_foreach_use (use, def) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *instr = nir_src_parent_instr(use);
+      if (instr->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         for (unsigned i = 0; i < tex->num_srcs; ++i)
+            if (&tex->src[i].src == use && tex->src[i].src_type == nir_tex_src_coord)
+               return true;
+      } else if (depth && instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (nir_op_is_vec_or_mov(alu->op) && feeds_texture_coordinate(&alu->def, depth - 1))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool constant_ubo_dereference(nir_deref_instr *deref)
+{
+   if (!nir_deref_mode_is(deref, nir_var_mem_ubo))
+      return false;
+   for (;;) {
+      if (deref->deref_type == nir_deref_type_var)
+         return true;
+      if (nir_deref_instr_is_arr(deref) && !nir_src_is_const(deref->arr.index))
+         return false;
+      nir_deref_instr *parent = nir_deref_instr_parent(deref);
+      if (parent) {
+         deref = parent;
+         continue;
+      }
+
+      if (deref->deref_type != nir_deref_type_cast ||
+          !nir_src_is_intrinsic(deref->parent))
+         return false;
+      const nir_intrinsic_instr *desc = nir_src_as_intrinsic(deref->parent);
+      if (desc->intrinsic != nir_intrinsic_load_vulkan_descriptor ||
+          !nir_src_is_intrinsic(desc->src[0]))
+         return false;
+      const nir_intrinsic_instr *index = nir_src_as_intrinsic(desc->src[0]);
+      return index->intrinsic == nir_intrinsic_vulkan_resource_index &&
+             nir_src_is_const(index->src[0]);
+   }
+}
+
+static bool uniform_coordinate_scale(nir_scalar value)
+{
+   if (!nir_scalar_is_alu(value) || nir_scalar_alu_op(value) != nir_op_fmul)
+      return false;
+   const nir_alu_instr *mul = nir_scalar_as_alu(value);
+   nir_scalar constant = color_input(mul, 0, value.comp);
+   nir_scalar uniform = color_input(mul, 1, value.comp);
+   if (!nir_scalar_is_const(constant)) {
+      nir_scalar swap = constant;
+      constant = uniform;
+      uniform = swap;
+   }
+   if (!nir_scalar_is_const(constant) || !nir_scalar_is_intrinsic(uniform))
+      return false;
+   const uint32_t magnitude = nir_scalar_as_uint(constant) & 0x7fffffffU;
+   if (magnitude <= 0x3f800000U || magnitude >= 0x7f800000U || (magnitude & 0x7fffffU))
+      return false;
+   const nir_intrinsic_instr *load = nir_def_as_intrinsic(uniform.def);
+   if (load->intrinsic == nir_intrinsic_load_deref) {
+      nir_deref_instr *deref = nir_src_as_deref(load->src[0]);
+      return constant_ubo_dereference(deref) &&
+             !(nir_intrinsic_access(load) & (ACCESS_VOLATILE | ACCESS_COHERENT));
+   }
+   return load->intrinsic == nir_intrinsic_load_ubo &&
+          nir_src_is_const(load->src[0]) && nir_src_is_const(load->src[1]) &&
+          !(nir_intrinsic_access(load) & (ACCESS_VOLATILE | ACCESS_COHERENT));
+}
+
+/* Keep a separately specified uniform scale visible to the backend. An
+ * explicit fused operation never matches this add of an existing multiply.
+ */
+static bool preserve_uniform_coordinate_scale(UNUSED nir_builder *b,
+                                               nir_alu_instr *alu,
+                                               UNUSED void *data)
+{
+   if (alu->op != nir_op_fadd || alu->def.bit_size != 32 ||
+       nir_alu_instr_no_contract(alu))
+      return false;
+   for (unsigned c = 0; c < alu->def.num_components; ++c) {
+      if ((uniform_coordinate_scale(color_input(alu, 0, c)) ||
+           uniform_coordinate_scale(color_input(alu, 1, c))) &&
+          feeds_texture_coordinate(&alu->def, 3)) {
+         alu->fp_math_ctrl |= nir_fp_no_contract | nir_fp_no_transform;
+         return true;
+      }
+   }
+   return false;
 }
 
 /**

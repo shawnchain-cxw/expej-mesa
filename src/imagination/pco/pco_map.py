@@ -1101,6 +1101,16 @@ encode_map(O_FDSYF,
    ]
 )
 
+encode_map(O_F16SOP_RGBA,
+   encodings=[(I_F16SOP_RGBA, [])],
+   op_ref_maps=[('0', ['ft0', 'ft1'], ['s0', 's1', 's2', 's3'])]
+)
+
+encode_map(O_F16SOP_RGBA_VAR_ALPHA,
+   encodings=[(I_F16SOP_RGBA_VAR_ALPHA, [])],
+   op_ref_maps=[('0', ['ft0', 'ft1'], ['s0', 's1', 's2', 's3'])]
+)
+
 encode_map(O_PCK,
    encodings=[
       (I_PCK, [
@@ -3300,6 +3310,21 @@ group_map(O_FLUSH_P0,
    iss=[
       ('is[1]', 'ft0'),
    ]
+)
+
+group_map(O_FADD_MBYP,
+   hdr=(I_IGRP_HDR_MAIN, [
+      ('oporg', 'p0_p1'), ('olchk', False), ('w1p', True), ('w0p', True),
+      ('cc', 'e1_zx'), ('end', False), ('atom', False), ('rpt', 1)
+   ]),
+   enc_ops=[
+      ('0', O_FADD, [DEST(0)], [SRC(0), SRC(1)]),
+      ('1', O_MBYP, [DEST(1)], [SRC(2)])
+   ],
+   srcs=[('s[0]', ('0', SRC(0)), 's0'), ('s[1]', ('0', SRC(1)), 's1'),
+         ('s[3]', ('1', SRC(0)), 's3')],
+   iss=[('is[4]', 'ft0'), ('is[5]', 'ft1')],
+   dests=[('w[0]', ('0', DEST(0)), 'ft0'), ('w[1]', ('1', DEST(0)), 'ft1')]
 )
 
 group_map(O_MBYP2,

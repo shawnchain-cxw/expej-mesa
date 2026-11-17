@@ -11,10 +11,530 @@
  */
 
 #include "pco.h"
+#include "pco_builder.h"
 #include "pco_internal.h"
+#include "util/u_math.h"
 
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
+
+/* Accept only scalar UBO and literal reads initialized by the draw's PDS. */
+static bool pco_is_draw_uniform_word(const pco_common_data *data, pco_ref ref)
+{
+   if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_SHARED ||
+       pco_ref_get_bits(ref) != 32 || pco_ref_get_chans(ref) != 1 ||
+       !pco_ref_mods_are_equal(ref, pco_ref_null()))
+      return false;
+
+   const unsigned index = pco_ref_get_reg_index(ref);
+   const pco_range literals = data->fs_literals;
+   if (index >= literals.start && index - literals.start < literals.count)
+      return true;
+
+   for (unsigned i = 0; i < data->num_ubo_preloads; ++i) {
+      const pco_ubo_preload *range = &data->ubo_preloads[i];
+      if (index >= range->start && index - range->start < range->count)
+         return true;
+   }
+
+   return false;
+}
+
+/* The descriptor PDS uploads each UBO range before launching the
+ * secondary USC. Reuse a loaded word only when its sole reader is the
+ * product that replaces it and no SHARED write exists in the main shader.
+ */
+static bool
+can_overwrite_product_inputs(const pco_common_data *data, pco_block *block,
+                             pco_instr *const *products, const pco_ref *inputs,
+                             unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      unsigned word = pco_ref_get_reg_index(inputs[i]);
+      bool loaded = false;
+      for (unsigned j = 0; j < data->num_ubo_preloads; ++j) {
+         const pco_ubo_preload *range = &data->ubo_preloads[j];
+         if (word >= range->start && word - range->start < range->count) {
+            loaded = true;
+            break;
+         }
+      }
+      if (!loaded)
+         return false;
+
+      pco_foreach_instr_in_block (instr, block) {
+         if (instr == products[i])
+            continue;
+         pco_foreach_instr_src (src, instr) {
+            if ((pco_ref_is_reg(*src) || pco_ref_is_idx_reg(*src)) &&
+                pco_ref_get_reg_class(*src) == PCO_REG_CLASS_SHARED &&
+                ((pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) != 1) ||
+                 pco_refs_are_overlapping_regs(*src, inputs[i])))
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+static bool pco_extract_uniform_products(pco_shader *shader)
+{
+   enum { product_count = 3 };
+   pco_common_data *data = &shader->data.common;
+   const pco_fs_data *fs = &shader->data.fs;
+   if (shader->stage != MESA_SHADER_FRAGMENT || shader->is_internal ||
+       !data->num_ubo_preloads || data->shareds > 128 - product_count ||
+       fs->rasterization_samples != 1 || fs->uses.phase_change ||
+       shader->nir->info.float_controls_execution_mode ||
+       !list_is_singular(&shader->funcs))
+      return false;
+
+   pco_func *entry = pco_entrypoint(shader);
+   pco_block *block = pco_func_first_block(entry);
+   if (!block || !list_is_singular(&entry->body))
+      return false;
+
+   pco_instr *products[product_count];
+   unsigned count = 0;
+   pco_foreach_instr_in_block (instr, block) {
+      pco_foreach_instr_dest (dest, instr) {
+         if ((pco_ref_is_reg(*dest) || pco_ref_is_idx_reg(*dest)) &&
+             pco_ref_get_reg_class(*dest) == PCO_REG_CLASS_SHARED)
+            return false;
+      }
+
+      if (instr->op != PCO_OP_FMUL || !pco_instr_has_default_exec(instr) ||
+          pco_instr_get_rpt(instr) != 1 || pco_instr_get_olchk(instr) ||
+          pco_instr_get_atom(instr) || pco_instr_get_end(instr) ||
+          pco_instr_get_sat(instr) || !pco_ref_is_ssa(instr->dest[0]) ||
+          pco_ref_get_chans(instr->dest[0]) != 1 ||
+          pco_ref_get_bits(instr->dest[0]) != 32 ||
+          !pco_is_draw_uniform_word(data, instr->src[0]) ||
+          !pco_is_draw_uniform_word(data, instr->src[1]))
+         continue;
+
+      if (count == product_count)
+         return false;
+      products[count++] = instr;
+   }
+   if (count != product_count)
+      return false;
+
+   pco_ref shared;
+   unsigned common_index[product_count];
+   unsigned matched = 0;
+   for (int slot = 1; slot >= 0; --slot) {
+      shared = products[0]->src[slot];
+      for (matched = 0; matched < count; ++matched) {
+         if (pco_refs_are_equal(products[matched]->src[1], shared, true))
+            common_index[matched] = 1;
+         else if (pco_refs_are_equal(products[matched]->src[0], shared, true))
+            common_index[matched] = 0;
+         else
+            break;
+      }
+      if (matched == count)
+         break;
+   }
+   if (matched != count)
+      return false;
+
+   const bool shared_rhs = common_index[0] == 1 && common_index[1] == 1 &&
+                           common_index[2] == 1;
+
+   pco_ref inputs[product_count];
+   for (unsigned i = 0; i < count; ++i)
+      inputs[i] = products[i]->src[1 - common_index[i]];
+   bool overwrite = can_overwrite_product_inputs(data, block, products,
+                                                  inputs, count);
+
+   /* Keep the optional comparison threshold in the same literal DMA.
+    * Allocate it before the preamble's outputs so the ranges do not overlap.
+    */
+   pco_range *literals = &data->fs_literals;
+   if (literals->count < PCO_MAX_FS_LITERAL_DWORDS &&
+       literals->start + literals->count == data->shareds &&
+       data->shareds < 128 - product_count) {
+      data->fs_literal_values[literals->count++] = fui(0.9f);
+      data->shareds++;
+   }
+
+   pco_shader *preamble = pco_shader_create(shader->ctx, shader->nir, shader);
+   preamble->is_internal = true;
+   pco_func *func = pco_func_create(preamble, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *preamble_block = pco_block_create(func);
+   preamble_block->cf_node.parent = &func->cf_node;
+   list_addtail(&preamble_block->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(preamble_block));
+   pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   pco_ref sources[product_count][2];
+   pco_ref outputs[product_count];
+   for (unsigned i = 0; i < count; ++i) {
+      pco_instr *product = products[i];
+      sources[i][0] = product->src[0];
+      sources[i][1] = product->src[1];
+      pco_ref dest = overwrite ? inputs[i] :
+         pco_ref_hwreg(data->shareds++, PCO_REG_CLASS_SHARED);
+      outputs[i] = dest;
+
+      pco_foreach_instr_in_block (instr, block) {
+         pco_foreach_instr_src_ssa (src, instr) {
+            if (src->val == product->dest[0].val) {
+               src->type = dest.type;
+               src->reg_class = dest.reg_class;
+               src->val = dest.val;
+            }
+         }
+      }
+      pco_instr_delete(product);
+   }
+
+   /* SHARED uses S0/S3 and INTL0 uses S1/S4. When the right operand
+    * varies, copy each one in turn and keep both FP32 operand positions.
+    */
+   if (shared_rhs) {
+      pco_mbyp(&b, internal, shared);
+      pco_fmul_pair(&b, outputs[0], outputs[1],
+                    sources[0][0], internal, sources[1][0], internal);
+      pco_fmul(&b, outputs[2], sources[2][0], internal, .end = true);
+   } else {
+      for (unsigned i = 0; i < count; ++i) {
+         pco_mbyp(&b, internal, sources[i][1]);
+         pco_fmul(&b, outputs[i], sources[i][0], internal, .end = i + 1 == count);
+      }
+   }
+
+   shader->uniform_preamble = preamble;
+   return true;
+}
+
+static bool pco_is_coordinate_scale_literal(const pco_common_data *data, pco_ref ref)
+{
+   if (!pco_ref_is_reg(ref) || pco_ref_get_bits(ref) != 32 ||
+       !pco_ref_is_scalar(ref) || !pco_ref_mods_are_equal(ref, pco_ref_null()))
+      return false;
+   if (pco_ref_get_reg_class(ref) == PCO_REG_CLASS_CONST)
+      return true;
+   const pco_range literals = data->fs_literals;
+   return pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SHARED &&
+          ref.val >= literals.start && ref.val - literals.start < literals.count;
+}
+
+static pco_ref *coordinate_scale_use(pco_block *block, pco_instr *product)
+{
+   pco_instr *sum = NULL;
+   pco_ref *use = NULL;
+   pco_foreach_instr_in_block (i, block) {
+      pco_foreach_instr_src_ssa (src, i) {
+         if (src->val != product->dest[0].val)
+            continue;
+         if (use || i->op != PCO_OP_FADD || !pco_ref_is_ssa(i->dest[0]))
+            return NULL;
+         sum = i;
+         use = src;
+      }
+   }
+   if (!sum)
+      return NULL;
+
+   pco_foreach_instr_in_block (i, block) {
+      if (i->op != PCO_OP_VEC || i->num_srcs != 2 || !pco_ref_is_ssa(i->dest[0]))
+         continue;
+      pco_foreach_instr_src_ssa (src, i) {
+         if (src->val != sum->dest[0].val)
+            continue;
+         pco_foreach_instr_in_block (sample, block)
+            if (sample->op == PCO_OP_SMP && pco_ref_is_ssa(sample->src[2]) &&
+                sample->src[2].val == i->dest[0].val)
+               return use;
+      }
+   }
+   return NULL;
+}
+
+/* Preserve separately rounded arithmetic while moving two scales that
+ * share the same preloaded coefficient out of the fragment program.
+ */
+static bool pco_extract_coordinate_scales(pco_shader *shader)
+{
+   enum { scale_count = 2 };
+   pco_common_data *data = &shader->data.common;
+   if (shader->stage != MESA_SHADER_FRAGMENT || shader->is_internal ||
+       shader->uniform_preamble || !data->num_ubo_preloads ||
+       data->shareds > 128 - scale_count || shader->data.fs.rasterization_samples != 1 ||
+       shader->data.fs.uses.phase_change || shader->nir->info.float_controls_execution_mode ||
+       pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183) ||
+       !list_is_singular(&shader->funcs))
+      return false;
+
+   pco_func *entry = pco_entrypoint(shader);
+   pco_block *block = pco_func_first_block(entry);
+   if (!block || entry->next_ssa > 1024 || !list_is_singular(&entry->body))
+      return false;
+
+   pco_instr *products[scale_count];
+   pco_ref *uses[scale_count];
+   unsigned count = 0;
+   pco_foreach_instr_in_block (i, block) {
+      pco_foreach_instr_dest (dest, i)
+         if ((pco_ref_is_reg(*dest) || pco_ref_is_idx_reg(*dest)) &&
+             pco_ref_get_reg_class(*dest) == PCO_REG_CLASS_SHARED)
+            return false;
+      if (i->op != PCO_OP_FMUL || !pco_instr_has_default_exec(i) ||
+          pco_instr_get_rpt(i) != 1 || pco_instr_get_atom(i) ||
+          pco_instr_get_end(i) || pco_instr_get_olchk(i) || pco_instr_get_sat(i) ||
+          !pco_ref_is_ssa(i->dest[0]) || !pco_ref_is_scalar(i->dest[0]) ||
+          pco_ref_get_bits(i->dest[0]) != 32 ||
+          !pco_is_coordinate_scale_literal(data, i->src[0]) ||
+          pco_is_coordinate_scale_literal(data, i->src[1]) ||
+          !pco_is_draw_uniform_word(data, i->src[1]))
+         continue;
+      pco_ref *use = coordinate_scale_use(block, i);
+      if (!use)
+         continue;
+      if (count == scale_count ||
+          (count && !pco_refs_are_equal(i->src[1], products[0]->src[1], true)))
+         return false;
+      uses[count] = use;
+      products[count++] = i;
+   }
+   if (count != scale_count)
+      return false;
+
+   pco_shader *preamble = pco_shader_create(shader->ctx, shader->nir, shader);
+   preamble->is_internal = true;
+   pco_func *func = pco_func_create(preamble, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *preamble_block = pco_block_create(func);
+   preamble_block->cf_node.parent = &func->cf_node;
+   list_addtail(&preamble_block->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(preamble_block));
+   pco_ref internal = pco_ref_hwreg(0, PCO_REG_CLASS_INTERN);
+   pco_mbyp(&b, internal, products[0]->src[1]);
+   for (unsigned i = 0; i < count; ++i) {
+      const pco_ref dest = pco_ref_hwreg(data->shareds++, PCO_REG_CLASS_SHARED);
+      pco_fmul(&b, dest, products[i]->src[0], internal, .end = i + 1 == count);
+      uses[i]->type = dest.type;
+      uses[i]->reg_class = dest.reg_class;
+      uses[i]->val = dest.val;
+      pco_instr_delete(products[i]);
+   }
+
+   /* Plain FP32 addition is commutative. The shared bank is available
+    * directly at S0, while placing it at S1 would require a TEMP copy.
+    */
+   pco_foreach_instr_in_block (i, block) {
+      if (i->op != PCO_OP_FADD || !pco_ref_is_ssa(i->src[0]) ||
+          pco_ref_get_bits(i->src[0]) != 32 || !pco_ref_is_scalar(i->src[0]) ||
+          !pco_ref_is_reg(i->src[1]) || !pco_ref_is_scalar(i->src[1]) ||
+          pco_ref_get_bits(i->src[1]) != 32 ||
+          pco_ref_get_reg_class(i->src[1]) != PCO_REG_CLASS_SHARED ||
+          pco_ref_has_mods_set(i->src[0]) || pco_ref_has_mods_set(i->src[1]))
+         continue;
+      pco_ref vary = i->src[0];
+      i->src[0] = i->src[1];
+      i->src[1] = vary;
+   }
+   shader->uniform_preamble = preamble;
+   return true;
+}
+
+/* The PDS and both USC phases must agree on moved SHARED indices. */
+static bool relocate_uniform_word(pco_ref *ref, unsigned start, unsigned end,
+                                  unsigned limit, unsigned repeat, bool apply)
+{
+   if ((!pco_ref_is_reg(*ref) && !pco_ref_is_idx_reg(*ref)) ||
+       pco_ref_get_reg_class(*ref) != PCO_REG_CLASS_SHARED)
+      return true;
+
+   if (pco_ref_is_idx_reg(*ref) || repeat != 1)
+      return false;
+   unsigned first = pco_ref_get_reg_index(*ref);
+   unsigned words = pco_ref_get_chans(*ref);
+   if (first < start)
+      return words <= start - first;
+   if (first < end || first >= limit || words != 1 || pco_ref_get_bits(*ref) != 32)
+      return false;
+
+   if (apply)
+      ref->val -= end - start;
+   return true;
+}
+
+static bool relocate_uniform_words(pco_shader *shader, unsigned start,
+                                   unsigned end, unsigned limit, bool apply)
+{
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func (instr, func) {
+         unsigned repeat = pco_instr_has_rpt(instr) ? pco_instr_get_rpt(instr) : 1;
+         pco_foreach_instr_src (src, instr)
+            if (!relocate_uniform_word(src, start, end, limit, repeat, apply))
+               return false;
+         pco_foreach_instr_dest (dest, instr)
+            if (!relocate_uniform_word(dest, start, end, limit, repeat, apply))
+               return false;
+      }
+   }
+   return true;
+}
+
+static void compact_uniform_spill_reservation(pco_shader *shader)
+{
+   pco_common_data *data = &shader->data.common;
+   pco_range spill = data->spill_info;
+   pco_range *literals = &data->fs_literals;
+   if (data->spilled_temps || data->scratch_info.count || !spill.count ||
+       data->shareds != literals->start + literals->count)
+      return;
+
+   const unsigned end = spill.start + spill.count;
+   unsigned next = end;
+   for (unsigned i = 0; i < data->num_ubo_preloads; ++i) {
+      const pco_ubo_preload *range = &data->ubo_preloads[i];
+      if (range->start != next)
+         return;
+      next += range->count;
+   }
+   if (next != literals->start)
+      return;
+
+   pco_shader *preamble = shader->uniform_preamble;
+   if (!relocate_uniform_words(shader, spill.start, end, data->shareds, false) ||
+       !relocate_uniform_words(preamble, spill.start, end, data->shareds, false))
+      return;
+
+   relocate_uniform_words(shader, spill.start, end, data->shareds, true);
+   relocate_uniform_words(preamble, spill.start, end, data->shareds, true);
+   for (unsigned i = 0; i < data->num_ubo_preloads; ++i)
+      data->ubo_preloads[i].start -= spill.count;
+   literals->start -= spill.count;
+   data->shareds -= spill.count;
+   data->spill_info = (pco_range){ 0 };
+}
+
+static bool uniform_program_uses_range(pco_shader *shader, pco_range range)
+{
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src (src, instr) {
+            if ((!pco_ref_is_reg(*src) && !pco_ref_is_idx_reg(*src)) ||
+                pco_ref_get_reg_class(*src) != PCO_REG_CLASS_SHARED)
+               continue;
+            if (pco_ref_is_idx_reg(*src) || pco_ref_get_bits(*src) != 32 ||
+                (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) != 1))
+               return true;
+            unsigned first = pco_ref_get_reg_index(*src);
+            if (first < range.start + range.count &&
+                range.start < first + pco_ref_get_chans(*src))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* The UBO DOUTD still uses the command buffer's descriptor metadata.
+ * The separate static descriptor DMA is only needed for USC readers.
+ */
+static void prune_uniform_descriptor_uploads(pco_shader *shader)
+{
+   pco_common_data *data = &shader->data.common;
+   for (unsigned i = 0; i < data->num_ubo_preloads; ++i) {
+      pco_descriptor_set_data *set =
+         &data->desc_sets[data->ubo_preloads[i].desc_set];
+      if (set->range.count && !set->dynamic_range.count &&
+          !uniform_program_uses_range(shader, set->range) &&
+          !uniform_program_uses_range(shader->uniform_preamble, set->range))
+         set->range.count = 0;
+   }
+}
+
+static pco_instr *local_ssa_definition(pco_instr *before, pco_ref ref)
+{
+   assert(pco_ref_is_ssa(ref));
+   for (pco_instr *i = pco_prev_instr(before); i; i = pco_prev_instr(i)) {
+      pco_foreach_instr_dest_ssa (dest, i)
+         if (dest->val == ref.val)
+            return i;
+   }
+   return NULL;
+}
+
+static bool is_interpolated_coord(pco_instr *alu, pco_ref src)
+{
+   pco_instr *comp = local_ssa_definition(alu, src);
+   if (!comp || comp->op != PCO_OP_COMP || !pco_ref_is_ssa(comp->src[0]))
+      return false;
+   const pco_instr *iter = local_ssa_definition(comp, comp->src[0]);
+   return iter && (iter->op == PCO_OP_DITR || iter->op == PCO_OP_DITRP);
+}
+
+/* Give each sample its own pair of coordinate definitions. Contiguous SSA
+ * destinations can coalesce into the sample's input before allocation.
+ */
+static bool pco_rematerialize_sample_coordinates(pco_shader *shader)
+{
+   if (shader->stage != MESA_SHADER_FRAGMENT || shader->is_internal ||
+       !list_is_singular(&shader->funcs) ||
+       pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183))
+      return false;
+   pco_func *func = pco_entrypoint(shader);
+   if (func->next_ssa > 1024 || !list_is_singular(&func->body) ||
+       pco_cf_node_head(&func->body)->type != PCO_CF_NODE_TYPE_BLOCK)
+      return false;
+   pco_block *block = pco_func_first_block(func);
+   pco_foreach_instr_in_block (i, block) {
+      pco_foreach_instr_dest (dest, i)
+         if (pco_ref_is_idx_reg(*dest) ||
+             (pco_ref_is_reg(*dest) && pco_ref_get_reg_class(*dest) == PCO_REG_CLASS_SHARED))
+            return false;
+   }
+
+   bool progress = false;
+   pco_foreach_instr_in_block (sample, block) {
+      if (sample->op != PCO_OP_SMP || !pco_instr_has_default_exec(sample) ||
+          pco_instr_get_dim(sample) != PCO_DIM_2D || !pco_instr_get_fcnorm(sample) ||
+          !pco_ref_is_ssa(sample->src[2]))
+         continue;
+
+      pco_instr *vec = pco_prev_instr(sample);
+      if (!vec || vec->op != PCO_OP_VEC || vec->num_srcs != 2 ||
+          !pco_ref_is_ssa(vec->dest[0]) || vec->dest[0].val != sample->src[2].val)
+         continue;
+      pco_builder b = pco_builder_create(func, pco_cursor_before_instr(vec));
+      pco_foreach_instr_src_ssa (coord, vec) {
+         pco_instr *alu = local_ssa_definition(vec, *coord);
+         if (!alu || alu->op != PCO_OP_FADD ||
+             !pco_instr_has_default_exec(alu) || pco_instr_get_rpt(alu) != 1 ||
+             pco_instr_get_atom(alu) || pco_instr_get_end(alu) || pco_instr_get_olchk(alu) ||
+             pco_ref_get_bits(alu->dest[0]) != 32 || !pco_ref_is_scalar(alu->dest[0]))
+            continue;
+
+         bool safe = true;
+         pco_foreach_instr_src (src, alu) {
+            if (pco_ref_is_ssa(*src)) {
+               safe &= is_interpolated_coord(alu, *src);
+            } else {
+               safe &= pco_ref_is_reg(*src) &&
+                       (pco_ref_get_reg_class(*src) == PCO_REG_CLASS_SHARED ||
+                        pco_ref_get_reg_class(*src) == PCO_REG_CLASS_CONST);
+            }
+         }
+         if (!safe)
+            continue;
+
+         pco_instr *clone = pco_instr_create(func, 1, alu->num_srcs);
+         clone->op = alu->op;
+         memcpy(clone->mod, alu->mod, sizeof(clone->mod));
+         memcpy(clone->src, alu->src, alu->num_srcs * sizeof(*alu->src));
+         clone->dest[0] = pco_ref_new_ssa_clone(func, alu->dest[0]);
+         coord->val = clone->dest[0].val;
+         pco_builder_insert_instr(&b, clone);
+         progress = true;
+      }
+   }
+   return progress;
+}
 
 /**
  * \brief Runs passes on a PCO shader.
@@ -52,11 +572,25 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    /* TODO: schedule after RA instead as e.g. vecs may no longer be the first
     * time a drc result is used.
     */
+   PCO_PASS(_, shader, pco_extract_uniform_products);
+   bool coordinate_scales = false;
+   PCO_PASS(coordinate_scales, shader, pco_extract_coordinate_scales);
+   if (coordinate_scales) {
+      PCO_PASS(_, shader, pco_rematerialize_sample_coordinates);
+      PCO_PASS(_, shader, pco_dce);
+   }
    PCO_PASS(_, shader, pco_schedule);
    PCO_PASS(_, shader, pco_pre_ra_legalize);
    PCO_PASS(_, shader, pco_ra);
    PCO_PASS(_, shader, pco_post_ra_legalize);
    PCO_PASS(_, shader, pco_end);
+   if (shader->uniform_preamble) {
+      compact_uniform_spill_reservation(shader);
+      prune_uniform_descriptor_uploads(shader);
+      pco_group_instrs(shader->uniform_preamble);
+      if (pco_should_print_shader(shader))
+         pco_print_shader(shader->uniform_preamble, stdout, "uniform product preamble");
+   }
    PCO_PASS(_, shader, pco_group_instrs);
 
    pco_validate_shader(shader, "after passes");

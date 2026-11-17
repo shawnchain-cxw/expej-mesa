@@ -532,6 +532,7 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
    const struct vk_pipeline_layout *const layout,
    mesa_shader_stage stage,
    pco_data *data,
+   const struct pvr_pds_usc_task_control *secondary,
    struct pvr_stage_allocation_descriptor_state *const descriptor_state)
 {
    const size_t const_entries_size_in_bytes = PVR_PDS_MAX_DESC_UPLOAD_BYTES;
@@ -703,6 +704,12 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
          .size_in_dwords = data->common.fs_literals.count,
          .destination = data->common.fs_literals.start,
       };
+   }
+
+   if (secondary) {
+      assert(stage == MESA_SHADER_FRAGMENT);
+      program.secondary_program_present = true;
+      program.secondary_task_control = *secondary;
    }
 
    pds_info->entries_size_in_bytes = const_entries_size_in_bytes;
@@ -1067,6 +1074,49 @@ pvr_compute_state_save(struct pvr_compute_pipeline *compute_pipeline,
    memcpy(&compute_pipeline->cs_data, shader_data, sizeof(*shader_data));
 }
 
+/* A complete static nonpoint pipeline does not consume an implicit
+ * point size. Keep every explicit PointSize and every dynamic path.
+ */
+static bool pvr_can_omit_default_point_size(
+   nir_shader *nir, const VkGraphicsPipelineCreateInfo *info,
+   const struct vk_graphics_pipeline_state *state)
+{
+   if (nir->info.internal || nir->info.stage != MESA_SHADER_VERTEX ||
+       nir->xfb_info || nir->info.has_transform_feedback_varyings ||
+       !state || !state->ia || !state->rs || !info->pStages || !info->stageCount ||
+       state->rs->rasterizer_discard_enable || state->rs->rasterization_stream ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_RASTERIZATION_STREAM) ||
+       (vk_graphics_pipeline_create_flags(info) & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
+       (nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ)) ||
+       nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_PSIZ))
+      return false;
+
+   const VkPipelineLibraryCreateInfoKHR *libraries =
+      vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
+   if (libraries && libraries->libraryCount)
+      return false;
+
+   for (unsigned i = 0; i < info->stageCount; ++i)
+      if (info->pStages[i].stage != VK_SHADER_STAGE_VERTEX_BIT &&
+          info->pStages[i].stage != VK_SHADER_STAGE_FRAGMENT_BIT)
+         return false;
+
+   switch (state->ia->primitive_topology) {
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+      return state->rs->polygon_mode == VK_POLYGON_MODE_FILL ||
+             state->rs->polygon_mode == VK_POLYGON_MODE_LINE;
+   default:
+      return false;
+   }
+}
+
 /* Compiles and uploads shaders and PDS programs. */
 static VkResult pvr_compute_pipeline_compile(
    struct pvr_device *const device,
@@ -1187,6 +1237,7 @@ static VkResult pvr_compute_pipeline_compile(
       layout,
       MESA_SHADER_COMPUTE,
       &compute_pipeline->cs_data,
+      NULL,
       &compute_pipeline->descriptor_state);
    if (result != VK_SUCCESS)
       goto err_free_coeff_update_shader;
@@ -2008,12 +2059,22 @@ static void pvr_alloc_fs_sysvals(pco_data *data, nir_shader *nir)
    check_unused_sysvals(system_values_read);
    assert(BITSET_IS_EMPTY(system_values_read));
 
+   bool loads_meta = nir->info.internal;
+   nir_foreach_function_with_impl (_, impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            loads_meta |= instr->type == nir_instr_type_intrinsic &&
+                          nir_instr_as_intrinsic(instr)->intrinsic ==
+                             nir_intrinsic_load_fs_meta_pco;
+         }
+      }
+   }
+
    data->fs.meta = (pco_range){
       .start = data->common.shareds,
-      .count = 1,
+      .count = loads_meta,
    };
-
-   ++data->common.shareds;
+   data->common.shareds += loads_meta;
 }
 
 static void pvr_alloc_fs_varyings(pco_data *data, nir_shader *nir)
@@ -2779,6 +2840,10 @@ pvr_preprocess_shader_data(pco_data *data,
       pvr_init_fs_blend(data, state->cb);
       pvr_init_fs_tile_buffers(data);
 
+      if (state->ms &&
+          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES))
+         data->fs.rasterization_samples = state->ms->rasterization_samples;
+
       data->fs.uses.alpha_to_coverage = false;
       if (state->ms)
          data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
@@ -3138,6 +3203,9 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       pvr_early_init_shader_data(&shader_data[stage],
                                  nir_shaders[stage],
                                  pCreateInfo);
+      if (stage == MESA_SHADER_VERTEX)
+         shader_data[stage].vs.omit_default_point_size =
+            pvr_can_omit_default_point_size(nir_shaders[stage], pCreateInfo, state);
       pco_preprocess_nir(pco_ctx, nir_shaders[stage]);
    }
 
@@ -3206,6 +3274,15 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                                   pCreateInfo,
                                   layout,
                                   &mrt_setup);
+      if (stage == MESA_SHADER_FRAGMENT) {
+         const shader_info *info = &nir_shaders[stage]->info;
+         shader_data[stage].fs.pixel_merge_allowed =
+            !info->uses_wide_subgroup_intrinsics &&
+            !info->fs.require_full_quads &&
+            !info->fs.needs_coarse_quad_helper_invocations &&
+            !info->fs.needs_full_quad_helper_invocations &&
+            !info->fs.uses_discard && !info->fs.uses_fbfetch_output;
+      }
    }
 
    if (!pCreateInfo->renderPass)
@@ -3316,12 +3393,27 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       if (result != VK_SUCCESS)
          goto err_free_coeff_program;
 
+      const unsigned preamble_offset =
+         gfx_pipeline->fs_data.fs.uniform_preamble_offset;
+      struct pvr_pds_usc_task_control secondary_task;
+      if (preamble_offset) {
+         const pvr_dev_addr_t address =
+            PVR_DEV_ADDR_OFFSET(fragment_state->shader_bo->dev_addr,
+                                preamble_offset);
+         pvr_pds_setup_doutu(&secondary_task,
+                             address.addr,
+                             0,
+                             ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE,
+                             false);
+      }
+
       result = pvr_pds_descriptor_program_create_and_upload(
          device,
          allocator,
          layout,
          MESA_SHADER_FRAGMENT,
          &gfx_pipeline->fs_data,
+         preamble_offset ? &secondary_task : NULL,
          &fragment_state->descriptor_state);
       if (result != VK_SUCCESS)
          goto err_free_frag_program;
@@ -3348,6 +3440,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       layout,
       MESA_SHADER_VERTEX,
       &gfx_pipeline->vs_data,
+      NULL,
       &vertex_state->descriptor_state);
    if (result != VK_SUCCESS)
       goto err_free_vertex_attrib_program;

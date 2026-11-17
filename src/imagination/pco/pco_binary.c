@@ -125,6 +125,17 @@ void pco_encode_ir(pco_ctx *ctx, pco_shader *shader)
       }
    }
 
+   if (shader->uniform_preamble) {
+      assert(shader->stage == MESA_SHADER_FRAGMENT && bytes_encoded);
+      shader->data.fs.uniform_preamble_offset = bytes_encoded;
+      pco_foreach_func_in_shader (func, shader->uniform_preamble) {
+         pco_foreach_block_in_func (block, func) {
+            pco_foreach_igrp_in_block (igrp, block)
+               bytes_encoded += pco_encode_igrp(&shader->binary, igrp);
+         }
+      }
+   }
+
    if (pco_should_print_binary(shader))
       pco_print_binary(shader, stdout, "after encoding");
 

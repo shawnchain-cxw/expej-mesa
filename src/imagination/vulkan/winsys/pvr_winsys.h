@@ -468,6 +468,9 @@ struct pvr_winsys {
 
    struct {
       bool supports_threaded_submit : 1;
+      /* A combined render submission completes geometry before fragment. */
+      bool fragment_fence_covers_geometry : 1;
+      bool reuse_private_render_syncobjs : 1;
    } features;
 
    const struct pvr_winsys_ops *ops;

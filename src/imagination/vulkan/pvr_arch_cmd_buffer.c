@@ -2128,8 +2128,18 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->run_frag = true;
    }
 
-   /* TODO: Enable pixel merging when it's safe to do. */
-   job->disable_pixel_merging = true;
+   /* Retain the conservative setting for partial renders and jobs that
+    * need sample, stencil, visibility, or shader ordering guarantees.
+    */
+   job->disable_pixel_merging |=
+      pvr_get_packed_bvnc(dev_info) != PVR_BVNC_PACK(36, 56, 104, 183) ||
+      !sub_cmd->has_pixel_merge_draw || !job->has_depth_attachment ||
+      job->samples != VK_SAMPLE_COUNT_1_BIT || job->has_stencil_attachment ||
+      sub_cmd->has_query || sub_cmd->query_pool || job->get_vis_results ||
+      sub_cmd->multiview_enabled || sub_cmd->barrier_load || sub_cmd->barrier_store ||
+      cmd_buffer->state.current_sub_cmd->is_suspend ||
+      cmd_buffer->state.current_sub_cmd->is_resume ||
+      hw_render->eot_surface_count != 1;
 
    return VK_SUCCESS;
 }
@@ -5770,6 +5780,20 @@ static VkResult pvr_setup_descriptor_mappings(
          break;
       }
 
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_DOUTU_ADDRESS: {
+         assert(stage == PVR_STAGE_ALLOCATION_FRAGMENT);
+         const struct pvr_const_map_entry_doutu_address *doutu =
+            (const struct pvr_const_map_entry_doutu_address *)entries;
+
+         PVR_WRITE(qword_buffer,
+                   doutu->doutu_control,
+                   doutu->const_offset,
+                   pds_info->data_size_in_dwords);
+
+         entries += sizeof(*doutu);
+         break;
+      }
+
       case PVR_PDS_CONST_MAP_ENTRY_TYPE_DESCRIPTOR_SET: {
          const struct pvr_const_map_entry_descriptor_set *desc_set_entry =
             (struct pvr_const_map_entry_descriptor_set *)entries;
@@ -8455,6 +8479,19 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 
    sub_cmd->frag_uses_atomic_ops |= fs_data->common.uses.atomics;
    sub_cmd->frag_has_side_effects |= fs_data->common.uses.side_effects;
+   sub_cmd->has_pixel_merge_draw = true;
+   sub_cmd->job.disable_pixel_merging |=
+      !fs_data->fs.pixel_merge_allowed || fs_data->common.uses.atomics ||
+      fs_data->common.uses.side_effects || fs_data->common.uses.ia_sampler ||
+      fs_data->fs.uses.depth_feedback || fs_data->fs.uses.discard ||
+      fs_data->fs.uses.fbfetch || fs_data->fs.uses.sample_shading ||
+      fs_data->fs.uses.sample_locations || fs_data->fs.uses.alpha_to_coverage ||
+      dynamic_state->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+      !dynamic_state->ds.depth.test_enable || !dynamic_state->ds.depth.write_enable ||
+      dynamic_state->ds.depth.compare_op != VK_COMPARE_OP_LESS ||
+      dynamic_state->ds.stencil.test_enable || dynamic_state->rs.rasterizer_discard_enable ||
+      dynamic_state->cb.attachment_count != 1 || dynamic_state->cb.logic_op_enable ||
+      dynamic_state->cb.attachments[0].blend_enable;
    sub_cmd->frag_uses_texture_rw |= false;
    sub_cmd->vertex_uses_texture_rw |= false;
 
@@ -9379,6 +9416,10 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
 
       primary_sub_cmd->gfx.job.get_vis_results |=
          sec_sub_cmd->gfx.job.get_vis_results;
+      primary_sub_cmd->gfx.has_pixel_merge_draw |=
+         sec_sub_cmd->gfx.has_pixel_merge_draw;
+      primary_sub_cmd->gfx.job.disable_pixel_merging |=
+         sec_sub_cmd->gfx.job.disable_pixel_merging;
       primary_sub_cmd->gfx.view_index_wanted |=
          sec_sub_cmd->gfx.view_index_wanted;
 

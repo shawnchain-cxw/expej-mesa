@@ -680,6 +680,12 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    }
 
    drm_ws->base.ops = &drm_winsys_ops;
+   /* The PR dependency and fragment queue order cover the geometry job. */
+   drm_ws->base.features.fragment_fence_covers_geometry = true;
+   /* SUBMIT_JOBS replaces binary output fences after preparing all jobs.
+    * Queued jobs and transferred external syncs hold their own fence refs.
+    */
+   drm_ws->base.features.reuse_private_render_syncobjs = true;
    drm_ws->base.render_fd = render_fd;
    drm_ws->base.display_fd = display_fd;
    drm_ws->base.alloc = alloc;

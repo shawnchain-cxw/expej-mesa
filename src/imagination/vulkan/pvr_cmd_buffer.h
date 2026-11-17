@@ -61,6 +61,9 @@ struct pvr_transfer_cmd_surface {
    enum pvr_memlayout mem_layout;
 
    uint32_t sample_count;
+
+   /* Lossless TFBC compressed. */
+   bool fbc;
 };
 
 struct pvr_rect_mapping {
@@ -198,6 +201,7 @@ struct pvr_sub_cmd_gfx {
     * effects.
     */
    bool frag_has_side_effects;
+   bool has_pixel_merge_draw;
 
    /* True if any vertex shader used in this sub command contains both
     * texture reads and texture writes.
