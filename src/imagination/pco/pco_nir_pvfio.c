@@ -478,8 +478,13 @@ static nir_def *lower_pfo(nir_builder *b, nir_instr *instr, void *cb_data)
          return lower_pfo_store(b, intr, state);
 
       if (sem.location == FRAG_RESULT_DEPTH) {
-         assert(!state->depth_feedback_src);
-         state->depth_feedback_src = nir_fsat(b, intr->src[0].ssa);
+         /* EarlyFragmentTests uses the interpolated depth. Do not select
+          * the hardware depth feedback pass for a discarded export.
+          */
+         if (!b->shader->info.fs.early_fragment_tests) {
+            assert(!state->depth_feedback_src);
+            state->depth_feedback_src = nir_fsat(b, intr->src[0].ssa);
+         }
 
          return NIR_LOWER_INSTR_PROGRESS_REPLACE;
       }

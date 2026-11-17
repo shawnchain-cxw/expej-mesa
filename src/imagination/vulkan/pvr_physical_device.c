@@ -547,6 +547,7 @@ static bool pvr_physical_device_get_properties(
       PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 4U : 8U;
 
    const uint32_t max_render_size = rogue_get_render_size_max(dev_info);
+   const uint32_t max_viewport_size = MIN2(7680U, max_render_size);
    const uint32_t max_image_size =
       MIN2(max_render_size, rogue_get_texture_extent_max(dev_info));
    const uint32_t max_image_depth =
@@ -691,10 +692,10 @@ static bool pvr_physical_device_get_properties(
       .maxSamplerAnisotropy = 16.0f, /* Requires samplerAnisotropy */
       .maxViewports = 1U, /* Requires multiViewport */
 
-      .maxViewportDimensions[0] = max_render_size,
-      .maxViewportDimensions[1] = max_render_size,
-      .viewportBoundsRange[0] = max_render_size >= 8192U ? -15360.0f : -8192.0f,
-      .viewportBoundsRange[1] = max_render_size >= 8192U ? 15359.0f : 8191.0f,
+      .maxViewportDimensions[0] = max_viewport_size,
+      .maxViewportDimensions[1] = max_viewport_size,
+      .viewportBoundsRange[0] = -2.0f * max_viewport_size,
+      .viewportBoundsRange[1] = 2.0f * max_viewport_size - 1.0f,
 
       .viewportSubPixelBits = 0U,
       .minMemoryMapAlignment = pdevice->ws->page_size,
@@ -714,8 +715,8 @@ static bool pvr_physical_device_get_properties(
       .maxInterpolationOffset = 0.5f,
       .subPixelInterpolationOffsetBits = 4U,
 
-      .maxFramebufferWidth = max_render_size,
-      .maxFramebufferHeight = max_render_size,
+      .maxFramebufferWidth = max_viewport_size,
+      .maxFramebufferHeight = max_viewport_size,
       .maxFramebufferLayers = 256U,
 
       /* Note: update nir_shader_compiler_options.max_samples when changing this. */
