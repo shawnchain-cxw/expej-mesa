@@ -436,16 +436,23 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
                                           struct pvr_queue *queue,
                                           struct pvr_sub_cmd_transfer *sub_cmd)
 {
-   struct vk_sync *sync;
+   struct vk_sync *reusable = NULL;
+   if (device->ws->features.reuse_private_render_syncobjs &&
+       !list_is_empty(sub_cmd->transfer_cmds))
+      reusable = queue->last_job_signal_sync[PVR_JOB_TYPE_TRANSFER];
+   struct vk_sync *sync = reusable;
    VkResult result;
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &sync);
-   if (result != VK_SUCCESS)
-      return result;
+   /* The kernel snapshots the inputs of each kick. The final kick can replace
+    * the queue's private transfer payload without changing earlier waits.
+    */
+   if (!sync) {
+      result = vk_sync_create(&device->vk,
+                              &device->pdevice->ws->syncobj_type,
+                              0U, 0UL, &sync);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    result = pvr_arch_transfer_job_submit(
       queue->transfer_ctx,
@@ -453,7 +460,8 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
       queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER],
       sync);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
+      if (!reusable)
+         vk_sync_destroy(&device->vk, sync);
       return result;
    }
 
@@ -1042,7 +1050,7 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
    struct pvr_device *device = queue->device;
    VkResult result;
 
-   for (uint32_t signal_idx = 0; signal_idx < signal_count; signal_idx++) {
+   for (uint32_t signal_idx = 0; signal_idx < signal_count;) {
       struct vk_sync_signal *signal = &signals[signal_idx];
       const enum pvr_pipeline_stage_bits signal_stage_src =
          pvr_stage_mask_src(signal->stage_mask);
@@ -1077,12 +1085,27 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
          };
       }
 
-      result = device->ws->ops->null_job_submit(device->ws,
-                                                signal_waits,
-                                                wait_count,
-                                                signal);
+      uint32_t next = signal_idx + 1;
+      if (device->vk.copy_sync_payloads) {
+         /* Adjacent signals at the same stages share the same dependency
+          * snapshot. Build their merged payload once.
+          */
+         while (next < signal_count &&
+                pvr_stage_mask_src(signals[next].stage_mask) == signal_stage_src)
+            next++;
+      }
+      if (next - signal_idx == 1) {
+         result = device->ws->ops->null_job_submit(device->ws,
+                                                   signal_waits, wait_count,
+                                                   signal);
+      } else {
+         result = device->vk.copy_sync_payloads(&device->vk, wait_count,
+                                                 signal_waits, next - signal_idx,
+                                                 signal);
+      }
       if (result != VK_SUCCESS)
          return result;
+      signal_idx = next;
    }
 
    return VK_SUCCESS;

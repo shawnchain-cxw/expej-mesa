@@ -13,6 +13,7 @@
 #include "pvr_device.h"
 
 #include "vk_log.h"
+#include "vk_drm_syncobj.h"
 
 #include "hwdef/pvr_hw_utils.h"
 
@@ -774,6 +775,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->ws = ws;
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
+   if (ws->features.reuse_private_render_syncobjs)
+      device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
 
    if (ws->features.supports_threaded_submit) {
       /* Queue submission can be blocked if the kernel CCBs become full,
