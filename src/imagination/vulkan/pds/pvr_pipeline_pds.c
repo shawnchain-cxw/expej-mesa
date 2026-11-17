@@ -51,6 +51,7 @@
 #define R64TP_P(x) ((x) + PVR_ROGUE_PDSINST_REGS64TP_PTEMP64_LOWER)
 
 /* 32-bit PTemp index for draw indirect base instance. */
+#define PVR_INDIRECT_BASE_VERTEX_PTEMP 0U
 #define PVR_INDIRECT_BASE_INSTANCE_PTEMP 1U
 
 /* Number of constants to reserve per DDMAD instruction in the PDS Vertex. */
@@ -570,21 +571,33 @@ void pvr_pds_generate_vertex_primary_program(
                                                     RESERVE_32BIT,
                                                     "Base Vertex DOUTW Ctrl");
 
-      /* Load base vertex from constant for non-indirect variants. */
-      if ((input_program->flags & PVR_PDS_VERTEX_FLAGS_DRAW_INDIRECT_VARIANT) ==
-          0) {
-         struct pvr_const_map_entry_base_vertex *psBaseVertexEntry =
-            (struct pvr_const_map_entry_base_vertex *)entry_write_state.entry;
+   }
 
-         base_vertex =
-            pvr_find_constant(const_usage, RESERVE_32BIT, "base_vertex");
+   const bool indirect =
+      input_program->flags & PVR_PDS_VERTEX_FLAGS_DRAW_INDIRECT_VARIANT;
+   const bool null_index = input_program->flags & PVR_PDS_VERTEX_FLAGS_NULL_INDEX;
 
-         psBaseVertexEntry =
-            pvr_prepare_next_pds_const_map_entry(&entry_write_state,
-                                                 sizeof(*psBaseVertexEntry));
-         psBaseVertexEntry->type = PVR_PDS_CONST_MAP_ENTRY_TYPE_BASE_VERTEX;
-         psBaseVertexEntry->const_offset = base_vertex;
-      }
+   if (!indirect && (null_index ||
+                     (input_program->flags & PVR_PDS_VERTEX_FLAGS_BASE_VERTEX_REQUIRED))) {
+      base_vertex = pvr_find_constant(const_usage, RESERVE_32BIT, "base_vertex");
+      struct pvr_const_map_entry_base_vertex *entry =
+         pvr_prepare_next_pds_const_map_entry(&entry_write_state, sizeof(*entry));
+      entry->type = PVR_PDS_CONST_MAP_ENTRY_TYPE_BASE_VERTEX;
+      entry->const_offset = base_vertex;
+   }
+
+   /* A null index contributes zero before baseVertex. Override the VDM's
+    * implicit numbering before the vertex DMAs and VertexIndex write.
+    */
+   if (null_index) {
+      const uint32_t base_index = indirect ?
+         R32_P(PVR_INDIRECT_BASE_VERTEX_PTEMP) : R32_C(base_vertex);
+      PVR_PDS_MODE_TOGGLE(code, instruction,
+                          pvr_pds_inst_encode_limm(0, index_id_temp, 0, 0));
+      PVR_PDS_MODE_TOGGLE(
+         code, instruction,
+         pvr_pds_inst_encode_add32(0, 0, 0, base_index,
+                                   R32_T(index_id_temp), R32TP_T(index_id_temp)));
    }
 
    if (input_program->flags & PVR_PDS_VERTEX_FLAGS_DRAW_INDEX_REQUIRED) {

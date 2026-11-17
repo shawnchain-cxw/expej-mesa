@@ -3597,12 +3597,15 @@ void PVR_PER_ARCH(CmdBindIndexBuffer)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_buffer, index_buffer, buffer);
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
 
-   assert(offset < index_buffer->vk.size);
+   assert(!index_buffer || offset < index_buffer->vk.size);
    assert(indexType == VK_INDEX_TYPE_UINT32 ||
           indexType == VK_INDEX_TYPE_UINT16 ||
           indexType == VK_INDEX_TYPE_UINT8_KHR);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (!state->index_buffer_binding.buffer != !index_buffer)
+      state->dirty.draw_variant = true;
 
    state->index_buffer_binding.buffer = index_buffer;
    state->index_buffer_binding.offset = offset;
@@ -7170,6 +7173,11 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
                     (uint32_t[]){ 1, 1, 1 });
 }
 
+static bool pvr_draw_uses_null_index(const struct pvr_cmd_buffer_state *state)
+{
+   return state->draw_state.draw_indexed && !state->index_buffer_binding.buffer;
+}
+
 static void
 pvr_update_draw_state(struct pvr_cmd_buffer_state *const state,
                       const struct pvr_cmd_buffer_draw_state *const draw_state)
@@ -7194,6 +7202,10 @@ pvr_update_draw_state(struct pvr_cmd_buffer_state *const state,
       state->dirty.draw_base_instance = true;
    }
 
+   state->dirty.draw_base_vertex |=
+      state->draw_state.base_vertex != draw_state->base_vertex &&
+      ((draw_state->draw_indexed && !state->index_buffer_binding.buffer) ||
+       state->gfx_pipeline->vs_data.common.sys_vals[SYSTEM_VALUE_BASE_VERTEX].count);
    state->draw_state = *draw_state;
 }
 
@@ -8980,7 +8992,7 @@ static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,
    pvr_csb_emit (csb, VDMCTRL_VDM_STATE0, state0) {
       state0.cam_size = cam_size;
 
-      if (dynamic_state->ia.primitive_restart_enable) {
+      if (dynamic_state->ia.primitive_restart_enable && !pvr_draw_uses_null_index(state)) {
          state0.cut_index_enable = true;
          state0.cut_index_present = true;
       }
@@ -9000,7 +9012,8 @@ static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,
        */
       state0.vs_data_addr_present =
          state->dirty.gfx_pipeline_binding || state->dirty.vertex_bindings ||
-         state->dirty.draw_base_instance || state->dirty.draw_variant;
+         state->dirty.draw_base_instance || state->dirty.draw_base_vertex ||
+         state->dirty.draw_variant;
 
       /* Need to specify new PDS Attrib program if we've bound a different
        * pipeline or we needed a different PDS Attrib variant for this
@@ -9177,16 +9190,25 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
     * data segment.
     */
    if (state->dirty.vertex_bindings || state->dirty.gfx_pipeline_binding ||
-       state->dirty.draw_variant || state->dirty.draw_base_instance) {
+       state->dirty.draw_variant || state->dirty.draw_base_instance ||
+       state->dirty.draw_base_vertex) {
       enum pvr_pds_vertex_attrib_program_type prog_type;
       const struct pvr_pds_attrib_program *program;
 
-      if (state->draw_state.draw_indirect)
+      if (pvr_draw_uses_null_index(state)) {
+         if (state->draw_state.draw_indirect)
+            prog_type = PVR_PDS_VERTEX_ATTRIB_PROGRAM_NULL_INDEX_INDIRECT;
+         else if (state->draw_state.base_instance)
+            prog_type = PVR_PDS_VERTEX_ATTRIB_PROGRAM_NULL_INDEX_BASE_INSTANCE;
+         else
+            prog_type = PVR_PDS_VERTEX_ATTRIB_PROGRAM_NULL_INDEX;
+      } else if (state->draw_state.draw_indirect) {
          prog_type = PVR_PDS_VERTEX_ATTRIB_PROGRAM_DRAW_INDIRECT;
-      else if (state->draw_state.base_instance)
+      } else if (state->draw_state.base_instance) {
          prog_type = PVR_PDS_VERTEX_ATTRIB_PROGRAM_BASE_INSTANCE;
-      else
+      } else {
          prog_type = PVR_PDS_VERTEX_ATTRIB_PROGRAM_BASIC;
+      }
 
       program =
          &gfx_pipeline->shader_state.vertex.pds_attrib_programs[prog_type];
@@ -9293,6 +9315,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    vk_dynamic_graphics_state_clear_dirty(dynamic_state);
    state->dirty.gfx_desc_dirty = false;
    state->dirty.draw_base_instance = false;
+   state->dirty.draw_base_vertex = false;
    state->dirty.draw_variant = false;
    state->dirty.fragment_descriptors = false;
    state->dirty.gfx_pipeline_binding = false;
@@ -9364,6 +9387,14 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
    pds_prog.index_stride = idx_stride;
    pds_prog.num_views = 1U;
 
+   const bool null_index = pvr_draw_uses_null_index(&cmd_buffer->state);
+   const bool fetch_indices = cmd_buffer->state.draw_state.draw_indexed && !null_index;
+   void (*generate)(struct pvr_pds_drawindirect_program *, uint32_t *,
+                    enum pvr_pds_generate_mode, const struct pvr_device_info *) =
+      null_index ? pvr_pds_generate_null_index_indirect :
+      fetch_indices ? pvr_pds_generate_draw_elements_indirect :
+                      pvr_pds_generate_draw_arrays_indirect;
+
    /* TODO: See if we can pre-upload the code section of all the pds programs
     * and reuse them here.
     */
@@ -9391,17 +9422,7 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
       pds_prog.increment_draw_id = (i != 0);
       pds_prog.index_list_addr_buffer = dummy_bo->dev_addr.addr;
 
-      if (state->draw_state.draw_indexed) {
-         pvr_pds_generate_draw_elements_indirect(&pds_prog,
-                                                 0,
-                                                 PDS_GENERATE_SIZES,
-                                                 dev_info);
-      } else {
-         pvr_pds_generate_draw_arrays_indirect(&pds_prog,
-                                               0,
-                                               PDS_GENERATE_SIZES,
-                                               dev_info);
-      }
+      generate(&pds_prog, NULL, PDS_GENERATE_SIZES, dev_info);
 
       pds_size = PVR_DW_TO_BYTES(pds_prog.program.data_size_aligned +
                                  pds_prog.program.code_size_aligned);
@@ -9414,23 +9435,9 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
          return result;
 
       pds_base = pvr_bo_suballoc_get_map_addr(pds_bo);
-      memcpy(pds_base,
-             pds_prog.program.code,
-             PVR_DW_TO_BYTES(pds_prog.program.code_size_aligned));
-
-      if (state->draw_state.draw_indexed) {
-         pvr_pds_generate_draw_elements_indirect(
-            &pds_prog,
-            pds_base + pds_prog.program.code_size_aligned,
-            PDS_GENERATE_DATA_SEGMENT,
-            dev_info);
-      } else {
-         pvr_pds_generate_draw_arrays_indirect(
-            &pds_prog,
-            pds_base + pds_prog.program.code_size_aligned,
-            PDS_GENERATE_DATA_SEGMENT,
-            dev_info);
-      }
+      generate(&pds_prog, pds_base, PDS_GENERATE_CODE_SEGMENT, dev_info);
+      generate(&pds_prog, pds_base + pds_prog.program.code_size_aligned,
+               PDS_GENERATE_DATA_SEGMENT, dev_info);
 
       pvr_csb_set_relocation_mark(csb);
 
@@ -9487,7 +9494,7 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
        * based on the indirect args) and increment by the in-use size of each
        * dummy block.
        */
-      if (!state->draw_state.draw_indexed) {
+      if (!fetch_indices) {
          dummy_stream[0] = word0;
          dummy_stream += 4;
       } else {
@@ -9561,7 +9568,7 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
    if (index_offset)
       list_hdr.index_offset_present = true;
 
-   if (state->draw_state.draw_indexed) {
+   if (state->draw_state.draw_indexed && !pvr_draw_uses_null_index(state)) {
       list_hdr.index_size =
          pvr_vdmctrl_index_size_from_type(state->index_buffer_binding.type);
       index_stride = vk_index_type_to_bytes(state->index_buffer_binding.type);

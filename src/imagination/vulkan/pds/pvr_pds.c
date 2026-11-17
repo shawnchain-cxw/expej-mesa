@@ -4983,6 +4983,49 @@ void pvr_pds_generate_draw_arrays_indirect(
    }
 }
 
+/* Reuse the array-draw VDM stream for implicit numbering. Its parameter
+ * load starts on a 128-bit boundary, and the two moves change the loaded
+ * VkDrawIndexedIndirectCommand into the four array-draw fields.
+ */
+void pvr_pds_generate_null_index_indirect(
+   struct pvr_pds_drawindirect_program *restrict program,
+   uint32_t *restrict buffer,
+   enum pvr_pds_generate_mode gen_mode,
+   const struct pvr_device_info *dev_info)
+{
+   const unsigned arg_dw = (program->arg_buffer & 15) / sizeof(uint32_t);
+
+   if (gen_mode == PDS_GENERATE_DATA_SEGMENT) {
+      pvr_pds_generate_draw_arrays_indirect(program, buffer, gen_mode, dev_info);
+      uint64_t load;
+      memcpy(&load, buffer, sizeof(load));
+      load &= PVR_ROGUE_PDSINST_LD_LD_SRC0_COUNT8_CLRMSK;
+      load |= (uint64_t)DIV_ROUND_UP(arg_dw + 5, 2) <<
+              PVR_ROGUE_PDSINST_LD_LD_SRC0_COUNT8_SHIFT;
+      memcpy(buffer, &load, sizeof(load));
+      return;
+   }
+
+   pvr_pds_generate_draw_arrays_indirect(program, NULL, PDS_GENERATE_SIZES,
+                                         dev_info);
+   const unsigned original_size = program->program.code_size;
+   program->program.code_size += 2;
+   program->program.code_size_aligned =
+      ALIGN_POT(program->program.code_size, 4);
+
+   if (gen_mode == PDS_GENERATE_CODE_SEGMENT) {
+      const uint32_t *original = program->program.code;
+      memcpy(buffer, original, 2 * sizeof(*buffer));
+      for (unsigned i = 0; i < 2; i++) {
+         buffer[2 + i] = pvr_pds_inst_encode_sftlp32(
+            1, 0, PVR_ROGUE_PDSINST_LOP_NONE,
+            PVR_ROGUE_PDSINST_REGS32_TEMP32_LOWER + arg_dw + 3 + i,
+            0, 0, PVR_ROGUE_PDSINST_REGS32TP_TEMP32_LOWER + arg_dw + 2 + i);
+      }
+      memcpy(buffer + 4, original + 2, (original_size - 2) * sizeof(*buffer));
+   }
+}
+
 #include "pvr_draw_indirect_elements0.h"
 #include "pvr_draw_indirect_elements1.h"
 #include "pvr_draw_indirect_elements2.h"

@@ -95,6 +95,9 @@ enum pvr_pds_vertex_attrib_program_type {
    PVR_PDS_VERTEX_ATTRIB_PROGRAM_BASIC,
    PVR_PDS_VERTEX_ATTRIB_PROGRAM_BASE_INSTANCE,
    PVR_PDS_VERTEX_ATTRIB_PROGRAM_DRAW_INDIRECT,
+   PVR_PDS_VERTEX_ATTRIB_PROGRAM_NULL_INDEX,
+   PVR_PDS_VERTEX_ATTRIB_PROGRAM_NULL_INDEX_BASE_INSTANCE,
+   PVR_PDS_VERTEX_ATTRIB_PROGRAM_NULL_INDEX_INDIRECT,
    PVR_PDS_VERTEX_ATTRIB_PROGRAM_COUNT
 };
 
@@ -872,6 +875,11 @@ void pvr_pds_generate_draw_arrays_indirect(
    uint32_t *restrict buffer,
    enum pvr_pds_generate_mode gen_mode,
    const struct pvr_device_info *dev_info);
+void pvr_pds_generate_null_index_indirect(
+   struct pvr_pds_drawindirect_program *restrict program,
+   uint32_t *restrict buffer,
+   enum pvr_pds_generate_mode gen_mode,
+   const struct pvr_device_info *dev_info);
 void pvr_pds_generate_draw_elements_indirect(
    struct pvr_pds_drawindirect_program *restrict program,
    uint32_t *restrict buffer,
@@ -1008,6 +1016,7 @@ struct pvr_pds_descriptor_program_input {
 
 #define PVR_PDS_VERTEX_FLAGS_DRAW_INDEX_REQUIRED BITFIELD_BIT(6U)
 #define PVR_PDS_VERTEX_FLAGS_VIEW_INDEX_REQUIRED BITFIELD_BIT(7U)
+#define PVR_PDS_VERTEX_FLAGS_NULL_INDEX BITFIELD_BIT(8U)
 
 #define PVR_PDS_VERTEX_DMA_FLAGS_INSTANCE_RATE BITFIELD_BIT(0U)
 

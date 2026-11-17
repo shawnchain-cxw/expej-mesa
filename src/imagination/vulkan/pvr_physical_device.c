@@ -155,6 +155,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_maintenance3 = true,
       .KHR_maintenance4 = true,
       .KHR_maintenance5 = true,
+      .KHR_maintenance6 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_executable_properties = true,
@@ -353,6 +354,7 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.3 / VK_KHR_maintenance4 */
       .maintenance4 = true,
       .maintenance5 = true,
+      .maintenance6 = true,
       .inlineUniformBlock = true,
       .synchronization2 = true,
       .subgroupSizeControl = true,
@@ -826,6 +828,8 @@ static bool pvr_physical_device_get_properties(
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = false,
+
+      .maxCombinedImageSamplerDescriptorCount = 1,
 
       /* VK_EXT_map_memory_placed */
       .minPlacedMemoryMapAlignment = pdevice->ws->page_size,

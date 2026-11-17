@@ -535,6 +535,7 @@ struct pvr_cmd_buffer_state {
        * baseInstance changes then we just have to update the data section.
        */
       bool draw_base_instance : 1;
+      bool draw_base_vertex : 1;
       bool draw_variant : 1;
 
       bool vis_test;

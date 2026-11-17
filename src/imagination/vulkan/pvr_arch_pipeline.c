@@ -228,6 +228,7 @@ static inline size_t pvr_pds_get_max_vertex_program_const_map_size_in_bytes(
       1U + (size_t)PVR_HAS_FEATURE(dev_info, pds_ddmadt);
 
    return (sizeof(struct pvr_const_map_entry_base_instance) +
+           sizeof(struct pvr_const_map_entry_base_vertex) +
            PVR_MAX_VERTEX_INPUT_BINDINGS *
               (attribute_size +
                (2 + pvr_pds_const_map_vertex_entry_num_ddmad_literals) *
@@ -502,9 +503,28 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
          extra_flags = PVR_PDS_VERTEX_FLAGS_DRAW_INDIRECT_VARIANT;
          break;
 
+      case PVR_PDS_VERTEX_ATTRIB_PROGRAM_NULL_INDEX:
+         extra_flags = PVR_PDS_VERTEX_FLAGS_NULL_INDEX;
+         break;
+
+      case PVR_PDS_VERTEX_ATTRIB_PROGRAM_NULL_INDEX_BASE_INSTANCE:
+         extra_flags = PVR_PDS_VERTEX_FLAGS_NULL_INDEX |
+                       PVR_PDS_VERTEX_FLAGS_BASE_INSTANCE_VARIANT;
+         break;
+
+      case PVR_PDS_VERTEX_ATTRIB_PROGRAM_NULL_INDEX_INDIRECT:
+         extra_flags = PVR_PDS_VERTEX_FLAGS_NULL_INDEX |
+                       PVR_PDS_VERTEX_FLAGS_DRAW_INDIRECT_VARIANT;
+         break;
+
       default:
          UNREACHABLE("Invalid vertex attrib program type.");
       }
+
+      if ((extra_flags & PVR_PDS_VERTEX_FLAGS_NULL_INDEX) &&
+          !(device->vk.enabled_features.maintenance6 &&
+            device->vk.enabled_features.nullDescriptor))
+         continue;
 
       input.flags |= extra_flags;
 

@@ -1092,6 +1092,41 @@ pco_mem_access_size(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size,
    };
 }
 
+/* Rogue may execute a full quad for a partially covered primitive. A
+ * helper lane can still provide derivatives but must not write memory.
+ */
+static bool mask_uncovered_fragment_write(nir_builder *b,
+                                          nir_intrinsic_instr *intr,
+                                          UNUSED void *data)
+{
+   if (!nir_intrinsic_writes_external_memory(intr))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *coverage = nir_load_sample_mask_in(b);
+   nir_if *covered = nir_push_if(b, nir_ine_imm(b, coverage, 0));
+   nir_instr_remove(&intr->instr);
+   nir_builder_instr_insert(b, &intr->instr);
+
+   const bool has_result = nir_intrinsic_infos[intr->intrinsic].has_dest;
+   nir_def *inactive = NULL;
+   if (has_result) {
+      nir_push_else(b, covered);
+      inactive = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
+   }
+   nir_pop_if(b, covered);
+
+   if (has_result) {
+      nir_def *result = nir_if_phi(b, &intr->def, inactive);
+      nir_def_rewrite_uses(&intr->def, result);
+      nir_phi_instr *phi = nir_instr_as_phi(nir_def_instr(result));
+      nir_phi_src *written = nir_phi_get_src_from_block(phi, intr->instr.block);
+      nir_src_rewrite(&written->src, &intr->def);
+   }
+
+   return true;
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
@@ -1215,6 +1250,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (nir->info.stage == MESA_SHADER_VERTEX)
       NIR_PASS(_, nir, pco_nir_lower_clip_cull_vars);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.internal)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               mask_uncovered_fragment_write, nir_metadata_none, NULL);
 
    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
    NIR_PASS(_, nir, pco_nir_lower_atomics, data);
