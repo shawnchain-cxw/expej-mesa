@@ -537,6 +537,64 @@ static bool check_mem_writes(nir_builder *b,
 static bool preserve_uniform_coordinate_scale(nir_builder *b, nir_alu_instr *alu,
                                                void *data);
 
+static bool needs_rounding_signed_zero_lowering(const nir_instr *instr,
+                                                const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->def.bit_size != 32 ||
+       !nir_alu_instr_is_signed_zero_preserve(alu))
+      return false;
+
+   switch (alu->op) {
+   case nir_op_fceil:
+   case nir_op_ffloor:
+   case nir_op_ftrunc:
+   case nir_op_ffract:
+   case nir_op_fsign:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+lower_rounding_signed_zero(nir_builder *b, nir_instr *instr, void *data)
+{
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
+   unsigned saved_math_ctrl = b->fp_math_ctrl;
+
+   b->fp_math_ctrl = alu->fp_math_ctrl;
+   nir_def *result = nir_build_alu1(b, alu->op, src);
+   b->fp_math_ctrl = saved_math_ctrl;
+
+   /* Use the bit pattern since a USC float comparison can discard the sign
+    * of zero. Floor, ceil and trunc retain the input sign for a zero result.
+    * Fract returns positive zero for an integral input.
+    */
+   const uint32_t sign_bit = 0x80000000u;
+   switch (alu->op) {
+   case nir_op_fsign:
+      return nir_bcsel(b,
+                       nir_ieq_imm(b, nir_iand_imm(b, src, ~sign_bit), 0),
+                       src,
+                       result);
+   case nir_op_ffract:
+      return nir_bcsel(b,
+                       nir_ieq_imm(b, nir_iand_imm(b, result, ~sign_bit), 0),
+                       nir_imm_int(b, 0),
+                       result);
+   default:
+      return nir_bcsel(b,
+                       nir_ieq_imm(b, nir_iand_imm(b, result, ~sign_bit), 0),
+                       nir_iand_imm(b, src, sign_bit),
+                       result);
+   }
+}
+
 /**
  * \brief Runs pre-processing passes on a NIR shader.
  *
@@ -545,6 +603,11 @@ static bool preserve_uniform_coordinate_scale(nir_builder *b, nir_alu_instr *alu
  */
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir)
 {
+   nir_shader_lower_instructions(nir,
+                                 needs_rounding_signed_zero_lowering,
+                                 lower_rounding_signed_zero,
+                                 NULL);
+
    if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
        !nir->info.float_controls_execution_mode)
       NIR_PASS(_, nir, nir_shader_alu_pass, preserve_uniform_coordinate_scale,
