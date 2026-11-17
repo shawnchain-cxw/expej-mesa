@@ -36,6 +36,12 @@
 struct pvr_instance;
 typedef struct _pco_ctx pco_ctx;
 
+enum pvr_memory_type {
+   PVR_MEMORY_TYPE_HOST_VISIBLE,
+   PVR_MEMORY_TYPE_TRANSIENT,
+   PVR_MEMORY_TYPE_COUNT,
+};
+
 struct pvr_physical_device {
    struct vk_physical_device vk;
 

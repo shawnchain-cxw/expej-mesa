@@ -353,18 +353,15 @@ VkResult pvr_AllocateMemory(VkDevice _device,
        */
       const uint64_t alignment = device->heaps.general_heap->page_size;
 
-      /* FIXME: Need to determine the flags based on
-       * device->pdevice->memory.memoryTypes[pAllocateInfo->memoryTypeIndex].propertyFlags.
-       *
-       * The alternative would be to store the flags alongside the memory
-       * types as an array that's indexed by pAllocateInfo->memoryTypeIndex so
-       * that they can be looked up.
-       */
+      const uint32_t flags =
+         (mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+            ? PVR_WINSYS_BO_FLAG_CPU_ACCESS
+            : 0;
       result = device->ws->ops->buffer_create(device->ws,
                                               pAllocateInfo->allocationSize,
                                               alignment,
                                               type,
-                                              PVR_WINSYS_BO_FLAG_CPU_ACCESS,
+                                              flags,
                                               &mem->bo);
       if (result != VK_SUCCESS)
          goto err_vk_device_memory_destroy;
@@ -414,7 +411,7 @@ pvr_GetMemoryFdPropertiesKHR(VkDevice _device,
        * https://www.kernel.org/doc/html/latest/driver-api/dma-buf.html#c.dma_buf_ops
        */
       pMemoryFdProperties->memoryTypeBits =
-         (1 << device->pdevice->memory.memoryTypeCount) - 1;
+         BITFIELD_BIT(PVR_MEMORY_TYPE_HOST_VISIBLE);
       return VK_SUCCESS;
    default:
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
@@ -547,7 +544,10 @@ void pvr_GetDeviceMemoryCommitment(VkDevice device,
                                    VkDeviceMemory memory,
                                    VkDeviceSize *pCommittedMemoryInBytes)
 {
-   *pCommittedMemoryInBytes = 0;
+   VK_FROM_HANDLE(pvr_device_memory, mem, memory);
+
+   /* PowerVR backs the entire GEM buffer when it creates the allocation. */
+   *pCommittedMemoryInBytes = mem->vk.size;
 }
 
 VkResult pvr_bind_memory(struct pvr_device *device,
@@ -1023,11 +1023,9 @@ void pvr_GetBufferMemoryRequirements2(
     *    supported memory type for the resource. Bit 'i' is set if and only
     *    if the memory type 'i' in the VkPhysicalDeviceMemoryProperties
     *    structure for the physical device is supported for the resource.
-    *
-    * All types are currently supported for buffers.
     */
    pMemoryRequirements->memoryRequirements.memoryTypeBits =
-      (1ul << device->pdevice->memory.memoryTypeCount) - 1;
+      BITFIELD_BIT(PVR_MEMORY_TYPE_HOST_VISIBLE);
 
    pMemoryRequirements->memoryRequirements.alignment = buffer->alignment;
 
@@ -1132,11 +1130,11 @@ void pvr_GetImageMemoryRequirements2(VkDevice _device,
     *    supported memory type for the resource. Bit 'i' is set if and only
     *    if the memory type 'i' in the VkPhysicalDeviceMemoryProperties
     *    structure for the physical device is supported for the resource.
-    *
-    * All types are currently supported for images.
     */
-   const uint32_t memory_types =
-      (1ul << device->pdevice->memory.memoryTypeCount) - 1;
+   uint32_t memory_types = BITFIELD_BIT(PVR_MEMORY_TYPE_HOST_VISIBLE);
+   if ((image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) &&
+       !image->vk.external_handle_types)
+      memory_types |= BITFIELD_BIT(PVR_MEMORY_TYPE_TRANSIENT);
 
    /* TODO: The returned size is aligned here in case of arrays/CEM (as is done
     * in GetImageMemoryRequirements()), but this should be known at image

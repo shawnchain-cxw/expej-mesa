@@ -1211,12 +1211,18 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    pdevice->memory.memoryHeaps[0].size = pvr_compute_heap_size();
    pdevice->memory.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
-   pdevice->memory.memoryTypeCount = 1;
-   pdevice->memory.memoryTypes[0].propertyFlags =
-      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-   pdevice->memory.memoryTypes[0].heapIndex = 0;
+   pdevice->memory.memoryTypeCount = PVR_MEMORY_TYPE_COUNT;
+   pdevice->memory.memoryTypes[PVR_MEMORY_TYPE_HOST_VISIBLE] = (VkMemoryType) {
+      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      .heapIndex = 0,
+   };
+   pdevice->memory.memoryTypes[PVR_MEMORY_TYPE_TRANSIENT] = (VkMemoryType) {
+      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                       VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
+      .heapIndex = 0,
+   };
 
    pvr_physical_device_get_supported_extensions(pdevice, &supported_extensions);
    pvr_physical_device_get_supported_features(pdevice, &supported_features);
