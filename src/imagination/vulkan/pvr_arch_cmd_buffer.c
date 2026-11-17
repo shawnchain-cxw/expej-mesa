@@ -1748,6 +1748,40 @@ static VkResult pvr_render_targets_dataset_init(
    struct pvr_render_state *rstate,
    const struct pvr_renderpass_hwsetup_render *hw_render);
 
+/* Decide only once this graphics job's store destination is known. A
+ * barrier store redirects the EOT program to SPM scratch, even if the
+ * application's attachment has storeOp STORE. With requires_frag_pr clear,
+ * hardware partial renders use the final job's PBE words and EOT program.
+ * Each covered tile then loads and stores the same attachment in every job.
+ */
+static bool
+pvr_job_preserves_empty_color_tiles(const struct pvr_render_pass_info *info,
+                                    const struct pvr_sub_cmd_gfx *sub_cmd,
+                                    const struct pvr_renderpass_hwsetup_render *hw)
+{
+   const struct pvr_dynamic_render_info *dr = info->dr_info;
+
+   if (!dr || dr != sub_cmd->dr_info || hw != &dr->hw_render ||
+       !info->dynamic_render || info->suspend || info->resume ||
+       sub_cmd->barrier_load || sub_cmd->barrier_store || hw->requires_frag_pr ||
+       hw->has_side_effects || hw->multiview_enabled || hw->sample_count != 1 ||
+       info->rstate->layers != 1 || hw->ds_attach_idx != VK_ATTACHMENT_UNUSED ||
+       dr->color_attachment_count != 1 || dr->attachment_count != 1)
+      return false;
+
+   const struct pvr_image_view *view = info->attachments[0];
+   if (!view || pvr_image_view_get_image(view)->fbc)
+      return false;
+
+   return dr->attachments[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+          dr->attachments[0].store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+          dr->attachments[0].resolve_mode == VK_RESOLVE_MODE_NONE &&
+          hw->color_init_count == 1 && hw->color_init[0].index == 0 &&
+          hw->color_init[0].op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+          hw->eot_surface_count == 1 && hw->eot_surfaces[0].attachment_idx == 0 &&
+          !hw->eot_surfaces[0].need_resolve;
+}
+
 static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
@@ -1890,7 +1924,9 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
             return result;
 
          job->enable_bg_tag = render_pass_info->enable_bg_tag;
-         job->process_empty_tiles = render_pass_info->process_empty_tiles;
+         job->process_empty_tiles =
+            render_pass_info->process_empty_tiles &&
+            !pvr_job_preserves_empty_color_tiles(render_pass_info, sub_cmd, hw_render);
       }
    }
 
