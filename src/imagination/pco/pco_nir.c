@@ -1226,6 +1226,43 @@ static bool lower_bounded_global_load(nir_builder *b,
    return true;
 }
 
+static bool lower_sub_dword_global_address(nir_builder *b,
+                                          nir_intrinsic_instr *intr,
+                                          UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global_2x32: {
+      if (intr->def.bit_size >= 32)
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *value = nir_load_global(
+         b, intr->def.num_components, intr->def.bit_size,
+         nir_pack_64_2x32(b, intr->src[0].ssa),
+         .access = nir_intrinsic_access(intr),
+         .align_mul = nir_intrinsic_align_mul(intr),
+         .align_offset = nir_intrinsic_align_offset(intr));
+      nir_def_replace(&intr->def, value);
+      return true;
+   }
+   case nir_intrinsic_store_global_2x32:
+      if (intr->src[0].ssa->bit_size >= 32)
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_store_global(b, intr->src[0].ssa,
+                       nir_pack_64_2x32(b, intr->src[1].ssa),
+                       .write_mask = nir_intrinsic_write_mask(intr),
+                       .access = nir_intrinsic_access(intr),
+                       .align_mul = nir_intrinsic_align_mul(intr),
+                       .align_offset = nir_intrinsic_align_offset(intr));
+      nir_instr_remove(&intr->instr);
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool pack_global_address(nir_builder *b,
                                 nir_intrinsic_instr *intr,
                                 UNUSED void *data)
@@ -1363,10 +1400,17 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       .modes = nir_var_mem_ssbo | nir_var_mem_global | nir_var_mem_shared,
       .may_lower_unaligned_stores_to_atomics = true,
    };
+   /* The common memory pass needs scalar addresses to lower sub-dword
+    * physical buffer accesses. Keep other physical addresses in PCO's
+    * native format and split the lowered addresses after that pass.
+    */
+   bool sub_dword_global_access = false;
+   NIR_PASS(sub_dword_global_access, nir, nir_shader_intrinsics_pass,
+            lower_sub_dword_global_address, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &access_sizes);
 
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
-   if (data->common.variable_storage_buffer_pointers)
+   if (sub_dword_global_access || data->common.variable_storage_buffer_pointers)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                pack_global_address, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, pco_nir_lower_io);
