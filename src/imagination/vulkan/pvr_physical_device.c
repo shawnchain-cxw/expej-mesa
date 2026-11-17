@@ -161,7 +161,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_draw_parameters = true,
-      .KHR_shader_expect_assume = false,
+      .KHR_shader_expect_assume = true,
       .KHR_shader_float_controls = true,
       .KHR_shader_integer_dot_product = true,
       .KHR_shader_non_semantic_info = true,
@@ -457,7 +457,7 @@ static void pvr_physical_device_get_supported_features(
       .bufferDeviceAddressMultiDevice = false,
 
       /* VK_KHR_shader_expect_assume */
-      .shaderExpectAssume = false,
+      .shaderExpectAssume = true,
 
       /* VK_EXT_shader_demote_to_helper_invocation */
       .shaderDemoteToHelperInvocation = true,
@@ -533,7 +533,11 @@ static bool pvr_physical_device_get_properties(
    UNUSED const uint32_t sub_pixel_precision =
       PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 4U : 8U;
 
-   UNUSED const uint32_t max_render_size = rogue_get_render_size_max(dev_info);
+   const uint32_t max_render_size = rogue_get_render_size_max(dev_info);
+   const uint32_t max_image_size =
+      MIN2(max_render_size, rogue_get_texture_extent_max(dev_info));
+   const uint32_t max_image_depth =
+      MIN2(512U, rogue_get_render_size_max_z(dev_info));
 
    UNUSED const uint32_t max_sample_bits = ((max_multisample << 1) - 1);
 
@@ -564,8 +568,11 @@ static bool pvr_physical_device_get_properties(
    const uint32_t max_instances_per_pds_task =
       PVR_GET_FEATURE_VALUE(dev_info, max_instances_per_pds_task, 32U);
 
-   UNUSED const uint32_t max_compute_work_group_invocations =
-      (usc_slots * max_instances_per_pds_task >= 512U) ? 512U : 384U;
+   const uint32_t max_compute_work_group_invocations =
+      (rogue_get_compute_max_work_group_size(dev_info) > 256U &&
+       usc_slots * max_instances_per_pds_task >= 256U)
+         ? 256U
+         : 128U;
 
    assert(pdevice->memory.memoryHeapCount == 1);
    const VkDeviceSize max_memory_alloc_size =
@@ -583,20 +590,20 @@ static bool pvr_physical_device_get_properties(
       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
       /* deviceName and pipelineCacheUUID are filled below .*/
 
-      .maxImageDimension1D = 4096U,
-      .maxImageDimension2D = 4096U,
-      .maxImageDimension3D = 256U,
-      .maxImageDimensionCube = 4096U,
-      .maxImageArrayLayers = 256U,
+      .maxImageDimension1D = max_image_size,
+      .maxImageDimension2D = max_image_size,
+      .maxImageDimension3D = max_image_depth,
+      .maxImageDimensionCube = max_image_size,
+      .maxImageArrayLayers = rogue_get_render_size_max_z(dev_info),
       .maxTexelBufferElements = 64U * 1024U,
       .maxUniformBufferRange = 16U * 1024U,
       .maxStorageBufferRange = 128U * 1024U * 1024U,
-      .maxPushConstantsSize = 128U,
+      .maxPushConstantsSize = PVR_MAX_PUSH_CONSTANTS_SIZE,
       .maxMemoryAllocationCount = 4096U,
       .maxSamplerAllocationCount = 4000U,
       .bufferImageGranularity = 1U,
       .sparseAddressSpaceSize = 0U, /* Requires sparseBinding */
-      .maxBoundDescriptorSets = 4U,
+      .maxBoundDescriptorSets = PVR_MAX_DESCRIPTOR_SETS,
       .maxPerStageDescriptorSamplers = 16,
       .maxPerStageDescriptorUniformBuffers = 13,
       .maxPerStageDescriptorStorageBuffers = 8,
@@ -651,10 +658,10 @@ static bool pvr_physical_device_get_properties(
          [1] = (64U * 1024U) - 1,
          [2] = (64U * 1024U) - 1,
       },
-      .maxComputeWorkGroupInvocations = 128U,
+      .maxComputeWorkGroupInvocations = max_compute_work_group_invocations,
       .maxComputeWorkGroupSize = {
-        [0] = 128U,
-        [1] = 128U,
+        [0] = max_compute_work_group_invocations,
+        [1] = max_compute_work_group_invocations,
         [2] = 64U,
       },
 
@@ -669,8 +676,8 @@ static bool pvr_physical_device_get_properties(
       .maxSamplerAnisotropy = 16.0f, /* Requires samplerAnisotropy */
       .maxViewports = 1U, /* Requires multiViewport */
 
-      .maxViewportDimensions[0] = 4096U,
-      .maxViewportDimensions[1] = 4096U,
+      .maxViewportDimensions[0] = MIN2(7680U, max_render_size),
+      .maxViewportDimensions[1] = MIN2(7680U, max_render_size),
       .viewportBoundsRange[0] = -8192.0f,
       .viewportBoundsRange[1] = 8191.0f,
 
@@ -692,8 +699,8 @@ static bool pvr_physical_device_get_properties(
       .maxInterpolationOffset = 0.5f,
       .subPixelInterpolationOffsetBits = 4U,
 
-      .maxFramebufferWidth = 4096U,
-      .maxFramebufferHeight = 4096U,
+      .maxFramebufferWidth = max_render_size,
+      .maxFramebufferHeight = max_render_size,
       .maxFramebufferLayers = 256U,
 
       /* Note: update nir_shader_compiler_options.max_samples when changing this. */
