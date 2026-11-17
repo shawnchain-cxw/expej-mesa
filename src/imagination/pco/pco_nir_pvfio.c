@@ -556,13 +556,11 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
    if (b->shader->info.internal)
       return false;
 
+   const bool early = b->shader->info.fs.early_fragment_tests;
+   const bool needs_interpolated_depth = state->fs->viewport_depth_clamp ||
+      (!early && b->shader->info.writes_memory);
    bool has_depth_feedback = !!state->depth_feedback_src;
-   /* EarlyFragmentTests has already used interpolated depth by the time
-    * the shader writes memory. That pass must not emit depth feedback.
-    */
-   if ((b->shader->info.writes_memory || state->fs->viewport_depth_clamp) &&
-       !has_depth_feedback &&
-       !b->shader->info.fs.early_fragment_tests) {
+   if (needs_interpolated_depth && !has_depth_feedback) {
       nir_variable *var_pos = nir_get_variable_with_location(b->shader,
                                                              nir_var_shader_in,
                                                              VARYING_SLOT_POS,
@@ -626,10 +624,20 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
       state->has_discards = true;
    }
 
+   if (has_depth_feedback && early) {
+      /* Resolve visibility before any application writes or discards. The
+       * shader still sees the original interpolated depth through FragCoord.
+       */
+      b->cursor = nir_after_def(state->depth_feedback_src);
+      nir_isp_feedback_pco(b, nir_undef(b, 1, 32), state->depth_feedback_src);
+      state->fs->uses.depth_feedback = true;
+      return true;
+   }
+
    /* Early tests must commit depth and stencil before the sample is
     * discarded. Preserve the old color instead of sending late ISP feedback.
     */
-   if (b->shader->info.fs.early_fragment_tests && state->has_discards)
+   if (early && state->has_discards)
       return false;
 
    /* Insert isp feedback instruction before the first store,

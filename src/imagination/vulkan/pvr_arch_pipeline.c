@@ -1666,7 +1666,7 @@ static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
                          !shader_data->fs.outputs[loc].count;
 
    /* TODO: do this dynamically as well */
-   if (shader_data->fs.uses.depth_feedback && !shader_data->fs.uses.early_frag)
+   if (shader_data->fs.uses.depth_feedback)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
    else if (shader_data->fs.uses.discard)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_PUNCH_THROUGH;
