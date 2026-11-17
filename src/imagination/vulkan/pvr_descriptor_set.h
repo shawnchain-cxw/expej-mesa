@@ -34,6 +34,7 @@ struct pvr_descriptor_set_layout_binding {
    struct pvr_sampler **immutable_samplers;
 
    unsigned offset; /** Offset within the descriptor set. */
+   unsigned inline_offset; /** Offset in the inline payload area. */
    unsigned dynamic_buffer_idx;
    unsigned stride; /** Stride of each descriptor in this binding. */
 };
@@ -53,7 +54,8 @@ struct pvr_descriptor_set_layout {
 
    uint32_t stage_flags; /** Which stages can use this binding. */
 
-   unsigned size; /** Size in bytes. */
+   unsigned size; /** Size of the descriptor table in bytes. */
+   unsigned inline_size; /** Size of the additional inline payload area. */
 };
 
 struct pvr_descriptor_pool {
@@ -103,6 +105,13 @@ struct pvr_descriptor_set {
 
    struct pvr_buffer_descriptor dynamic_buffers[];
 };
+
+static inline uint8_t *
+pvr_descriptor_set_inline_data(const struct pvr_descriptor_set *set,
+                               const struct pvr_descriptor_set_layout_binding *binding)
+{
+   return (uint8_t *)set->mapping + set->layout->size + binding->inline_offset;
+}
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_descriptor_set_layout,
                                vk.base,

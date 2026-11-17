@@ -80,6 +80,15 @@ binding_has_combined_image_samplers(const VkDescriptorSetLayoutBinding *binding)
    return binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 }
 
+static unsigned
+binding_descriptor_count(const VkDescriptorSetLayoutBinding *binding)
+{
+   if (binding->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+      return binding->descriptorCount != 0;
+
+   return binding->descriptorCount;
+}
+
 static unsigned pvr_descriptor_size(VkDescriptorType type)
 {
    switch (type) {
@@ -144,7 +153,7 @@ VkResult pvr_CreateDescriptorSetLayout(
    for (unsigned u = 0; u < pCreateInfo->bindingCount; ++u) {
       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[u];
 
-      descriptor_count += binding->descriptorCount;
+      descriptor_count += binding_descriptor_count(binding);
 
       if (binding_has_immutable_samplers(binding))
          immutable_sampler_count += binding->descriptorCount;
@@ -202,7 +211,10 @@ VkResult pvr_CreateDescriptorSetLayout(
       struct pvr_descriptor_set_layout_binding *layout_binding =
          &layout_bindings[binding->binding];
 
-      layout_binding->stride = pvr_descriptor_size(binding->descriptorType);
+      layout_binding->stride =
+         binding->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
+            ? sizeof(struct pvr_buffer_descriptor)
+            : pvr_descriptor_size(binding->descriptorType);
 
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
          layout_binding->offset = ~0;
@@ -213,7 +225,12 @@ VkResult pvr_CreateDescriptorSetLayout(
          layout_binding->dynamic_buffer_idx = ~0;
          layout_binding->offset = layout->size;
 
-         layout->size += binding->descriptorCount * layout_binding->stride;
+         layout->size += binding_descriptor_count(binding) * layout_binding->stride;
+      }
+
+      if (binding->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         layout_binding->inline_offset = layout->inline_size;
+         layout->inline_size += binding->descriptorCount;
       }
 
       layout_binding->type = binding->descriptorType;
@@ -289,8 +306,18 @@ VkResult pvr_CreateDescriptorPool(VkDevice _device,
          if (vk_descriptor_type_is_dynamic(type))
             continue;
 
-         bo_size += descriptor_count * pvr_descriptor_size(type);
+         if (type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+            bo_size += descriptor_count;
+         else
+            bo_size += (uint64_t)descriptor_count * pvr_descriptor_size(type);
       }
+
+      const VkDescriptorPoolInlineUniformBlockCreateInfo *inline_info =
+         vk_find_struct_const(pCreateInfo->pNext,
+                              DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO);
+      if (inline_info)
+         bo_size += (uint64_t)inline_info->maxInlineUniformBlockBindings *
+                    sizeof(struct pvr_buffer_descriptor);
    }
 
    result = pvr_bo_suballoc(&device->suballoc_general,
@@ -422,7 +449,7 @@ pvr_descriptor_set_create(struct pvr_device *device,
    if (!set)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   set->size = layout->size;
+   set->size = layout->size + layout->inline_size;
    if (set->size > 0) {
       result = pvr_pool_alloc(pool, set->size, &set->dev_addr, &set->mapping);
       if (result != VK_SUCCESS)
@@ -434,6 +461,21 @@ pvr_descriptor_set_create(struct pvr_device *device,
    set->pool = pool;
 
    list_addtail(&set->link, &pool->desc_sets);
+
+   if (layout->inline_size) {
+      for (unsigned i = 0; i < layout->binding_count; i++) {
+         const struct pvr_descriptor_set_layout_binding *binding = &layout->bindings[i];
+         if (binding->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+            continue;
+
+         const struct pvr_buffer_descriptor descriptor = {
+            .addr = set->dev_addr.addr + layout->size + binding->inline_offset,
+            .size = binding->descriptor_count,
+         };
+         memcpy((uint8_t *)set->mapping + binding->offset, &descriptor,
+                sizeof(descriptor));
+      }
+   }
 
    /* Setup immutable samplers. */
    enum pvr_device_arch arch = device->pdevice->dev_info.ident.arch;
@@ -519,7 +561,7 @@ void pvr_GetDescriptorSetLayoutSupport(
    uint32_t descriptor_count = 0;
 
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
-      descriptor_count += pCreateInfo->pBindings[i].descriptorCount;
+      descriptor_count += binding_descriptor_count(&pCreateInfo->pBindings[i]);
 
    pSupport->supported = descriptor_count <= PVR_MAX_DESCRIPTORS_PER_SET;
 }

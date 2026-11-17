@@ -257,6 +257,61 @@ void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
    }
 }
 
+/* Inline update offsets and counts are byte ranges. Continue into the
+ * next populated binding when a valid range spans consecutive bindings.
+ */
+static void
+advance_inline_binding(const struct pvr_descriptor_set_layout_binding **binding,
+                       uint32_t *offset)
+{
+   if (*offset < (*binding)->descriptor_count)
+      return;
+
+   do {
+      ++*binding;
+   } while (!(*binding)->descriptor_count);
+
+   assert((*binding)->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
+   *offset = 0;
+}
+
+static void
+write_inline_uniform_block(const struct pvr_descriptor_set *set,
+                           const struct pvr_descriptor_set_layout_binding *binding,
+                           uint32_t offset, const void *data, uint32_t bytes)
+{
+   const uint8_t *source = data;
+
+   while (bytes > 0) {
+      advance_inline_binding(&binding, &offset);
+      uint32_t chunk = MIN2(bytes, binding->descriptor_count - offset);
+      memcpy(pvr_descriptor_set_inline_data(set, binding) + offset, source, chunk);
+      offset += chunk;
+      source += chunk;
+      bytes -= chunk;
+   }
+}
+
+static void
+copy_inline_uniform_block(const struct pvr_descriptor_set *src_set,
+                          const struct pvr_descriptor_set *dst_set,
+                          const struct pvr_descriptor_set_layout_binding *src,
+                          const struct pvr_descriptor_set_layout_binding *dst,
+                          uint32_t src_offset, uint32_t dst_offset, uint32_t bytes)
+{
+   while (bytes > 0) {
+      advance_inline_binding(&src, &src_offset);
+      advance_inline_binding(&dst, &dst_offset);
+      uint32_t chunk = MIN3(bytes, src->descriptor_count - src_offset,
+                            dst->descriptor_count - dst_offset);
+      memcpy(pvr_descriptor_set_inline_data(dst_set, dst) + dst_offset,
+             pvr_descriptor_set_inline_data(src_set, src) + src_offset, chunk);
+      src_offset += chunk;
+      dst_offset += chunk;
+      bytes -= chunk;
+   }
+}
+
 void PVR_PER_ARCH(UpdateDescriptorSets)(
    VkDevice _device,
    uint32_t descriptorWriteCount,
@@ -275,6 +330,15 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
       assert(write->dstBinding < layout->binding_count);
       binding = &layout->bindings[write->dstBinding];
+
+      if (write->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         const VkWriteDescriptorSetInlineUniformBlock *inline_write =
+            vk_find_struct_const(write->pNext, WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
+         assert(inline_write && inline_write->dataSize == write->descriptorCount);
+         write_inline_uniform_block(set, binding, write->dstArrayElement,
+                                    inline_write->pData, inline_write->dataSize);
+         continue;
+      }
 
       vk_foreach_struct_const (ext, write->pNext) {
          vk_debug_ignored_stype(ext->sType);
@@ -388,6 +452,13 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
          vk_debug_ignored_stype(ext->sType);
       }
 
+      if (src_binding->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         copy_inline_uniform_block(src_set, dst_set, src_binding, dst_binding,
+                                   copy->srcArrayElement, copy->dstArrayElement,
+                                   copy->descriptorCount);
+         continue;
+      }
+
       assert(src_binding->stage_flags == dst_binding->stage_flags);
       if (!src_binding->stage_flags)
          continue;
@@ -451,6 +522,11 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
       uint8_t *data = (uint8_t *)pData + entry->offset;
 
       switch (entry->type) {
+      case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+         write_inline_uniform_block(set, layout_binding, entry->array_element,
+                                    data, entry->array_count);
+         break;
+
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
          for (uint32_t j = 0; j < entry->array_count; j++) {

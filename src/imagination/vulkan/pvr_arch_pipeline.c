@@ -2660,7 +2660,9 @@ static void pvr_init_descriptors(pco_data *data,
          binding_data->can_preload_ubo =
             layout_binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
             !layout_binding->flags && !set_layout->flags;
-         binding_data->descriptor_count = layout_binding->descriptor_count;
+         binding_data->descriptor_count =
+            layout_binding->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
+               ? 1 : layout_binding->descriptor_count;
       }
    }
 }
@@ -2711,7 +2713,7 @@ static void pvr_setup_descriptors(pco_data *data,
             .start = desc_set_range->start +
                      (layout_binding->offset / sizeof(uint32_t)),
             .count =
-               (layout_binding->stride * layout_binding->descriptor_count) /
+               (layout_binding->stride * binding_data->descriptor_count) /
                sizeof(uint32_t),
             .stride = layout_binding->stride / sizeof(uint32_t),
          };
