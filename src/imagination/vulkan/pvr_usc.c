@@ -27,6 +27,9 @@
 #include "pvr_sampler.h"
 #include "pvr_usc.h"
 #include "util/macros.h"
+#include "util/blob.h"
+#include "util/mesa-blake3.h"
+#include "nir/nir_serialize.h"
 
 #define PVR_MAX_SAMPLE_COUNT 8
 
@@ -40,6 +43,30 @@
  */
 static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
+   blake3_hash key;
+   bool cache = pco_internal_shader_cache_enabled(ctx);
+   /* Internal shaders use direct preamble accesses, not descriptor bindings.
+    * Never key a cache entry by a transient pointer if that changes later.
+    */
+   for (unsigned i = 0; i < ARRAY_SIZE(data->common.desc_sets); i++)
+      if (data->common.desc_sets[i].bindings)
+         cache = false;
+   if (cache) {
+      struct blob blob;
+      blob_init(&blob);
+      nir_serialize(&blob, nir, true);
+      blob_write_bytes(&blob, data, sizeof(*data));
+      cache = !blob.out_of_memory;
+      if (cache)
+         _mesa_blake3_compute(blob.data, blob.size, key);
+      blob_finish(&blob);
+      if (cache) {
+         pco_shader *cached = pco_internal_shader_cache_get(ctx, key, nir);
+         if (cached)
+            return cached;
+      }
+   }
+
    pco_preprocess_nir(ctx, nir);
    pco_lower_nir(ctx, nir, data);
    pco_postprocess_nir(ctx, nir, data);
@@ -48,6 +75,8 @@ static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    ralloc_steal(shader, nir);
    pco_process_ir(ctx, shader);
    pco_encode_ir(ctx, shader);
+   if (cache)
+      pco_internal_shader_cache_put(ctx, key, shader);
 
    return shader;
 }

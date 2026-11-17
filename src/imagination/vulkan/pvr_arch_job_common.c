@@ -173,6 +173,12 @@ void pvr_arch_pbe_pack_state(
 
       reg.linestride = (surface_params->stride - 1) /
                        ROGUE_PBESTATE_REG_WORD0_LINESTRIDE_UNIT_SIZE;
+
+      if (surface_params->fbc) {
+         reg.compression = ROGUE_PBESTATE_COMPRESSION_ENABLED;
+         reg.compress_size = ROGUE_PBESTATE_COMPRESS_SIZE_BLOCK_8X8;
+         reg.comp_indirect_table = false;
+      }
       reg.minclip_x = render_params->min_x_clip;
 
       /* r, y or depth*/

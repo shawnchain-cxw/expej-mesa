@@ -1145,7 +1145,7 @@ static void pvr_setup_pbe_state(
     * level?
     */
    surface_params.addr = PVR_DEV_ADDR_OFFSET(
-      image->vma->dev_addr,
+      image->dev_addr,
       plane->layer_size * view_index +
          plane->mip_levels[iview->vk.base_mip_level].offset);
 
@@ -1162,6 +1162,7 @@ static void pvr_setup_pbe_state(
    surface_params.height = iview->vk.extent.height;
    surface_params.z_only_render = false;
    surface_params.down_scale = down_scale;
+   surface_params.fbc = image->fbc;
 
    /* Setup render parameters. */
 
@@ -1211,6 +1212,18 @@ static void pvr_setup_pbe_state(
 
 #undef PVR_DEC_IF_NOT_ZERO
 
+   /* TFBC stores whole 8x8 blocks and zeroes the pixels outside the clip, so
+    * clip to whole blocks: pvr_render_needs_fbc_load() has loaded the pixels
+    * around a partial render area into the tile buffer.
+    */
+   if (surface_params.fbc && !down_scale) {
+      render_params.min_x_clip &= ~7u;
+      render_params.min_y_clip &= ~7u;
+      render_params.max_x_clip =
+         MIN2(render_params.max_x_clip | 7u, iview->vk.extent.width - 1);
+      render_params.max_y_clip =
+         MIN2(render_params.max_y_clip | 7u, iview->vk.extent.height - 1);
+   }
    render_params.slice = iview->vk.storage.z_slice_offset;
 
    render_params.mrt_index = mrt_index;
@@ -1582,6 +1595,134 @@ pvr_is_render_area_tile_aligned(const struct pvr_cmd_buffer *cmd_buffer,
           render_area->extent.width == iview->vk.extent.width;
 }
 
+/* A TFBC attachment's PBE store writes whole compressed blocks, so with a
+ * partial render area the pixels around it must be loaded into the tile
+ * buffer whatever the attachment's loadOp (the in-area clear is then a draw,
+ * see pvr_perform_start_of_render_attachment_clear()).
+ */
+static bool
+pvr_render_needs_fbc_load(const struct pvr_cmd_buffer *cmd_buffer,
+                          const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   const struct pvr_render_pass_info *info =
+      &cmd_buffer->state.render_pass_info;
+
+   if (!hw_render->load_op_state_fbc)
+      return false;
+
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      const struct pvr_image_view *iview =
+         info->attachments[hw_render->color_init[i].index];
+
+      if (hw_render->color_init[i].op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+          pvr_image_view_get_image(iview)->fbc &&
+          !pvr_is_render_area_tile_aligned(cmd_buffer, iview))
+         return true;
+   }
+
+   return false;
+}
+
+/* The render init entries the background object initializes: DONT_CARE ones
+ * (see pvr_surface_setup_render_init()) only when the force-load variant
+ * loads them.
+ */
+static uint32_t
+pvr_render_init_mask(const struct pvr_cmd_buffer *cmd_buffer,
+                     const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   const bool fbc_load = pvr_render_needs_fbc_load(cmd_buffer, hw_render);
+   uint32_t mask = 0;
+
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      if (fbc_load ||
+          hw_render->color_init[i].op != VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+         mask |= BITFIELD_BIT(i);
+   }
+
+   return mask;
+}
+
+/* With a partial render area a subpass-level clear of a TFBC attachment must
+ * not cover the whole tile buffer (the block-aligned PBE clip would store the
+ * clear colour around the render area), so the soft background loads such
+ * attachments instead (load_op_fbc) and pvr_fbc_subpass_clears() clears the
+ * render area with draws.
+ */
+static bool
+pvr_subpass_needs_fbc_load(const struct pvr_cmd_buffer *cmd_buffer,
+                           const struct pvr_renderpass_hwsetup_subpass *hw_subpass)
+{
+   const struct pvr_render_pass_info *info =
+      &cmd_buffer->state.render_pass_info;
+   const struct pvr_render_subpass *subpass =
+      &info->pass->subpasses[hw_subpass->index];
+
+   if (!hw_subpass->load_op_fbc)
+      return false;
+
+   for (uint32_t i = 0; i < subpass->color_count; i++) {
+      const uint32_t attachment_idx = subpass->color_attachments[i];
+      const struct pvr_image_view *iview;
+
+      if (attachment_idx == VK_ATTACHMENT_UNUSED ||
+          hw_subpass->color_initops[i] != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         continue;
+
+      iview = info->attachments[attachment_idx];
+      if (pvr_image_view_get_image(iview)->fbc &&
+          !pvr_is_render_area_tile_aligned(cmd_buffer, iview))
+         return true;
+   }
+
+   return false;
+}
+
+/* Clears, over the render area, the attachments load_op_fbc loads instead of
+ * clearing. The subpass must be the current one.
+ */
+static void
+pvr_fbc_subpass_clears(struct pvr_cmd_buffer *cmd_buffer,
+                       const struct pvr_renderpass_hwsetup_subpass *hw_subpass)
+{
+   const struct pvr_render_pass_info *info =
+      &cmd_buffer->state.render_pass_info;
+   const struct pvr_render_pass *pass = info->pass;
+   const struct pvr_render_subpass *subpass =
+      &pass->subpasses[hw_subpass->index];
+   const VkClearRect rect = {
+      .rect = info->render_area,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+
+   for (uint32_t i = 0; i < subpass->color_count; i++) {
+      const uint32_t attachment_idx = subpass->color_attachments[i];
+      const struct pvr_render_pass_attachment *attachment;
+
+      if (attachment_idx == VK_ATTACHMENT_UNUSED ||
+          hw_subpass->color_initops[i] != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         continue;
+
+      attachment = &pass->attachments[attachment_idx];
+      if (attachment->sample_count != 1 ||
+          !pvr_image_format_may_fbc(attachment->vk_format))
+         continue;
+
+      assert(attachment_idx < info->clear_value_count);
+      PVR_PER_ARCH(CmdClearAttachments)(
+         pvr_cmd_buffer_to_handle(cmd_buffer),
+         1,
+         &(VkClearAttachment){
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .colorAttachment = i,
+            .clearValue = info->clear_values[attachment_idx],
+         },
+         1,
+         &rect);
+   }
+}
+
 static VkResult pvr_render_targets_dataset_init(
    struct pvr_device *device,
    struct pvr_render_state *rstate,
@@ -1707,22 +1848,30 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       /* Configure the job view state for a barrier load */
       assert(!job->view_state.view_index);
       job->view_state.force_pds_bgnd_reg_values_zero = true;
-   } else if (hw_render->load_op_state) {
-      const struct pvr_load_op_state *load_op_state = hw_render->load_op_state;
+   } else if (hw_render->load_op_state || hw_render->load_op_state_fbc) {
+      const struct pvr_load_op_state *load_op_state =
+         pvr_render_needs_fbc_load(cmd_buffer, hw_render)
+            ? hw_render->load_op_state_fbc
+            : hw_render->load_op_state;
 
-      /* We always have at least 1 bit set in the view_mask */
-      assert(load_op_state->load_op_count);
+      /* No load op if the render only has DONT_CARE init entries and doesn't
+       * need the force-load variant.
+       */
+      if (load_op_state) {
+         /* We always have at least 1 bit set in the view_mask */
+         assert(load_op_state->load_op_count);
 
-      /* Recalculate Background Object(s). */
+         /* Recalculate Background Object(s). */
 
-      result = pvr_load_op_state_data_create_and_upload(cmd_buffer,
-                                                        load_op_state,
-                                                        &job->view_state);
-      if (result != VK_SUCCESS)
-         return result;
+         result = pvr_load_op_state_data_create_and_upload(cmd_buffer,
+                                                           load_op_state,
+                                                           &job->view_state);
+         if (result != VK_SUCCESS)
+            return result;
 
-      job->enable_bg_tag = render_pass_info->enable_bg_tag;
-      job->process_empty_tiles = render_pass_info->process_empty_tiles;
+         job->enable_bg_tag = render_pass_info->enable_bg_tag;
+         job->process_empty_tiles = render_pass_info->process_empty_tiles;
+      }
    }
 
    if (!hw_render->requires_frag_pr) {
@@ -2717,6 +2866,8 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       sub_cmd->gfx.view_mask =
          pvr_render_pass_info_get_view_mask(&state->render_pass_info);
       if (state->render_pass_info.dynamic_render) {
+         if (sub_cmd->gfx.rstate)
+            state->render_pass_info.rstate->cache_subcmds++;
          sub_cmd->is_suspend = state->render_pass_info.suspend;
          sub_cmd->is_resume = state->render_pass_info.resume;
          sub_cmd->is_dynamic_render = true;
@@ -3419,17 +3570,12 @@ pvr_perform_start_of_render_clears(struct pvr_cmd_buffer *cmd_buffer,
                                                    resume_render);
    }
 
-   info->enable_bg_tag = !!hw_render->color_init_count;
-
+   const uint32_t init_mask = pvr_render_init_mask(cmd_buffer, hw_render);
+   info->enable_bg_tag = !!init_mask;
    /* If we're not using index list for all clears/loads then we need to run
     * the background object on empty tiles.
     */
-   if (hw_render->color_init_count &&
-       index_list_clear_mask != ((1u << hw_render->color_init_count) - 1u)) {
-      info->process_empty_tiles = true;
-   } else {
-      info->process_empty_tiles = false;
-   }
+   info->process_empty_tiles = (index_list_clear_mask & init_mask) != init_mask;
 
    if (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED) {
       uint32_t ds_index_list = 0;
@@ -3461,18 +3607,9 @@ static bool pvr_loadops_contain_clear(struct pvr_renderpass_hwsetup *hw_setup)
 {
    for (uint32_t i = 0; i < hw_setup->render_count; i++) {
       struct pvr_renderpass_hwsetup_render *hw_render = &hw_setup->renders[i];
-      uint32_t render_targets_count = hw_render->init_setup.num_render_targets;
-
-      for (uint32_t j = 0;
-           j < (hw_render->color_init_count * render_targets_count);
-           j += render_targets_count) {
-         for (uint32_t k = 0; k < hw_render->init_setup.num_render_targets;
-              k++) {
-            if (hw_render->color_init[j + k].op ==
-                VK_ATTACHMENT_LOAD_OP_CLEAR) {
-               return true;
-            }
-         }
+      for (uint32_t j = 0; j < hw_render->color_init_count; j++) {
+         if (hw_render->color_init[j].op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+            return true;
       }
       if (hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR ||
           hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR) {
@@ -3994,12 +4131,18 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
     */
    hw_subpass = pvr_arch_get_hw_subpass(pass, 0);
    if (hw_subpass->load_op) {
+      const bool fbc_load = pvr_subpass_needs_fbc_load(cmd_buffer, hw_subpass);
+
       result = pvr_cs_write_load_op(cmd_buffer,
                                     &cmd_buffer->state.current_sub_cmd->gfx,
-                                    hw_subpass->load_op,
+                                    fbc_load ? hw_subpass->load_op_fbc
+                                             : hw_subpass->load_op,
                                     0);
       if (result != VK_SUCCESS)
          return;
+
+      if (fbc_load)
+         pvr_fbc_subpass_clears(cmd_buffer, hw_subpass);
    }
 
    pvr_perform_start_of_render_clears(cmd_buffer, false);
@@ -4139,6 +4282,20 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
       attachment->load_op = attachment_info->loadOp;
       attachment->store_op = attachment_info->storeOp;
       attachment->resolve_mode = attachment_info->resolveMode;
+
+      /* A TFBC image's PBE store writes whole 8x8 blocks, so with a partial
+       * render area the pixels around it must be loaded, whatever the loadOp
+       * (see pvr_render_needs_fbc_load()).
+       */
+      const VkRect2D *render_area = &pRenderingInfo->renderArea;
+      if ((attachment->load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
+           attachment->load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
+          image->fbc &&
+          (render_area->offset.x || render_area->offset.y ||
+           render_area->extent.width != iview->vk.extent.width ||
+           render_area->extent.height != iview->vk.extent.height)) {
+         attachment->load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      }
       attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
       attachment->stencil_resolve_mode = VK_RESOLVE_MODE_NONE;
@@ -4818,11 +4975,36 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       pvr_render_pass_info_get_scratch_buffer_size(device,
                                                    &state->render_pass_info);
 
-   result = pvr_arch_render_state_setup(device,
+   /* The SPM programs contain only scratch/tile addresses and raw tile
+    * layout, not attachment views or formats. Initially cache only single
+    * layer/view states without tile buffers, whose addresses are stable for
+    * the entire state lifetime. All attachment load/store state is rebuilt.
+    */
+   bool cache_state = debug_get_bool_option("PVR_RENDER_STATE_CACHE", true) &&
+                      !suspend && !resume && !pRenderingInfo->viewMask &&
+                      pRenderingInfo->layerCount == 1 &&
+                      dr_info->hw_render.tile_buffers_count == 0 &&
+                      state->render_pass_info.rstate->scratch_buffer_size <=
+                         32ull * 1024 * 1024;
+   struct pvr_render_state *cached = cache_state ?
+      pvr_rstate_cache_acquire(device, state->render_pass_info.rstate,
+                              dr_info->hw_render.sample_count,
+                              dr_info->hw_render.output_regs_count) : NULL;
+   if (cached) {
+      state->render_pass_info.rstate = cached;
+      result = VK_SUCCESS;
+   } else {
+      result = pvr_arch_render_state_setup(device,
                                         NULL,
                                         state->render_pass_info.rstate,
                                         1,
                                         &dr_info->hw_render);
+      if (result == VK_SUCCESS && cache_state) {
+         state->render_pass_info.rstate->cache_eligible = true;
+         state->render_pass_info.rstate->cache_samples = dr_info->hw_render.sample_count;
+         state->render_pass_info.rstate->cache_output_regs = dr_info->hw_render.output_regs_count;
+      }
+   }
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       goto err_cleanup_tile_buffers;
@@ -5479,6 +5661,44 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
 static VkResult pvr_cmd_upload_push_consts(struct pvr_cmd_buffer *cmd_buffer,
                                            enum pvr_stage_allocation stage);
 
+/* Record only descriptor metadata. The PDS DOUTD reads the pointed-to UBO
+ * when the draw executes, after normal Vulkan synchronization. The CPU never
+ * reads or snapshots UBO contents here.
+ */
+static bool pvr_ubo_preload_addr(const struct pvr_descriptor_state *desc_state,
+                                  const pco_ubo_preload *preload,
+                                  pvr_dev_addr_t *addr)
+{
+   if (preload->desc_set >= PVR_MAX_DESCRIPTOR_SETS)
+      return false;
+
+   const struct pvr_descriptor_set *set = desc_state->sets[preload->desc_set];
+   if (!set || preload->binding >= set->layout->binding_count)
+      return false;
+
+   const struct pvr_descriptor_set_layout_binding *binding =
+      &set->layout->bindings[preload->binding];
+   if (binding->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || binding->flags ||
+       set->layout->flags || preload->elem >= binding->descriptor_count)
+      return false;
+
+   uint64_t desc_offset =
+      (uint64_t)binding->offset + (uint64_t)preload->elem * binding->stride;
+   if (desc_offset + sizeof(struct pvr_buffer_descriptor) > set->size)
+      return false;
+
+   struct pvr_buffer_descriptor desc;
+   memcpy(&desc, (const uint8_t *)set->mapping + desc_offset, sizeof(desc));
+   uint64_t offset = (uint64_t)preload->offset * sizeof(uint32_t);
+   uint64_t size = (uint64_t)preload->count * sizeof(uint32_t);
+   if (!desc.addr || offset + size > desc.size ||
+       desc.addr > UINT64_MAX - offset - size)
+      return false;
+
+   *addr = PVR_DEV_ADDR(desc.addr + offset);
+   return true;
+}
+
 static VkResult pvr_setup_descriptor_mappings(
    struct pvr_cmd_buffer *const cmd_buffer,
    enum pvr_stage_allocation stage,
@@ -5577,6 +5797,52 @@ static VkResult pvr_setup_descriptor_mappings(
             (struct pvr_const_map_entry_special_buffer *)entries;
 
          switch (special_buff_entry->buffer_type) {
+         case PVR_BUFFER_TYPE_COMPILE_TIME: {
+            /* A single immutable literal BO belongs to this pipeline stage.
+             * The address is recorded; no application buffer is read by CPU.
+             */
+            assert(stage == PVR_STAGE_ALLOCATION_FRAGMENT);
+            assert(special_buff_entry->buffer_index == 0);
+            assert(special_buff_entry->size_in_dwords ==
+                   data->common.fs_literals.count);
+            assert(descriptor_state->static_consts);
+            PVR_WRITE(qword_buffer,
+                      descriptor_state->static_consts->dev_addr.addr,
+                      special_buff_entry->const_offset,
+                      pds_info->data_size_in_dwords);
+            break;
+         }
+         case PVR_BUFFER_TYPE_UBO_PRELOAD: {
+            assert(special_buff_entry->buffer_index <
+                   data->common.num_ubo_preloads);
+            const pco_ubo_preload *preload =
+               &data->common.ubo_preloads[special_buff_entry->buffer_index];
+            pvr_dev_addr_t addr;
+            if (!pvr_ubo_preload_addr(desc_state, preload, &addr)) {
+               /* An admitted range is read unconditionally by every shader
+                * invocation. It must fit a non-null descriptor for valid work.
+                * For a zero-work draw or otherwise invalid descriptor, avoid
+                * speculative DMA faults by using a bounded zero allocation.
+                */
+               static const uint32_t zeros[PCO_UBO_PRELOAD_MAX_DWORDS];
+               struct pvr_suballoc_bo *zero_bo;
+               result = pvr_arch_cmd_buffer_upload_general(
+                  cmd_buffer,
+                  zeros,
+                  preload->count * sizeof(uint32_t),
+                  &zero_bo);
+               if (result != VK_SUCCESS)
+                  return result;
+               addr = zero_bo->dev_addr;
+            }
+
+            PVR_WRITE(qword_buffer,
+                      addr.addr,
+                      special_buff_entry->const_offset,
+                      pds_info->data_size_in_dwords);
+            break;
+         }
+
          case PVR_BUFFER_TYPE_DYNAMIC: {
             unsigned desc_set = special_buff_entry->data;
             const struct pvr_descriptor_set *descriptor_set;
@@ -8271,8 +8537,26 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    state->dirty.vertex_descriptors |= state->dirty.gfx_desc_dirty;
    state->dirty.fragment_descriptors |= state->dirty.gfx_desc_dirty;
 
+   /* UBO contents may change without rebinding the descriptor. Re-run the
+    * GPU-side copy for every draw using preloaded uniforms.
+    */
+   state->dirty.vertex_descriptors |=
+      gfx_pipeline->vs_data.common.num_ubo_preloads > 0;
+   /* The new FS uniform data address must also be emitted through PPP even
+    * when descriptors and pipeline are unchanged. Keep this DMA in the
+    * fragment program so fragment-stage dependencies order its UBO reads.
+    */
+   state->dirty.fragment_descriptors |=
+      gfx_pipeline->fs_data.common.num_ubo_preloads > 0;
+
+   /* FS metadata is uploaded with the fragment descriptor PDS program. */
    if (BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) ||
        BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE) ||
+       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
+       BITSET_TEST(dynamic_state->dirty,
+                   MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
+       BITSET_TEST(dynamic_state->dirty,
+                   MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) ||
        BITSET_TEST(dynamic_state->dirty,
                    MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES)) {
       state->dirty.fragment_descriptors = true;
@@ -9324,7 +9608,7 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
       /* If this subpass contains any load ops the HW Background Object must be
        * run to do the clears/loads.
        */
-      if (next_hw_render->color_init_count > 0) {
+      if (pvr_render_init_mask(cmd_buffer, next_hw_render)) {
          rp_info->enable_bg_tag = true;
 
          if (pass->multiview_enabled) {
@@ -9355,7 +9639,8 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
    }
 
    hw_subpass = &next_hw_render->subpasses[next_map->subpass];
-   hw_subpass_load_op = hw_subpass->load_op;
+   const bool fbc_load = pvr_subpass_needs_fbc_load(cmd_buffer, hw_subpass);
+   hw_subpass_load_op = fbc_load ? hw_subpass->load_op_fbc : hw_subpass->load_op;
 
    if (hw_subpass_load_op) {
       result = pvr_cs_write_load_op(cmd_buffer,
@@ -9387,6 +9672,16 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
    rp_info->subpass_idx++;
 
    rp_info->isp_userpass = pass->subpasses[rp_info->subpass_idx].isp_userpass;
+
+   /* A new render normally clears through its background object, but with a
+    * TFBC attachment and a partial render area the background loads instead
+    * (pvr_render_needs_fbc_load()), so clear the render area with draws.
+    */
+   if (next_map->subpass == 0 &&
+       pvr_render_needs_fbc_load(cmd_buffer, next_hw_render))
+      pvr_perform_start_of_render_clears(cmd_buffer, false);
+   if (fbc_load)
+      pvr_fbc_subpass_clears(cmd_buffer, hw_subpass);
    state->dirty.isp_userpass = true;
 
    rp_info->pipeline_bind_point =
@@ -9538,6 +9833,8 @@ pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
 
    cmd_buffer->state.current_sub_cmd->is_dynamic_render =
       prev_sub_cmd->is_dynamic_render;
+   if (prev_sub_cmd->is_dynamic_render && prev_sub_cmd->gfx.rstate)
+      cmd_buffer->state.render_pass_info.rstate->cache_eligible = false;
    cmd_buffer->state.current_sub_cmd->is_suspend = prev_sub_cmd->is_suspend;
 
    return VK_SUCCESS;

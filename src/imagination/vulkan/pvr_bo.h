@@ -57,6 +57,7 @@ struct pvr_bo {
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
    uint32_t ref_count;
+   bool cache_csb;
 };
 
 struct pvr_suballocator {
@@ -116,6 +117,8 @@ struct pvr_suballoc_bo {
  * firmware processor.
  */
 #define PVR_BO_ALLOC_FLAG_PM_FW_PROTECT BITFIELD_BIT(3U)
+/* Private opt-in for the fixed-size, mapped control-stream buffers. */
+#define PVR_BO_ALLOC_FLAG_CACHE_CSB BITFIELD_BIT(4U)
 
 VkResult pvr_bo_alloc(struct pvr_device *device,
                       struct pvr_winsys_heap *heap,

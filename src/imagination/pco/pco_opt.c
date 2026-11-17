@@ -12,14 +12,18 @@
 
 #include "pco.h"
 #include "pco_builder.h"
+#include "pco_map.h"
 #include "util/bitscan.h"
 #include "util/bitset.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 
 #include <assert.h>
 #include <stdbool.h>
+#include <limits.h>
+#include <string.h>
 
 /** Source use. */
 struct pco_use {
@@ -394,6 +398,45 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
    return true;
 }
 
+/* Constant-register lowering and copy propagation can expose equal select
+ * arms after NIR has finished optimizing. This is a bitwise selection, not
+ * floating-point arithmetic: keep distinct values/modifiers (including signed
+ * zero and NaN payloads) distinct. Limit the rewrite to plain scalar SSA and
+ * immutable constant-register values so the resulting MOV can use the existing
+ * forward propagation rules without extending a mutable register read.
+ */
+static bool try_fold_same_arm_bcsel(pco_instr *instr)
+{
+   if (instr->op != PCO_OP_BCSEL || instr->num_dests != 1 ||
+       instr->num_srcs != 3 || !pco_ref_is_ssa(instr->dest[0]) ||
+       !pco_ref_is_scalar(instr->dest[0]) ||
+       pco_ref_get_bits(instr->dest[0]) != 32 ||
+       pco_ref_has_mods_set(instr->dest[0]) ||
+       !pco_ref_is_scalar(instr->src[1]) ||
+       pco_ref_get_bits(instr->src[1]) != 32 ||
+       pco_ref_has_mods_set(instr->src[1]) ||
+       !pco_refs_are_equal(instr->src[1], instr->src[2], false))
+      return false;
+
+   if (!pco_ref_is_ssa(instr->src[1]) &&
+       !(pco_ref_is_reg(instr->src[1]) &&
+         pco_ref_get_reg_class(instr->src[1]) == PCO_REG_CLASS_CONST))
+      return false;
+
+   u_foreach_bit64 (mod, pco_op_info[instr->op].mods) {
+      if (pco_instr_mod_is_set(instr, mod))
+         return false;
+   }
+
+   /* BCSEL and MOV have the same operation-modifier set. Mutating in place
+    * keeps the SSA definition table valid for subsequent users in this pass.
+    */
+   instr->op = PCO_OP_MOV;
+   instr->num_srcs = 1;
+   instr->src[0] = instr->src[1];
+   return true;
+}
+
 /**
  * \brief Tries to forward-propagate an instruction.
  *
@@ -435,6 +478,7 @@ static inline bool try_fwd_prop_instr(pco_instr **writes, pco_instr *instr)
       progress = true;
    }
 
+   progress |= try_fold_same_arm_bcsel(instr);
    return progress;
 }
 
@@ -539,6 +583,590 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
    return progress;
 }
 
+/* A scalar fsat is lowered to fadd.sat x, +0. Do not fold arithmetic,
+ * predication, source modifiers, output writes or a change in precision.
+ */
+static bool is_plain_fsat(const pco_instr *instr, const pco_ref *psrc)
+{
+   if (instr->op != PCO_OP_FADD || instr->num_dests != 1 ||
+       instr->num_srcs != 2 || psrc != &instr->src[0] ||
+       !pco_instr_get_sat(instr) || !pco_ref_is_ssa(instr->dest[0]) ||
+       !pco_ref_is_scalar(instr->dest[0]) ||
+       pco_ref_get_bits(instr->dest[0]) != 32 ||
+       pco_ref_has_mods_set(instr->dest[0]) ||
+       !pco_ref_is_scalar(*psrc) || pco_ref_get_bits(*psrc) != 32 ||
+       pco_ref_has_mods_set(*psrc) ||
+       !pco_refs_are_equal(instr->src[1], pco_zero, true))
+      return false;
+
+   u_foreach_bit64 (mod, pco_op_info[instr->op].mods) {
+      if (mod != PCO_OP_MOD_SAT && pco_instr_mod_is_set(instr, mod))
+         return false;
+   }
+
+   return true;
+}
+
+/* Check every read, including repeated reads and unused component extracts.
+ * Only an unmodified scalar COMP may lie between the iteration and fsat.
+ * The caller has excluded control flow and phi sources, so all reads are
+ * represented by the ordinary instruction source arrays scanned here.
+ */
+static bool collect_ditr_fsats(pco_func *func,
+                              pco_ref ref,
+                              bool allow_comp,
+                              struct util_dynarray *fsats)
+{
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val != ref.val)
+            continue;
+
+         if (!pco_refs_are_equal(*psrc, ref, true))
+            return false;
+
+         if (allow_comp && instr->op == PCO_OP_COMP &&
+             instr->num_dests == 1 && instr->num_srcs == 2 &&
+             psrc == &instr->src[0] &&
+             pco_ref_is_imm(instr->src[1]) &&
+             !pco_ref_has_mods_set(instr->src[1]) &&
+             pco_ref_get_imm(instr->src[1]) < pco_ref_get_chans(ref) &&
+             pco_ref_is_ssa(instr->dest[0]) &&
+             pco_ref_is_scalar(instr->dest[0]) &&
+             pco_ref_get_bits(instr->dest[0]) == 32 &&
+             !pco_ref_has_mods_set(instr->dest[0])) {
+            if (!collect_ditr_fsats(func, instr->dest[0], false, fsats))
+               return false;
+         } else if (is_plain_fsat(instr, psrc)) {
+            util_dynarray_append(fsats, instr);
+         } else {
+            return false;
+         }
+      }
+   }
+
+   return true;
+}
+
+static bool has_simple_ssa_uses(pco_func *func)
+{
+   if (pco_func_first_if(func) || pco_func_first_loop(func))
+      return false;
+
+   unsigned num_blocks = 0;
+   pco_foreach_block_in_func (block, func) {
+      if (++num_blocks > 1)
+         return false;
+   }
+
+   pco_foreach_instr_in_func (instr, func) {
+      /* phi_srcs and target_cf_node share storage. */
+      if (pco_op_info[instr->op].has_target_cf_node ||
+          !list_is_empty(&instr->phi_srcs))
+         return false;
+   }
+
+   return true;
+}
+
+/* Formats whose complete packed value occupies one 32-bit output register.
+ * Do not coalesce partial packs or formats with special mask semantics.
+ */
+static unsigned full_word_pack_channels(enum pco_pck_fmt fmt)
+{
+   switch (fmt) {
+   case PCO_PCK_FMT_U8888:
+   case PCO_PCK_FMT_S8888:
+   case PCO_PCK_FMT_U1010102:
+   case PCO_PCK_FMT_S1010102:
+      return 4;
+
+   case PCO_PCK_FMT_U111110:
+   case PCO_PCK_FMT_S111110:
+   case PCO_PCK_FMT_F111110:
+      return 3;
+
+   case PCO_PCK_FMT_U1616:
+   case PCO_PCK_FMT_S1616:
+   case PCO_PCK_FMT_F16F16:
+      return 2;
+
+   case PCO_PCK_FMT_U32:
+   case PCO_PCK_FMT_S32:
+   case PCO_PCK_FMT_F32:
+      return 1;
+
+   default:
+      return 0;
+   }
+}
+
+/* A single-use pack can write pixel output at the original output MOV.
+ * Sink only the pure conversion: output ordering and OLCHK remain at the
+ * output write, and only SSA input reads move across intervening code.
+ */
+static bool pco_opt_packed_pixout(pco_shader *shader)
+{
+   if (!debug_get_bool_option("PCO_PACKED_PIXOUT", true) ||
+       shader->stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      if (!has_simple_ssa_uses(func))
+         continue;
+
+      pco_instr **writes = rzalloc_array_size(NULL, sizeof(*writes), func->next_ssa);
+      unsigned *uses = rzalloc_array_size(writes, sizeof(*uses), func->next_ssa);
+
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_dest_ssa (pdest, instr)
+            writes[pdest->val] = instr;
+
+         pco_foreach_instr_src_ssa (psrc, instr)
+            uses[psrc->val] = MIN2(uses[psrc->val] + 1, 2);
+      }
+
+      pco_foreach_instr_in_func_safe (mov, func) {
+         if (mov->op != PCO_OP_MOV || mov->num_dests != 1 ||
+             mov->num_srcs != 1 || !pco_ref_is_reg(mov->dest[0]) ||
+             pco_ref_get_reg_class(mov->dest[0]) != PCO_REG_CLASS_PIXOUT ||
+             !pco_ref_is_scalar(mov->dest[0]) ||
+             pco_ref_get_bits(mov->dest[0]) != 32 ||
+             pco_ref_has_mods_set(mov->dest[0]) ||
+             !pco_ref_is_ssa(mov->src[0]) ||
+             !pco_ref_is_scalar(mov->src[0]) ||
+             pco_ref_get_bits(mov->src[0]) != 32 ||
+             pco_ref_has_mods_set(mov->src[0]) ||
+             pco_instr_get_rpt(mov) != 1 ||
+             pco_instr_mod_is_set(mov, PCO_OP_MOD_EXEC_CND) ||
+             pco_instr_mod_is_set(mov, PCO_OP_MOD_ATOM) ||
+             pco_instr_mod_is_set(mov, PCO_OP_MOD_END) ||
+             uses[mov->src[0].val] != 1)
+            continue;
+
+         pco_instr *pck = writes[mov->src[0].val];
+         if (!pck || pck->op != PCO_OP_PCK || pck->num_dests != 1 ||
+             pck->num_srcs != 1 || pck->parent_block != mov->parent_block ||
+             !pco_refs_are_equal(pck->dest[0], mov->src[0], true) ||
+             !pco_ref_is_ssa(pck->src[0]) ||
+             pco_ref_get_bits(pck->src[0]) != 32 ||
+             pco_ref_has_mods_set(pck->src[0]) ||
+             pco_instr_mod_is_set(pck, PCO_OP_MOD_EXEC_CND) ||
+             pco_instr_mod_is_set(pck, PCO_OP_MOD_OLCHK) ||
+             pco_instr_mod_is_set(pck, PCO_OP_MOD_ATOM) ||
+             pco_instr_mod_is_set(pck, PCO_OP_MOD_END))
+            continue;
+
+         unsigned chans = full_word_pack_channels(pco_instr_get_pck_fmt(pck));
+         if (!chans || pco_instr_get_rpt(pck) != chans ||
+             pco_ref_get_chans(pck->src[0]) != chans)
+            continue;
+
+         /* Preserve PCK's repeat, format, scale and rounding. In particular,
+          * the scalar MOV's repeat must not replace the pack repeat count.
+          */
+         pck->dest[0] = mov->dest[0];
+         pco_instr_set_olchk(pck, pco_instr_get_olchk(mov));
+
+         pco_builder b = pco_builder_create(func, pco_cursor_before_instr(mov));
+         list_del(&pck->link);
+         pco_builder_insert_instr(&b, pck);
+         pco_instr_delete(mov);
+         progress = true;
+      }
+
+      ralloc_free(writes);
+   }
+
+   return progress;
+}
+
+/* DITR saturation affects the entire destination vector. It is legal only
+ * when every use of every live component requests that same saturation.
+ */
+static bool pco_opt_fold_ditr_sat(pco_shader *shader)
+{
+   if (!debug_get_bool_option("PCO_DITR_SAT_FOLD", true))
+      return false;
+
+   /* Leave explicit floating-point execution modes untouched until their
+    * denormal, rounding and signed-zero requirements are validated too.
+    */
+   if (shader->nir && shader->nir->info.float_controls_execution_mode)
+      return false;
+
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      if (!has_simple_ssa_uses(func))
+         continue;
+
+      pco_foreach_instr_in_func (itr, func) {
+         if ((itr->op != PCO_OP_DITR && itr->op != PCO_OP_DITRP) ||
+             itr->num_dests != 1 || !pco_ref_is_ssa(itr->dest[0]) ||
+             pco_ref_get_bits(itr->dest[0]) != 32 ||
+             pco_ref_has_mods_set(itr->dest[0]) ||
+             pco_instr_get_f16(itr) || pco_instr_get_sat(itr) ||
+             pco_instr_mod_is_set(itr, PCO_OP_MOD_EXEC_CND))
+            continue;
+
+         struct util_dynarray fsats;
+         util_dynarray_init(&fsats, NULL);
+         bool can_fold = collect_ditr_fsats(func, itr->dest[0], true, &fsats);
+         if (can_fold && util_dynarray_num_elements(&fsats, pco_instr *)) {
+            pco_instr_set_sat(itr, true);
+            util_dynarray_foreach (&fsats, pco_instr *, pfsat) {
+               pco_instr *fsat = *pfsat;
+               pco_builder b =
+                  pco_builder_create(func, pco_cursor_before_instr(fsat));
+               pco_mov(&b, fsat->dest[0], fsat->src[0]);
+               pco_instr_delete(fsat);
+            }
+            progress = true;
+         }
+         util_dynarray_fini(&fsats);
+      }
+   }
+
+   return progress;
+}
+
+/* Rebuilding consecutive components of a single SSA vector only creates a
+ * view of that vector. Express that view as a subvector COMP, which RA already
+ * supports, instead of requiring it to materialize a second vector with MOVs.
+ */
+static bool pco_opt_contiguous_comp_vecs(pco_shader *shader)
+{
+   if (!debug_get_bool_option("PCO_CONTIGUOUS_COMP_VECS", true))
+      return false;
+
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      if (!has_simple_ssa_uses(func))
+         continue;
+
+      pco_instr **writes = rzalloc_array_size(NULL, sizeof(*writes), func->next_ssa);
+      pco_foreach_instr_in_func_safe (vec, func) {
+         pco_foreach_instr_dest_ssa (pdest, vec)
+            writes[pdest->val] = vec;
+
+         if (vec->op != PCO_OP_VEC || vec->num_dests != 1 ||
+             vec->num_srcs < 2 || !pco_ref_is_ssa(vec->dest[0]) ||
+             pco_ref_get_bits(vec->dest[0]) != 32 ||
+             pco_ref_get_chans(vec->dest[0]) != vec->num_srcs ||
+             pco_ref_has_mods_set(vec->dest[0]) ||
+             pco_instr_mod_is_set(vec, PCO_OP_MOD_EXEC_CND))
+            continue;
+
+         pco_ref origin = pco_ref_null();
+         unsigned first = 0;
+         bool contiguous = true;
+         for (unsigned s = 0; s < vec->num_srcs; ++s) {
+            pco_ref src = vec->src[s];
+            if (!pco_ref_is_ssa(src) || !pco_ref_is_scalar(src) ||
+                pco_ref_get_bits(src) != 32 || pco_ref_has_mods_set(src)) {
+               contiguous = false;
+               break;
+            }
+
+            pco_instr *comp = writes[src.val];
+            if (!comp || comp->op != PCO_OP_COMP ||
+                comp->num_dests != 1 || comp->num_srcs != 2 ||
+                !pco_refs_are_equal(comp->dest[0], src, true) ||
+                !pco_ref_is_ssa(comp->src[0]) ||
+                pco_ref_get_bits(comp->src[0]) != 32 ||
+                pco_ref_has_mods_set(comp->src[0]) ||
+                !pco_ref_is_imm(comp->src[1]) ||
+                pco_ref_has_mods_set(comp->src[1]) ||
+                pco_ref_get_imm(comp->src[1]) >=
+                   pco_ref_get_chans(comp->src[0])) {
+               contiguous = false;
+               break;
+            }
+
+            unsigned offset = pco_ref_get_imm(comp->src[1]);
+            if (!s) {
+               origin = comp->src[0];
+               first = offset;
+            } else if (!pco_refs_are_equal(origin, comp->src[0], true) ||
+                       offset != first + s) {
+               contiguous = false;
+               break;
+            }
+         }
+
+         if (!contiguous ||
+             first + vec->num_srcs > pco_ref_get_chans(origin))
+            continue;
+
+         pco_builder b = pco_builder_create(func, pco_cursor_before_instr(vec));
+         pco_instr *comp =
+            pco_comp(&b, vec->dest[0], origin, pco_ref_val16(first));
+         writes[vec->dest[0].val] = comp;
+         pco_instr_delete(vec);
+         progress = true;
+      }
+      ralloc_free(writes);
+   }
+
+   return progress;
+}
+
+/* A BCMP materializes exactly 0 or 0xffffffff. When its sole use selects one
+ * all-zero arm (or ANDs that mask with arbitrary bits), retain the original
+ * comparison in the final group's TST and choose FT2=zero versus FTE. No
+ * predicate inversion, numeric min/max rewrite, or cross-group FTT is used.
+ */
+struct compare_zero_info {
+   pco_instr *def;
+   unsigned uses, epoch, position;
+};
+
+static bool shader_writes_shared_regs(pco_shader *shader);
+
+static bool compare_zero_value(pco_ref ref, bool allow_mods)
+{
+   if (!pco_ref_is_scalar(ref) || pco_ref_get_bits(ref) != 32 ||
+       ref.oneminus || ref.clamp || ref.flr || ref.elem ||
+       (!allow_mods && pco_ref_has_mods_set(ref)))
+      return false;
+   return pco_ref_is_ssa(ref) ||
+          (pco_ref_is_reg(ref) &&
+           (pco_ref_get_reg_class(ref) == PCO_REG_CLASS_CONST ||
+            pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SHARED));
+}
+
+static bool compare_zero_plain_dest(pco_instr *instr)
+{
+   return instr->num_dests == 1 && pco_ref_is_ssa(instr->dest[0]) &&
+          compare_zero_value(instr->dest[0], false);
+}
+
+static bool compare_zero_default_mods(pco_instr *instr, uint64_t allowed)
+{
+   u_foreach_bit64 (mod, pco_op_info[instr->op].mods) {
+      if (!(allowed & (UINT64_C(1) << mod)) && pco_instr_mod_is_set(instr, mod))
+         return false;
+   }
+   return true;
+}
+
+static bool compare_zero_bcmp(pco_instr *instr)
+{
+   if (instr->op != PCO_OP_BCMP || instr->num_srcs != 2 ||
+       !compare_zero_plain_dest(instr) ||
+       !compare_zero_default_mods(instr, (UINT64_C(1) << PCO_OP_MOD_TST_OP_MAIN) |
+                                          (UINT64_C(1) << PCO_OP_MOD_TST_TYPE_MAIN)))
+      return false;
+   enum pco_tst_type_main type = pco_instr_get_tst_type_main(instr);
+   if (type != PCO_TST_TYPE_MAIN_F32 && type != PCO_TST_TYPE_MAIN_U32 &&
+       type != PCO_TST_TYPE_MAIN_S32)
+      return false;
+   switch (pco_instr_get_tst_op_main(instr)) {
+   case PCO_TST_OP_MAIN_EQUAL:
+   case PCO_TST_OP_MAIN_GREATER:
+   case PCO_TST_OP_MAIN_GEQUAL:
+   case PCO_TST_OP_MAIN_NOTEQUAL:
+   case PCO_TST_OP_MAIN_LESS:
+   case PCO_TST_OP_MAIN_LEQUAL:
+      break;
+   default:
+      return false;
+   }
+   return compare_zero_value(instr->src[0], true) &&
+          compare_zero_value(instr->src[1], true);
+}
+
+/* A compare can be delayed only across these explicitly pure SSA operations.
+ * Any fixed destination, async/derivative/control instruction, FT reference,
+ * non-default execution mask, or other operation starts a new epoch.
+ */
+static bool compare_zero_motion_instr(pco_instr *instr)
+{
+   if (!compare_zero_plain_dest(instr))
+      return false;
+   if (instr->op == PCO_OP_BCMP)
+      return compare_zero_bcmp(instr);
+   uint64_t allowed = 0;
+   unsigned sources;
+   switch (instr->op) {
+   case PCO_OP_BCSEL: sources = 3; break;
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+      sources = 2;
+      allowed = UINT64_C(1) << PCO_OP_MOD_SAT;
+      break;
+   case PCO_OP_FMAD:
+      if (pco_instr_get_lp(instr))
+         return false;
+      sources = 3;
+      allowed = UINT64_C(1) << PCO_OP_MOD_SAT;
+      break;
+   case PCO_OP_LOGICAL:
+      sources = 4;
+      allowed = UINT64_C(1) << PCO_OP_MOD_LOGIOP;
+      break;
+   default:
+      return false;
+   }
+   if (instr->num_srcs != sources || !compare_zero_default_mods(instr, allowed))
+      return false;
+   for (unsigned s = 0; s < sources; ++s) {
+      if (instr->op == PCO_OP_LOGICAL && (s == 0 || s == 2)) {
+         if (!pco_ref_is_null(instr->src[s]) || pco_ref_has_mods_set(instr->src[s]))
+            return false;
+      } else if (!compare_zero_value(instr->src[s], false)) {
+         return false;
+      }
+   }
+   return true;
+}
+
+/* Require a route that needs no extra legalization copy. SSA becomes TEMP;
+ * the arbitrary other arm is the restricted S1/FTE port, not a fourth latch.
+ */
+static bool compare_zero_route(pco_ref ref, enum pco_io slot)
+{
+   if (pco_ref_is_ssa(ref)) {
+      ref.type = PCO_REF_TYPE_REG;
+      ref.reg_class = PCO_REG_CLASS_TEMP;
+      ref.val = 0;
+   }
+   return ref_src_map_valid(ref, slot, NULL);
+}
+
+static bool compare_zero_preserve_alu_select(pco_instr *select, pco_ref other)
+{
+   pco_instr *previous = pco_prev_instr(select);
+   if (!previous || previous->parent_block != select->parent_block ||
+       previous->num_dests != 1 ||
+       !pco_refs_are_equal(previous->dest[0], other, true))
+      return false;
+   return previous->op == PCO_OP_FADD || previous->op == PCO_OP_FMUL ||
+          previous->op == PCO_OP_FMAD;
+}
+
+static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and)
+{
+   pco_func *func = block->parent_func;
+   pco_shader *shader = func->parent_shader;
+   if (shader->is_internal || shader->stage != MESA_SHADER_FRAGMENT ||
+       shader->data.common.spilled_temps ||
+       (shader->nir && shader->nir->info.float_controls_execution_mode) ||
+       !list_is_singular(&shader->funcs) ||
+       func->type != PCO_FUNC_TYPE_ENTRYPOINT || func->num_params ||
+       !list_is_singular(&func->body) ||
+       pco_cf_node_head(&func->body) != &block->cf_node ||
+       !has_simple_ssa_uses(func) || shader_writes_shared_regs(shader))
+      return false;
+
+   struct compare_zero_info *info =
+      rzalloc_array(NULL, struct compare_zero_info, func->next_ssa);
+   if (!info)
+      return false;
+   unsigned epoch = 0, position = 0;
+   bool progress = false;
+   /* One linear census; source use counts include every source slot. Reject
+    * malformed IDs/duplicate definitions before any instruction is changed.
+    */
+   pco_foreach_instr_in_block (instr, block) {
+      if (epoch == UINT_MAX || position == UINT_MAX)
+         goto done;
+      ++position;
+      if (!compare_zero_motion_instr(instr))
+         ++epoch;
+      pco_foreach_instr_dest_ssa (dest, instr) {
+         if (dest->val >= func->next_ssa || info[dest->val].def)
+            goto done;
+         info[dest->val].def = instr;
+         info[dest->val].epoch = epoch;
+         info[dest->val].position = position;
+      }
+      pco_foreach_instr_src_ssa (src, instr) {
+         if (src->val >= func->next_ssa)
+            goto done;
+         info[src->val].uses = MIN2(info[src->val].uses + 1, 2);
+      }
+   }
+
+   pco_foreach_instr_in_block (user, block) {
+      if (!compare_zero_motion_instr(user))
+         continue;
+      pco_ref mask = pco_ref_null(), other = pco_ref_null();
+      bool zero_true = false;
+      if (user->op == PCO_OP_BCSEL) {
+         bool a = pco_refs_are_equal(user->src[1], pco_zero, true);
+         bool b = pco_refs_are_equal(user->src[2], pco_zero, true);
+         if (a == b)
+            continue;
+         mask = user->src[0];
+         other = user->src[a ? 2 : 1];
+         zero_true = a;
+         if (compare_zero_preserve_alu_select(user, other))
+            continue;
+      } else if (include_and && user->op == PCO_OP_LOGICAL &&
+                 pco_instr_get_logiop(user) == PCO_LOGIOP_AND) {
+         /* Prefer the later operand's producer when both are masks. A SCMP
+          * float 0/1 is never a full-bit mask and is deliberately excluded.
+          */
+         for (unsigned k = 0; k < 2; ++k) {
+            unsigned s = k ? 1 : 3;
+            pco_ref candidate = user->src[s];
+            if (!pco_ref_is_ssa(candidate) || info[candidate.val].uses != 1 ||
+                !info[candidate.val].def || !compare_zero_bcmp(info[candidate.val].def))
+               continue;
+            mask = candidate;
+            other = user->src[4 - s];
+            break;
+         }
+      } else {
+         continue;
+      }
+      if (!pco_ref_is_ssa(mask) || !compare_zero_value(mask, false) ||
+          !compare_zero_value(other, false) || info[mask.val].uses != 1)
+         continue;
+      pco_instr *cmp = info[mask.val].def;
+      struct compare_zero_info *input = &info[mask.val];
+      struct compare_zero_info *output = &info[user->dest[0].val];
+      if (!cmp || !compare_zero_bcmp(cmp) || cmp->parent_block != block ||
+          !pco_refs_are_equal(cmp->dest[0], mask, true) ||
+          input->epoch != output->epoch || input->position >= output->position ||
+          !compare_zero_route(cmp->src[0], PCO_IO_S0) ||
+          !compare_zero_route(cmp->src[1], PCO_IO_S3) ||
+          !compare_zero_route(other, PCO_IO_S1))
+         continue;
+
+      /* No allocation or SSA renumbering in the rewrite. BCSEL has three
+       * source slots and LOGICAL has four, enough for the three live values.
+       * The new op and BCMP have exactly the same modifier layout.
+       */
+      pco_ref left = cmp->src[0], right = cmp->src[1];
+      user->op = zero_true ? PCO_OP_BCMP_ZSEL_TRUE : PCO_OP_BCMP_ZSEL_FALSE;
+      user->num_srcs = 3;
+      user->src[0] = left;
+      user->src[1] = right;
+      user->src[2] = other;
+      memcpy(user->mod, cmp->mod, sizeof(user->mod));
+      input->def = NULL;
+      input->uses = 0;
+      pco_instr_delete(cmp);
+      progress = true;
+   }
+done:
+   ralloc_free(info);
+   return progress;
+}
+
+static bool pco_opt_fold_compare_zero_selects(pco_shader *shader)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func)
+         progress |= fold_compare_zero_select_in_block(block, true);
+   }
+   return progress;
+}
+
 /**
  * \brief Performs shader optimizations.
  *
@@ -553,6 +1181,16 @@ bool pco_opt(pco_shader *shader)
    PCO_PASS(progress, shader, pco_opt_prep_mods, &ctx);
    PCO_PASS(progress, shader, pco_opt_back_prop);
    PCO_PASS(progress, shader, pco_opt_fwd_prop);
+
+   bool sat_progress = false;
+   PCO_PASS(sat_progress, shader, pco_opt_fold_ditr_sat);
+   if (sat_progress) {
+      progress = true;
+      PCO_PASS(progress, shader, pco_opt_fwd_prop);
+   }
+
+   PCO_PASS(progress, shader, pco_opt_contiguous_comp_vecs);
+
    /* TODO: Track whether there are any comp instructions referencing hw
     * registers resulting from the previous passes, and only run
     * pco_opt_prop_hw_comps if this is the case.
@@ -561,6 +1199,8 @@ bool pco_opt(pco_shader *shader)
    PCO_PASS(progress, shader, pco_opt_prop_hw_comps);
 
    PCO_PASS(progress, shader, pco_opt_lower_mods, &ctx);
+   PCO_PASS(progress, shader, pco_opt_packed_pixout);
+   PCO_PASS(progress, shader, pco_opt_fold_compare_zero_selects);
    ralloc_free(ctx.mem_ctx);
    return progress;
 }
@@ -696,14 +1336,15 @@ static inline bool only_uncollated_elems(pco_instr *vec)
 bool pco_shrink_vecs(pco_shader *shader)
 {
    bool progress = false;
+   const bool shrink_collated =
+      debug_get_bool_option("PCO_SHRINK_COLLATED_VECS", true);
 
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func (vec, func) {
          if (vec->op != PCO_OP_VEC)
             continue;
 
-         /* Can't shrink if has collated elems. */
-         if (!only_uncollated_elems(vec))
+         if (!shrink_collated && !only_uncollated_elems(vec))
             continue;
 
          pco_ref *pdest = &vec->dest[0];
@@ -719,7 +1360,8 @@ bool pco_shrink_vecs(pco_shader *shader)
                   continue;
 
                unsigned offset = pco_ref_get_imm(instr->src[1]);
-               chans_used = MAX2(chans_used, offset);
+               unsigned count = pco_ref_get_chans(instr->dest[0]);
+               chans_used = MAX2(chans_used, offset + count - 1);
 
                continue;
             }
@@ -738,9 +1380,36 @@ bool pco_shrink_vecs(pco_shader *shader)
          if (chans_used == chans)
             continue;
 
+         /* Keep complete source vectors covering the used prefix. Shrinking
+          * an individual source could make RA coalesce its full producer into
+          * a smaller destination, so only drop whole trailing sources.
+          */
+         unsigned num_srcs = 0;
+         unsigned kept_chans = 0;
+         while (kept_chans < chans_used) {
+            assert(num_srcs < vec->num_srcs);
+            kept_chans += pco_ref_get_chans(vec->src[num_srcs++]);
+         }
+
+         if (kept_chans == chans)
+            continue;
+
          /* Update the vec. */
-         vec->num_srcs = chans_used;
-         *pdest = pco_ref_chans(*pdest, chans_used);
+         vec->num_srcs = num_srcs;
+         *pdest = pco_ref_chans(*pdest, kept_chans);
+
+         /* COMP reads only its result range, but its source reference can
+          * still carry the old vector width. Keep that metadata in bounds.
+          */
+         pco_foreach_instr_in_func_from (instr, vec) {
+            if (instr->op != PCO_OP_COMP)
+               continue;
+
+            pco_ref *psrc = &instr->src[0];
+            if (pco_ref_is_ssa(*psrc) && psrc->val == pdest->val &&
+                pco_ref_get_chans(*psrc) > kept_chans)
+               *psrc = pco_ref_chans(*psrc, kept_chans);
+         }
 
          progress = true;
       }
@@ -749,13 +1418,79 @@ bool pco_shrink_vecs(pco_shader *shader)
    return progress;
 }
 
+/* SHARED is read/write, including indexed preamble and DMA destinations.
+ * Only treat it as immutable when no instruction in the entire shader can
+ * write that register bank. This also excludes writes by another instance
+ * executing the same shader, not just writes between a VEC and its COMP.
+ */
+static bool shader_writes_shared_regs(pco_shader *shader)
+{
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_dest (pdest, instr) {
+            if ((pco_ref_is_reg(*pdest) || pco_ref_is_idx_reg(*pdest)) &&
+                pco_ref_get_reg_class(*pdest) == PCO_REG_CLASS_SHARED)
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool vec_has_immutable_scalar_sources(pco_instr *vec,
+                                             bool shared_read_only)
+{
+   pco_foreach_instr_src (psrc, vec) {
+      if (!pco_ref_is_scalar(*psrc) || pco_ref_get_bits(*psrc) != 32 ||
+          pco_ref_has_mods_set(*psrc))
+         return false;
+
+      if (pco_ref_is_ssa(*psrc))
+         continue;
+
+      /* Do not move reads of temporary, vertex-input, coefficient, special
+       * or indexed registers from VEC construction to the later extraction.
+       */
+      if (!pco_ref_is_reg(*psrc))
+         return false;
+
+      enum pco_reg_class reg_class = pco_ref_get_reg_class(*psrc);
+      if (reg_class != PCO_REG_CLASS_CONST &&
+          !(reg_class == PCO_REG_CLASS_SHARED && shared_read_only))
+         return false;
+   }
+
+   return true;
+}
+
 bool pco_opt_comp_only_vecs(pco_shader *shader)
 {
    bool progress = false;
+   const bool relaxed = debug_get_bool_option("PCO_RELAXED_COMP_VECS", true);
+   const bool shared_read_only = !shader_writes_shared_regs(shader);
 
    pco_foreach_func_in_shader (func, shader) {
+      /* Reject untracked phi/control-flow uses, even if the instruction
+       * source arrays would otherwise appear to contain only COMPs.
+       */
+      if (!has_simple_ssa_uses(func))
+         continue;
+
       pco_foreach_instr_in_func (vec, func) {
-         if (vec->op != PCO_OP_VEC)
+         if (vec->op != PCO_OP_VEC || vec->num_dests != 1 ||
+             !pco_ref_is_ssa(vec->dest[0]) ||
+             pco_ref_get_bits(vec->dest[0]) != 32 ||
+             pco_ref_get_chans(vec->dest[0]) != vec->num_srcs ||
+             pco_ref_has_mods_set(vec->dest[0]) ||
+             pco_instr_mod_is_set(vec, PCO_OP_MOD_EXEC_CND))
+            continue;
+
+         /* The replacement must read the value captured by the VEC. Scalar
+          * SSA values and proven immutable hardware sources preserve this
+          * snapshot even when COMP reads only a subset or repeats an offset.
+          */
+         if (!vec_has_immutable_scalar_sources(vec, shared_read_only))
             continue;
 
          bool used_by_noncomps = false;
@@ -763,20 +1498,30 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
 
          struct util_dynarray comps = UTIL_DYNARRAY_INIT;
 
-         pco_foreach_instr_in_func_from (instr, vec) {
-            if (instr->op == PCO_OP_COMP) {
-               if (instr->src[0].val == dest.val) {
-                  util_dynarray_append(&comps, instr);
-               }
-
-               continue;
-            }
-
+         pco_foreach_instr_in_func (instr, func) {
             pco_foreach_instr_src_ssa (psrc, instr) {
-               if (psrc->val == dest.val) {
+               if (psrc->val != dest.val)
+                  continue;
+
+               /* Validate every actual use, not just the number of COMP
+                * instructions. Whole-vector, modified and subvector uses
+                * must keep the original construction.
+                */
+               if (instr->op != PCO_OP_COMP || instr->num_dests != 1 ||
+                   instr->num_srcs != 2 || psrc != &instr->src[0] ||
+                   !pco_refs_are_equal(*psrc, dest, true) ||
+                   !pco_ref_is_ssa(instr->dest[0]) ||
+                   !pco_ref_is_scalar(instr->dest[0]) ||
+                   pco_ref_get_bits(instr->dest[0]) != 32 ||
+                   pco_ref_has_mods_set(instr->dest[0]) ||
+                   !pco_ref_is_imm(instr->src[1]) ||
+                   pco_ref_has_mods_set(instr->src[1]) ||
+                   pco_ref_get_imm(instr->src[1]) >= vec->num_srcs) {
                   used_by_noncomps = true;
                   break;
                }
+
+               util_dynarray_append(&comps, instr);
             }
 
             if (used_by_noncomps)
@@ -788,9 +1533,8 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
             continue;
          }
 
-         /* Has collated vec, skip. */
-         /* TODO: support this. */
-         if (vec->num_srcs != util_dynarray_num_elements(&comps, pco_instr *)) {
+         unsigned num_comps = util_dynarray_num_elements(&comps, pco_instr *);
+         if (!num_comps || (!relaxed && vec->num_srcs != num_comps)) {
             util_dynarray_fini(&comps);
             continue;
          }

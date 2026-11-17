@@ -29,6 +29,7 @@
 struct state {
    pco_data *data;
    pco_ctx *ctx;
+   nir_component_mask_t components_read;
 };
 
 static inline nir_def *get_src_def(nir_tex_instr *tex,
@@ -432,6 +433,44 @@ static nir_def *lower_tex_shadow(nir_builder *b,
    return nir_vec(b, result_comps, data->num_components);
 }
 
+/* SMP returns a prefix of the formatted/swizzled sample result. Record
+ * permission to omit the trailing alpha only when every original NIR user
+ * proves it unread. Keep the full SSA result and allocation until encoding.
+ */
+static unsigned filtered_sample_components(nir_shader *shader,
+                                           nir_tex_instr *tex,
+                                           const pco_smp_params *params,
+                                           nir_component_mask_t read)
+{
+   unsigned components = tex->def.num_components;
+   if (shader->info.stage != MESA_SHADER_FRAGMENT || shader->info.internal ||
+       tex->op != nir_texop_tex || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+       tex->is_array || tex->is_shadow || tex->is_sparse ||
+       tex->texture_non_uniform || tex->sampler_non_uniform ||
+       tex->coord_components != 2 || components != 4 ||
+       tex->def.bit_size != 32 || tex->dest_type != nir_type_float32 ||
+       params->sampler_dim != GLSL_SAMPLER_DIM_2D || params->int_mode ||
+       params->nncoords || params->proj || params->array_index ||
+       params->lod_bias || params->lod_replace || params->lod_ddx ||
+       params->lod_ddy || params->addr_lo || params->addr_hi ||
+       params->offset || params->ms_index || params->write_data ||
+       params->sample_raw || params->sample_coeffs)
+      return components;
+
+   for (unsigned s = 0; s < tex->num_srcs; ++s) {
+      switch (tex->src[s].src_type) {
+      case nir_tex_src_coord:
+      case nir_tex_src_backend1:
+      case nir_tex_src_backend2:
+         break;
+      default:
+         return components;
+      }
+   }
+
+   return read && !(read & BITFIELD_BIT(3)) ? 3 : components;
+}
+
 /**
  * \brief Lowers a texture instruction.
  *
@@ -723,11 +762,20 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
    case nir_texop_tex:
    case nir_texop_txb:
    case nir_texop_txd:
-   case nir_texop_txl:
+   case nir_texop_txl: {
       params.sample_components = tex->def.num_components;
+      bool omit_alpha = filtered_sample_components(b->shader, tex, &params,
+                                                   state->components_read) <
+                        params.sample_components;
       smp = pco_emit_nir_smp(b, &params);
+      if (omit_alpha) {
+         pco_smp_flags flags = { ._ = nir_intrinsic_smp_flags_pco(smp) };
+         flags.omit_alpha = true;
+         nir_intrinsic_set_smp_flags_pco(smp, flags._);
+      }
       result = &smp->def;
       break;
+   }
 
    case nir_texop_tg4:
       params.sample_raw = true;
@@ -776,9 +824,17 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
  * \param[in] cb_data User callback data.
  * \return True if the instruction matches the filter.
  */
-static bool is_tex(const nir_instr *instr, UNUSED const void *cb_data)
+static bool is_tex(const nir_instr *instr, const void *cb_data)
 {
-   return instr->type == nir_instr_type_tex;
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   /* The lowering callback temporarily detaches old_def->uses. Capture the
+    * original consumers in the filter, before that happens.
+    */
+   struct state *state = (struct state *)cb_data;
+   state->components_read = nir_def_components_read(&nir_instr_as_tex(instr)->def);
+   return true;
 }
 
 /**

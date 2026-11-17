@@ -104,6 +104,12 @@ struct pvr_renderpass_hwsetup_subpass {
 
    struct pvr_load_op *load_op;
 
+   /* Same as load_op, but colour attachments that could be TFBC compressed
+    * are loaded instead of cleared; the clear is then a draw over the render
+    * area (see pvr_render_needs_fbc_load()). NULL if not needed.
+    */
+   struct pvr_load_op *load_op_fbc;
+
    struct {
       enum pvr_renderpass_hwsetup_input_access type;
       uint32_t on_chip_rt;
@@ -197,6 +203,13 @@ struct pvr_renderpass_hwsetup_render {
    uint32_t view_mask;
 
    struct pvr_load_op_state *load_op_state;
+
+   /* Same as load_op_state, but every colour attachment is loaded. Used when a
+    * TFBC compressed attachment has a partial render area: the PBE writes
+    * whole compressed blocks, so pixels outside the render area must be in
+    * the tile buffer. NULL if no attachment can be compressed.
+    */
+   struct pvr_load_op_state *load_op_state_fbc;
 };
 
 struct pvr_renderpass_hw_map {

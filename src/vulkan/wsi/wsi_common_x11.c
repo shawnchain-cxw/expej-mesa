@@ -2608,6 +2608,19 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
                wsi_device, wsi_conn, pCreateInfo->presentMode);
          num_images = MAX2(num_images, present_mode_images);
       }
+
+      /* A native X server can hold the source until its window copy
+       * finishes. Keep a renderable spare while that image is in use.
+       */
+      if (!wsi_device->sw && !wsi_conn->is_xwayland &&
+          pCreateInfo->presentMode == VK_PRESENT_MODE_MAILBOX_KHR &&
+          present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+         const VkSwapchainPresentModesCreateInfoKHR *modes = vk_find_struct_const(
+            pCreateInfo->pNext, SWAPCHAIN_PRESENT_MODES_CREATE_INFO_KHR);
+         if (!modes || (modes->presentModeCount == 1 &&
+                        modes->pPresentModes[0] == VK_PRESENT_MODE_MAILBOX_KHR))
+            num_images = MAX2(num_images, 5u);
+      }
    }
 
    /* Check that we have a window up-front. It is an error to not have one. */

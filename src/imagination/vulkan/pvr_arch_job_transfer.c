@@ -840,6 +840,7 @@ pvr_pbe_setup_codegen_defaults(const struct pvr_device_info *dev_info,
    surface_params->z_only_render = false;
    surface_params->depth = dst->depth;
    surface_params->down_scale = state->down_scale;
+   surface_params->fbc = dst->fbc;
 
    if (surface_params->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
       render_params->slice = (uint32_t)MAX2(dst->z_position, 0.0f);
@@ -1681,6 +1682,8 @@ static inline VkResult pvr_image_state_set_codegen_defaults(
    }
 
    info.tex_state_type = PVR_TEXTURE_STATE_SAMPLE;
+   if (surface->fbc)
+      info.flags |= PVR_TEXFLAGS_FBC;
 
    if (surface->vk_format == VK_FORMAT_S8_UINT &&
        (dst_vk_format == VK_FORMAT_D24_UNORM_S8_UINT ||
@@ -5945,6 +5948,31 @@ static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
                                                 signal_sync);
 }
 
+/* A TFBC destination is stored in whole 8x8 blocks and the PBE zeroes the
+ * pixels outside its clip. For a rect that doesn't cover whole blocks, widen
+ * the clip to blocks and use the clip blit, whose background loads the
+ * destination.
+ */
+static bool pvr_fbc_dst_needs_load(struct pvr_transfer_cmd *transfer_cmd)
+{
+   VkRect2D *rect = &transfer_cmd->scissor;
+   const uint32_t x0 = rect->offset.x & ~7;
+   const uint32_t y0 = rect->offset.y & ~7;
+   const uint32_t x1 = MIN2(ALIGN_POT(rect->offset.x + rect->extent.width, 8),
+                            transfer_cmd->dst.width);
+   const uint32_t y1 = MIN2(ALIGN_POT(rect->offset.y + rect->extent.height, 8),
+                            transfer_cmd->dst.height);
+
+   if (!transfer_cmd->dst.fbc || transfer_cmd->source_count != 1 ||
+       (x0 == rect->offset.x && y0 == rect->offset.y &&
+        x1 == rect->offset.x + rect->extent.width &&
+        y1 == rect->offset.y + rect->extent.height))
+      return false;
+
+   *rect = (VkRect2D){ { x0, y0 }, { x1 - x0, y1 - y0 } };
+   return true;
+}
+
 static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
                                    struct pvr_transfer_cmd *transfer_cmd,
                                    struct vk_sync *wait,
@@ -5977,6 +6005,13 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
     * S/U   : update / server sync update point
     */
 
+   /* A recorded command may be submitted again or simultaneously. */
+   struct pvr_transfer_cmd fbc_cmd;
+   if (transfer_cmd->dst.fbc) {
+      fbc_cmd = *transfer_cmd;
+      transfer_cmd = &fbc_cmd;
+   }
+   const bool fbc_clip = pvr_fbc_dst_needs_load(transfer_cmd);
    while (!finished) {
       prev_prep_data = prep_data;
       prep_data = &submit.prep_array[submit.prep_count++];
@@ -5994,7 +6029,7 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
          prep_data->state = prev_prep_data->state;
       }
 
-      if (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FAST2D) {
+      if ((transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FAST2D) || fbc_clip) {
          result =
             pvr_3d_clip_blit(ctx, transfer_cmd, prep_data, pass, &finished);
       } else {

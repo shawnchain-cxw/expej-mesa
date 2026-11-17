@@ -32,6 +32,7 @@
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_device.h"
 #include "pvr_hw_pass.h"
+#include "pvr_image.h"
 #include "pvr_formats.h"
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
@@ -205,6 +206,8 @@ struct pvr_renderpass_context {
 
    /* Internal information about each input subpass. */
    struct pvr_render_int_subpass *int_subpasses;
+
+   bool supports_fbc;
 
    /* Input structure. */
    struct pvr_render_pass *pass;
@@ -435,7 +438,15 @@ pvr_surface_setup_render_init(struct pvr_renderpass_context *ctx,
       buffer->used[start + i] = true;
    }
 
-   if (load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+   /* Nothing initializes a DONT_CARE attachment, except that a TFBC one is
+    * loaded when the render area is partial (the PBE store writes whole 8x8
+    * blocks, so the pixels around the area must be in the tile buffer, see
+    * pvr_render_needs_fbc_load()): give such attachments a render init entry,
+    * which only the force-load variant of the load op loads.
+    */
+   if (load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+       (!ctx->supports_fbc || attachment->sample_count != 1 ||
+        !pvr_image_format_may_fbc(attachment->vk_format)))
       *use_render_init = false;
 
    if (*use_render_init) {
@@ -2533,6 +2544,7 @@ VkResult pvr_arch_create_renderpass_hwsetup(
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   ctx->supports_fbc = pvr_device_supports_fbc(&device->pdevice->dev_info);
    ctx->pass = pass;
    ctx->hw_setup = hw_setup;
    ctx->int_attach = int_attachments;

@@ -163,15 +163,81 @@ inline static const struct const_reg_def *constreg_lookup(uint32_t imm)
                   constreg_cmp);
 }
 
-/**
- * \brief Converts immediates into constant register lookups where possible.
- *
- * \param[in,out] shader PCO shader.
- * \return True if the pass made progress.
+/* Reject any ordinary or indexed SHARED write before changing the shader.
+ * The driver reserves an appended pool range, but an indexed store could still
+ * address that range. Application-side effects and function order do not prove
+ * the absence of such stores.
  */
+static bool fs_literal_shareds_read_only(pco_shader *shader)
+{
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_dest (pdest, instr) {
+            if ((pco_ref_is_reg(*pdest) || pco_ref_is_idx_reg(*pdest)) &&
+                pco_ref_get_reg_class(*pdest) == PCO_REG_CLASS_SHARED)
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+/* The driver-approved fragment pool preserves the exact 32-bit FP literal,
+ * including NaN payload, signed zero and subnormal encodings. No arithmetic.
+ */
+static bool preload_fs_literal(pco_shader *shader, pco_instr *instr)
+{
+   pco_common_data *common = &shader->data.common;
+   if (!common->fs_literal_capacity || shader->is_internal ||
+       shader->stage != MESA_SHADER_FRAGMENT || shader->is_grouped ||
+       shader->is_legalized || instr->op != PCO_OP_MOVI32 ||
+       instr->num_dests != 1 || instr->num_srcs != 1 ||
+       !pco_instr_has_default_exec(instr) || pco_instr_get_rpt(instr) != 1 ||
+       pco_instr_get_olchk(instr) || pco_instr_get_atom(instr) ||
+       pco_instr_get_end(instr) || !pco_ref_is_ssa(instr->dest[0]) ||
+       pco_ref_get_bits(instr->dest[0]) != 32 ||
+       pco_ref_get_dtype(instr->dest[0]) != PCO_DTYPE_FLOAT ||
+       pco_ref_get_chans(instr->dest[0]) != 1 ||
+       pco_ref_has_mods_set(instr->dest[0]) ||
+       !pco_ref_is_imm(instr->src[0]) ||
+       pco_ref_get_bits(instr->src[0]) != 32 ||
+       pco_ref_get_dtype(instr->src[0]) != PCO_DTYPE_FLOAT ||
+       pco_ref_get_chans(instr->src[0]) != 1 ||
+       pco_ref_has_mods_set(instr->src[0]))
+      return false;
+
+   assert(common->fs_literal_capacity <= PCO_MAX_FS_LITERAL_DWORDS);
+   assert(common->fs_literals.count <= common->fs_literal_capacity);
+   assert(common->shareds == common->fs_literals.start + common->fs_literals.count);
+
+   uint32_t bits = pco_ref_get_imm(instr->src[0]);
+   unsigned index;
+   for (index = 0; index < common->fs_literals.count; ++index) {
+      if (common->fs_literal_values[index] == bits)
+         break;
+   }
+   if (index == common->fs_literals.count) {
+      if (index == common->fs_literal_capacity)
+         return false;
+      common->fs_literal_values[index] = bits;
+      ++common->fs_literals.count;
+      ++common->shareds;
+   }
+
+   pco_builder b =
+      pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
+   pco_mov(&b, instr->dest[0],
+           pco_ref_hwreg(common->fs_literals.start + index, PCO_REG_CLASS_SHARED));
+   pco_instr_delete(instr);
+   return true;
+}
+
+/** Convert immediates to hardware constants or approved immutable SHAREDs. */
 bool pco_const_imms(pco_shader *shader)
 {
    bool progress = false;
+   const bool allow_fs_pool = shader->data.common.fs_literal_capacity &&
+                              fs_literal_shareds_read_only(shader);
 
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func_safe (instr, func) {
@@ -181,8 +247,11 @@ bool pco_const_imms(pco_shader *shader)
          const struct const_reg_def *const_reg_def =
             constreg_lookup(pco_ref_get_imm(instr->src[0]));
 
-         if (!const_reg_def)
+         if (!const_reg_def) {
+            if (allow_fs_pool)
+               progress |= preload_fs_literal(shader, instr);
             continue;
+         }
 
          pco_builder b =
             pco_builder_create(func, pco_cursor_before_instr(instr));

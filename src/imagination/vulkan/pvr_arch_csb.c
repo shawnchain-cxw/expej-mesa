@@ -125,7 +125,7 @@ static bool pvr_csb_buffer_extend(struct pvr_csb *csb)
                          csb->device->heaps.general_heap,
                          PVR_CMD_BUFFER_CSB_BO_SIZE,
                          cache_line_size,
-                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                         PVR_BO_ALLOC_FLAG_CPU_MAPPED | PVR_BO_ALLOC_FLAG_CACHE_CSB,
                          &pvr_bo);
    if (result != VK_SUCCESS) {
       vk_error(csb->device, result);

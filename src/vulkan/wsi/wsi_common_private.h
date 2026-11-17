@@ -49,6 +49,7 @@ enum wsi_image_type {
    WSI_IMAGE_TYPE_DRM,
    WSI_IMAGE_TYPE_DXGI,
    WSI_IMAGE_TYPE_METAL,
+   WSI_IMAGE_TYPE_HEADLESS_PRIVATE,
 };
 
 struct wsi_base_image_params {

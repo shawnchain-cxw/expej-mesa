@@ -1448,6 +1448,48 @@ encode_map(O_SMP,
          ('integer', OM_INTEGER),
          ('array', OM_ARRAY),
       ]),
+      (I_SMP_BRIEF, [
+         ('fcnorm', OM_FCNORM),
+         ('drc', ('pco_ref_get_drc', SRC(0))),
+         ('dmn', OM_DIM),
+         ('chan', ('pco_ref_get_imm', SRC(5))),
+         ('lodm', OM_LOD_MODE)
+      ], [
+         (OM_INTEGER, '== false'),
+         (OM_ARRAY, '== false'),
+         (OM_F16, '== false'),
+         (OM_SCHEDSWAP, '== PCO_SCHEDSWAP_NONE'),
+         (OM_MCU_CACHE_MODE_LD, '== PCO_MCU_CACHE_MODE_LD_NORMAL'),
+         (OM_WRT, '== false'),
+         (OM_PPLOD, '== false'),
+         (OM_PROJ, '== false'),
+         (OM_SB_MODE, '== PCO_SB_MODE_NONE'),
+         (OM_NNCOORDS, '== false'),
+         (OM_SNO, '== false'),
+         (OM_SOO, '== false'),
+         (OM_TAO, '== false')
+      ]),
+      (I_SMP_EXTA, [
+         ('fcnorm', OM_FCNORM),
+         ('drc', ('pco_ref_get_drc', SRC(0))),
+         ('dmn', OM_DIM),
+         ('chan', ('pco_ref_get_imm', SRC(5))),
+         ('lodm', OM_LOD_MODE),
+         ('pplod', OM_PPLOD),
+         ('proj', OM_PROJ),
+         ('sbmode', OM_SB_MODE),
+         ('nncoords', OM_NNCOORDS),
+         ('sno', OM_SNO),
+         ('soo', OM_SOO),
+         ('tao', OM_TAO)
+      ], [
+         (OM_INTEGER, '== false'),
+         (OM_ARRAY, '== false'),
+         (OM_F16, '== false'),
+         (OM_SCHEDSWAP, '== PCO_SCHEDSWAP_NONE'),
+         (OM_MCU_CACHE_MODE_LD, '== PCO_MCU_CACHE_MODE_LD_NORMAL'),
+         (OM_WRT, '== false')
+      ]),
       (I_SMP_EXTAB, [
          ('fcnorm', OM_FCNORM),
          ('drc', ('pco_ref_get_drc', SRC(0))),
@@ -1468,48 +1510,6 @@ encode_map(O_SMP,
       ], [
          (OM_INTEGER, '== false'),
          (OM_ARRAY, '== false')
-      ]),
-      (I_SMP_EXTA, [
-         ('fcnorm', OM_FCNORM),
-         ('drc', ('pco_ref_get_drc', SRC(0))),
-         ('dmn', OM_DIM),
-         ('chan', ('pco_ref_get_imm', SRC(5))),
-         ('lodm', OM_LOD_MODE),
-         ('pplod', OM_PPLOD),
-         ('proj', OM_PROJ),
-         ('sbmode', OM_SB_MODE),
-         ('nncoords', OM_NNCOORDS),
-         ('sno', OM_SNO),
-         ('soo', OM_SOO),
-         ('tao', OM_TAO)
-      ], [
-         (OM_INTEGER, '== false'),
-         (OM_ARRAY, '== false'),
-         (OM_F16, '== false'),
-         (OM_SCHEDSWAP, '== PCO_SCHEDSWAP_NONE'),
-         (OM_MCU_CACHE_MODE_LD, '== PCO_CACHEMODE_LD_NORMAL'),
-         (OM_WRT, '== false')
-      ]),
-      (I_SMP_BRIEF, [
-         ('fcnorm', OM_FCNORM),
-         ('drc', ('pco_ref_get_drc', SRC(0))),
-         ('dmn', OM_DIM),
-         ('chan', ('pco_ref_get_imm', SRC(5))),
-         ('lodm', OM_LOD_MODE)
-      ], [
-         (OM_INTEGER, '== false'),
-         (OM_ARRAY, '== false'),
-         (OM_F16, '== false'),
-         (OM_SCHEDSWAP, '== PCO_SCHEDSWAP_NONE'),
-         (OM_MCU_CACHE_MODE_LD, '== PCO_CACHEMODE_LD_NORMAL'),
-         (OM_WRT, '== false'),
-         (OM_PPLOD, '== false'),
-         (OM_PROJ, '== false'),
-         (OM_SB_MODE, '== PCO_SB_MODE_NONE'),
-         (OM_NNCOORDS, '== false'),
-         (OM_SNO, '== false'),
-         (OM_SOO, '== false'),
-         (OM_TAO, '== false')
       ])
    ],
    op_ref_maps=[('backend', ['s4'], ['drc', 's0', 's1', 's2', ['s3', '_'], 'imm'])]
@@ -1823,6 +1823,71 @@ encode_map(O_MUTEX,
 )
 
 # Group mappings.
+# Post-RA scalar pairs retain the original operand order and source modifiers.
+for pair_op, scalar_op in [(O_FADD_PAIR, O_FADD),
+                           (O_FMUL_PAIR, O_FMUL),
+                           (O_FMAD_PAIR, O_FMAD)]:
+   num_srcs = scalar_op.num_srcs
+   group_map(pair_op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0_p1'),
+         ('olchk', False),
+         ('w1p', True),
+         ('w0p', True),
+         ('cc', 'e1_zx'),
+         ('end', False),
+         ('atom', False),
+         ('rpt', 1)
+      ]),
+      enc_ops=[
+         ('0', scalar_op, [DEST(0)],
+          [SRC(s) for s in range(num_srcs)], [(OM_SAT, OM_SAT)]),
+         ('1', scalar_op, [DEST(1)],
+          [SRC(num_srcs + s) for s in range(num_srcs)], [(OM_SAT, OM_SAT)])
+      ],
+      srcs=[(f's[{phase * 3 + s}]', (str(phase), SRC(s)),
+             f's{phase * 3 + s}')
+            for phase in range(2) for s in range(num_srcs)],
+      iss=[('is[4]', 'ft0'), ('is[5]', 'ft1')],
+      dests=[('w[0]', ('0', DEST(0)), 'ft0'),
+             ('w[1]', ('1', DEST(0)), 'ft1')]
+   )
+
+# Heterogeneous pairs use the same phase-specific encodings and source slots
+# as homogeneous pairs. No scalar operation is fused or reassociated.
+for pair_op, first_op, second_op in [
+      (O_FADD_FMUL_PAIR, O_FADD, O_FMUL),
+      (O_FADD_FMAD_PAIR, O_FADD, O_FMAD),
+      (O_FMUL_FADD_PAIR, O_FMUL, O_FADD),
+      (O_FMUL_FMAD_PAIR, O_FMUL, O_FMAD),
+      (O_FMAD_FADD_PAIR, O_FMAD, O_FADD),
+      (O_FMAD_FMUL_PAIR, O_FMAD, O_FMUL)]:
+   nfirst = first_op.num_srcs
+   nsecond = second_op.num_srcs
+   group_map(pair_op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0_p1'),
+         ('olchk', False),
+         ('w1p', True),
+         ('w0p', True),
+         ('cc', 'e1_zx'),
+         ('end', False),
+         ('atom', False),
+         ('rpt', 1)
+      ]),
+      enc_ops=[
+         ('0', first_op, [DEST(0)],
+          [SRC(s) for s in range(nfirst)], [(OM_SAT, OM_SAT)]),
+         ('1', second_op, [DEST(1)],
+          [SRC(nfirst + s) for s in range(nsecond)], [(OM_SAT, OM_SAT)])
+      ],
+      srcs=[(f's[{phase * 3 + s}]', (str(phase), SRC(s)),
+             f's{phase * 3 + s}')
+            for phase, nsrcs in [(0, nfirst), (1, nsecond)] for s in range(nsrcs)],
+      iss=[('is[4]', 'ft0'), ('is[5]', 'ft1')],
+      dests=[('w[0]', ('0', DEST(0)), 'ft0'),
+             ('w[1]', ('1', DEST(0)), 'ft1')]
+   )
 group_map(O_FADD,
    hdr=(I_IGRP_HDR_MAIN, [
       ('oporg', 'p0'),
@@ -2280,6 +2345,38 @@ group_map(O_IMADD32,
    ]
 )
 
+# P0's multiply remains in FT0 for an ordered comparison with FTE. The
+# other ALU result is always written from FT1. A nonzero literal from FTE
+# and a zero from PCK form the tested word for a subsequent Boolean select.
+group_map(O_FMUL_FMAD_TEST_PAIR,
+   hdr=(I_IGRP_HDR_MAIN, [
+      ('oporg', 'p0_p1_p2'), ('olchk', False), ('w1p', True),
+      ('w0p', True), ('cc', 'e1_zx'), ('end', False), ('atom', False), ('rpt', 1)
+   ]),
+   enc_ops=[
+      ('0', O_FMUL, ['ft0'], [SRC(0), SRC(1)]),
+      ('1', O_FMAD, ['ft1'], [SRC(2), SRC(3), SRC(4)]),
+      ('2_tst', O_TST, ['ftt', '_'], ['is1', SRC(5)],
+         [(OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, 'f32')]),
+      ('2_pck', O_PCK, ['ft2'], ['_'], [(OM_PCK_FMT, 'zero')]),
+      ('2_mov', O_MOVC, [DEST(0), DEST(1)], ['ftt', 'ft1', 'is4', 'fte', 'is5'])
+   ],
+   srcs=[
+      ('s[0]', ('0', SRC(0)), 's0'),
+      ('s[1]', ('0', SRC(1)), 's1'),
+      ('s[2]', ('2_tst', SRC(1)), 'is2'),
+      ('s[3]', ('1', SRC(0)), 's3'),
+      ('s[4]', ('1', SRC(1)), 's4'),
+      ('s[5]', ('1', SRC(2)), 's5'),
+   ],
+   iss=[
+      ('is[0]', 's2'), ('is[1]', 'ft0'), ('is[2]', 'fte'),
+      ('is[4]', 'ft1'), ('is[5]', 'ft2'),
+   ],
+   dests=[('w[0]', ('2_mov', DEST(0)), 'w0'),
+          ('w[1]', ('2_mov', DEST(1)), 'w1')]
+)
+
 group_map(O_SCMP,
    hdr=(I_IGRP_HDR_MAIN, [
       ('oporg', 'p0_p1_p2'),
@@ -2314,39 +2411,129 @@ group_map(O_SCMP,
    ]
 )
 
-group_map(O_BCMP,
-   hdr=(I_IGRP_HDR_MAIN, [
-      ('oporg', 'p0_p1_p2'),
-      ('olchk', OM_OLCHK),
-      ('w1p', False),
-      ('w0p', True),
-      ('cc', OM_EXEC_CND),
-      ('end', OM_END),
-      ('atom', OM_ATOM),
-      ('rpt', OM_RPT)
-   ]),
-   enc_ops=[
-      ('0', O_MBYP, ['ft0'], [SRC(0)]),
-      ('1', O_MBYP, ['ft1'], [SRC(1)]),
-      ('2_tst', O_TST, ['ftt', '_'], ['is1', 'is2'], [(OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, OM_TST_TYPE_MAIN)]),
-      ('2_pck', O_PCK, ['ft2'], ['_'], [(OM_PCK_FMT, 'zero')]),
-      ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', 'fte', 'is4', '_', '_'])
-   ],
-   srcs=[
-      ('s[0]', ('0', SRC(0)), 's0'),
-      ('s[1]', 'pco_true'),
-      ('s[3]', ('1', SRC(0)), 's3'),
-   ],
-   iss=[
-      ('is[0]', 's1'),
-      ('is[1]', 'ft0'),
-      ('is[2]', 'ft1'),
-      ('is[4]', 'ft2'),
-   ],
-   dests=[
-      ('w[0]', ('2_mov', DEST(0)), 'w0'),
-   ]
-)
+for compare, writes_p0 in [(O_BCMP, False), (O_BCMP_P0, True)]:
+   group_map(compare,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0_p1_p2'),
+         ('olchk', OM_OLCHK),
+         ('w1p', False),
+         ('w0p', True),
+         ('cc', OM_EXEC_CND),
+         ('end', OM_END),
+         ('atom', OM_ATOM),
+         ('rpt', OM_RPT)
+      ]),
+      enc_ops=[
+         ('0', O_MBYP, ['ft0'], [SRC(0)]),
+         ('1', O_MBYP, ['ft1'], [SRC(1)]),
+         ('2_tst', O_TST, ['ftt', DEST(1) if writes_p0 else '_'], ['is1', 'is2'], [(OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, OM_TST_TYPE_MAIN)]),
+         ('2_pck', O_PCK, ['ft2'], ['_'], [(OM_PCK_FMT, 'zero')]),
+         ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', 'fte', 'is4', '_', '_'])
+      ],
+      srcs=[
+         ('s[0]', ('0', SRC(0)), 's0'),
+         ('s[1]', 'pco_true'),
+         ('s[3]', ('1', SRC(0)), 's3'),
+      ],
+      iss=[
+         ('is[0]', 's1'),
+         ('is[1]', 'ft0'),
+         ('is[2]', 'ft1'),
+         ('is[4]', 'ft2'),
+      ],
+      dests=[
+         ('w[0]', ('2_mov', DEST(0)), 'w0'),
+      ]
+   )
+
+# Keep the BCMP's original comparison in P2. FT0/FT1 carry its operands;
+# FTE carries arbitrary unmodified arm bits, while the existing zero pack
+# provides the other arm in FT2. The predicate is never inverted.
+for zero_op, zero_true in [(O_BCMP_ZSEL_TRUE, True), (O_BCMP_ZSEL_FALSE, False)]:
+   group_map(zero_op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0_p1_p2'), ('olchk', OM_OLCHK), ('w1p', False),
+         ('w0p', True), ('cc', OM_EXEC_CND), ('end', OM_END), ('atom', OM_ATOM), ('rpt', OM_RPT)
+      ]),
+      enc_ops=[
+         ('0', O_MBYP, ['ft0'], [SRC(0)]),
+         ('1', O_MBYP, ['ft1'], [SRC(1)]),
+         ('2_tst', O_TST, ['ftt', '_'], ['is1', 'is2'], [
+            (OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, OM_TST_TYPE_MAIN)
+         ]),
+         ('2_pck', O_PCK, ['ft2'], ['_'], [(OM_PCK_FMT, 'zero')]),
+         ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', 'ft2' if zero_true else SRC(2), SRC(2) if zero_true else 'is4', '_', '_'])
+      ],
+      srcs=[
+         ('s[0]', ('0', SRC(0)), 's0'),
+         ('s[3]', ('1', SRC(0)), 's3'),
+         ('s[1]', ('2_mov', SRC(2 if zero_true else 1)), 'is4' if zero_true else 'fte')
+      ],
+      iss=[('is[0]', 's1'), ('is[1]', 'ft0'), ('is[2]', 'ft1'),
+           ('is[4]', 'fte' if zero_true else 'ft2')],
+      dests=[('w[0]', ('2_mov', DEST(0)), 'w0')]
+   )
+
+# Keep the arithmetic result in FT0, compare it with the P1 bypass, and
+# select between exact +0 bits and the untouched S4/FTE value.
+for zsel_op, scalar_op, zero_true in [
+   (O_FADD_ZSEL_TRUE, O_FADD, True), (O_FADD_ZSEL_FALSE, O_FADD, False),
+   (O_FMUL_ZSEL_TRUE, O_FMUL, True), (O_FMUL_ZSEL_FALSE, O_FMUL, False),
+   (O_FMAD_ZSEL_TRUE, O_FMAD, True), (O_FMAD_ZSEL_FALSE, O_FMAD, False),
+]:
+   n = scalar_op.num_srcs
+   group_map(zsel_op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0_p1_p2'), ('olchk', False), ('w1p', False),
+         ('w0p', True), ('cc', 'e1_zx'), ('end', False), ('atom', False), ('rpt', 1)
+      ]),
+      enc_ops=[
+         ('0', scalar_op, ['ft0'], [SRC(s) for s in range(n)]),
+         ('1', O_MBYP, ['ft1'], [SRC(n)]),
+         ('2_tst', O_TST, ['ftt', '_'], ['is1', 'is2'], [
+            (OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, 'f32')
+         ]),
+         ('2_pck', O_PCK, ['ft2'], ['_'], [(OM_PCK_FMT, 'zero')]),
+         ('2_mov', O_MOVC, [DEST(0), '_'],
+            ['ftt', 'ft2' if zero_true else SRC(n + 1), SRC(n + 1) if zero_true else 'is4', '_', '_'])
+      ],
+      srcs=[('s[' + str(s) + ']', ('0', SRC(s)), 's' + str(s)) for s in range(n)] + [
+         ('s[3]', ('1', SRC(0)), 's3'),
+         ('s[4]', ('2_mov', SRC(2 if zero_true else 1)), 'is4' if zero_true else 'fte')
+      ],
+      iss=[('is[0]', 's4'), ('is[1]', 'ft0'), ('is[2]', 'ft1'),
+           ('is[4]', 'fte' if zero_true else 'ft2')],
+      dests=[('w[0]', ('2_mov', DEST(0)), 'w0')]
+   )
+
+# Preserve the original ALU in P0, bypass the other arm in P1, and perform the
+# original unsigned zero test/MOVC in P2. S4 -> FTE leaves all P0 ALU slots free.
+for select_op, scalar_op, reverse in [
+   (O_FADD_BCSEL, O_FADD, False), (O_FADD_BCSEL_REV, O_FADD, True),
+   (O_FMUL_BCSEL, O_FMUL, False), (O_FMUL_BCSEL_REV, O_FMUL, True),
+   (O_FMAD_BCSEL, O_FMAD, False), (O_FMAD_BCSEL_REV, O_FMAD, True),
+]:
+   n = scalar_op.num_srcs
+   group_map(select_op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0_p1_p2'), ('olchk', False), ('w1p', False),
+         ('w0p', True), ('cc', 'e1_zx'), ('end', False), ('atom', False), ('rpt', 1)
+      ]),
+      enc_ops=[
+         ('0', scalar_op, ['ft0'], [SRC(s) for s in range(n)], [(OM_SAT, OM_SAT)]),
+         ('1', O_MBYP, ['ft1'], [SRC(n)]),
+         ('2_tst', O_TST, ['ftt', '_'], [SRC(n + 1), '_'], [
+            (OM_TST_OP_MAIN, 'zero'), (OM_TST_TYPE_MAIN, 'u32'), (OM_PHASE2END, True)
+         ]),
+         ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', 'ft0' if reverse else 'ft1', 'is4', '_', '_'])
+      ],
+      srcs=[('s[' + str(s) + ']', ('0', SRC(s)), 's' + str(s)) for s in range(n)] + [
+         ('s[3]', ('1', SRC(0)), 's3'),
+         ('s[4]', ('2_tst', SRC(0)), 'is1'),
+      ],
+      iss=[('is[0]', 's4'), ('is[1]', 'fte'), ('is[4]', 'ft1' if reverse else 'ft0')],
+      dests=[('w[0]', ('2_mov', DEST(0)), 'w0')]
+   )
 
 group_map(O_BCSEL,
    hdr=(I_IGRP_HDR_MAIN, [
@@ -2576,6 +2763,50 @@ group_map(O_FCEIL,
       ('w[0]', ('2_mov', DEST(0)), 'w0'),
    ]
 )
+
+# Preserve MIN/MAX operand semantics, including unordered and equal inputs.
+# On the RIGHT path the predicate is exchanged, and the true/false arms retain
+# their original values. W1 writes FT0 for both outcomes when raw is still live.
+for minmax_op, scalar_op, right, keep in [
+   (O_FADD_MINMAX_LEFT, O_FADD, False, False),
+   (O_FADD_MINMAX_LEFT_KEEP, O_FADD, False, True),
+   (O_FADD_MINMAX_RIGHT, O_FADD, True, False),
+   (O_FADD_MINMAX_RIGHT_KEEP, O_FADD, True, True),
+   (O_FMUL_MINMAX_LEFT, O_FMUL, False, False),
+   (O_FMUL_MINMAX_LEFT_KEEP, O_FMUL, False, True),
+   (O_FMUL_MINMAX_RIGHT, O_FMUL, True, False),
+   (O_FMUL_MINMAX_RIGHT_KEEP, O_FMUL, True, True),
+   (O_FMAD_MINMAX_LEFT, O_FMAD, False, False),
+   (O_FMAD_MINMAX_LEFT_KEEP, O_FMAD, False, True),
+   (O_FMAD_MINMAX_RIGHT, O_FMAD, True, False),
+   (O_FMAD_MINMAX_RIGHT_KEEP, O_FMAD, True, True),
+]:
+   n = scalar_op.num_srcs
+   group_map(minmax_op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0_p1_p2'), ('olchk', False), ('w1p', keep),
+         ('w0p', True), ('cc', 'e1_zx'), ('end', False), ('atom', False), ('rpt', 1)
+      ]),
+      enc_ops=[
+         ('0', scalar_op, ['ft0'], [SRC(s) for s in range(n)]),
+         ('1', O_MBYP, ['ft1'], [SRC(n)]),
+         ('2_tst', O_TST, ['ftt', '_'], ['is1', 'is2'], [
+            (OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, 'f32'),
+            (OM_PHASE2END, True)
+         ]),
+         ('2_mov', O_MOVC, [DEST(0), DEST(1) if keep else '_'],
+            ['ftt', 'ft1' if right else 'ft0', 'is4',
+             'ft0' if keep else '_', 'is5' if keep else '_'])
+      ],
+      srcs=[('s[' + str(s) + ']', ('0', SRC(s)), 's' + str(s)) for s in range(n)] + [
+         ('s[3]', ('1', SRC(0)), 's3')
+      ],
+      iss=[('is[1]', 'ft0'), ('is[2]', 'ft1'),
+           ('is[4]', 'ft0' if right else 'ft1')] + ([('is[5]', 'ft0')] if keep else []),
+      dests=[('w[0]', ('2_mov', DEST(0)), 'w0')] +
+            ([('w[1]', ('2_mov', DEST(1)), 'w1')] if keep else [])
+   )
+
 
 group_map(O_MIN,
    hdr=(I_IGRP_HDR_MAIN, [

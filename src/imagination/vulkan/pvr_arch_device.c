@@ -937,6 +937,12 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    simple_mtx_unlock(&device->rs_mtx);
    simple_mtx_destroy(&device->rs_mtx);
 
+   if (debug_get_bool_option("PVR_RENDER_STATE_CACHE_STATS", false))
+      fprintf(stderr, "PVR render state cache: hits=%llu misses=%llu retained=%u\n",
+              (unsigned long long)device->render_state_cache_hits,
+              (unsigned long long)device->render_state_cache_misses,
+              device->render_state_cache_count);
+
    pvr_arch_border_color_table_finish(device);
    pvr_robustness_buffer_finish(device);
    pvr_spm_finish_scratch_buffer_store(device);

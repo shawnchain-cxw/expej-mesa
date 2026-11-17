@@ -33,6 +33,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_formats.h"
 #include "pvr_hw_pass.h"
+#include "pvr_image.h"
 #include "pvr_macros.h"
 #include "pvr_pds.h"
 #include "pvr_physical_device.h"
@@ -137,6 +138,39 @@ static inline bool pvr_has_output_register_writes(
    return false;
 }
 
+/* Whether an attachment could be a TFBC image (see pvr_image_init()). */
+static bool
+pvr_attachment_may_fbc(const struct pvr_render_pass_attachment *attachment)
+{
+   return attachment->sample_count == 1 &&
+          pvr_image_format_may_fbc(attachment->vk_format);
+}
+
+/* Whether a subpass-level load op clears a colour attachment that could be a
+ * TFBC image.
+ */
+static bool
+pvr_subpass_may_need_fbc_load(const struct pvr_render_pass *pass,
+                              const struct pvr_renderpass_hwsetup_render *hw_render,
+                              uint32_t hw_subpass_idx)
+{
+   const struct pvr_renderpass_hwsetup_subpass *hw_subpass =
+      &hw_render->subpasses[hw_subpass_idx];
+   const struct pvr_render_subpass *subpass =
+      &pass->subpasses[hw_subpass->index];
+
+   for (uint32_t i = 0; i < subpass->color_count; i++) {
+      const uint32_t attachment_idx = subpass->color_attachments[i];
+
+      if (attachment_idx != VK_ATTACHMENT_UNUSED &&
+          hw_subpass->color_initops[i] == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+          pvr_attachment_may_fbc(&pass->attachments[attachment_idx]))
+         return true;
+   }
+
+   return false;
+}
+
 /* TODO: pvr_subpass_load_op_init() and pvr_render_load_op_init() are quite
  * similar. See if we can dedup them?
  */
@@ -145,7 +179,8 @@ pvr_subpass_load_op_init(struct pvr_device *device,
                          const VkAllocationCallbacks *allocator,
                          const struct pvr_render_pass *pass,
                          struct pvr_renderpass_hwsetup_render *hw_render,
-                         uint32_t hw_subpass_idx)
+                         uint32_t hw_subpass_idx,
+                         bool force_fbc_load)
 {
    const struct pvr_renderpass_hwsetup_subpass *hw_subpass =
       &hw_render->subpasses[hw_subpass_idx];
@@ -200,6 +235,10 @@ pvr_subpass_load_op_init(struct pvr_device *device,
 
       if (hw_subpass->color_initops[i] == VK_ATTACHMENT_LOAD_OP_LOAD)
          load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
+      else if (hw_subpass->color_initops[i] == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+               force_fbc_load &&
+               pvr_attachment_may_fbc(&pass->attachments[attachment_idx]))
+         load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
       else if (hw_subpass->color_initops[i] == VK_ATTACHMENT_LOAD_OP_CLEAR)
          load_op->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);
    }
@@ -220,7 +259,10 @@ pvr_subpass_load_op_init(struct pvr_device *device,
       load_op->view_count++;
    }
 
-   hw_render->subpasses[hw_subpass_idx].load_op = load_op;
+   if (force_fbc_load)
+      hw_render->subpasses[hw_subpass_idx].load_op_fbc = load_op;
+   else
+      hw_render->subpasses[hw_subpass_idx].load_op = load_op;
 
    return VK_SUCCESS;
 }
@@ -290,7 +332,8 @@ static VkResult pvr_render_load_op_init(
    const struct pvr_renderpass_hwsetup_render *hw_render,
    uint32_t hw_render_index,
    uint32_t view_index,
-   const struct pvr_per_view_attachment_first_use_info *first_use_info)
+   const struct pvr_per_view_attachment_first_use_info *first_use_info,
+   bool force_load)
 {
    load_op->clears_loads_state.depth_clear_to_reg = PVR_NO_DEPTH_CLEAR_TO_REG;
 
@@ -314,8 +357,10 @@ static VkResult pvr_render_load_op_init(
                                                            first_use_info,
                                                            view_index);
 
-      if (color_init->op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-          multiview_load_op_should_be_clear) {
+      if (force_load) {
+         load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
+      } else if (color_init->op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                 multiview_load_op_should_be_clear) {
          load_op->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);
       } else if (color_init->op == VK_ATTACHMENT_LOAD_OP_LOAD) {
          load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
@@ -364,6 +409,39 @@ pvr_render_load_op_state_destroy(struct pvr_device *device,
    vk_free2(&device->vk.alloc, pAllocator, load_op_state);
 }
 
+/* Whether a colour attachment this render does not load could be a TFBC
+ * image (see pvr_image_init()).
+ */
+static bool
+pvr_render_may_need_fbc_load(const struct pvr_render_pass *pass,
+                             const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      const struct pvr_render_pass_attachment *attachment =
+         &pass->attachments[hw_render->color_init[i].index];
+
+      if (hw_render->color_init[i].op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+          pvr_attachment_may_fbc(attachment))
+         return true;
+   }
+
+   return false;
+}
+
+/* Whether the render's load op initializes any colour attachment (render
+ * init entries can be DONT_CARE, see pvr_surface_setup_render_init()).
+ */
+static bool
+pvr_render_inits_color(const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      if (hw_render->color_init[i].op != VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+         return true;
+   }
+
+   return false;
+}
+
 static VkResult pvr_render_load_op_state_create(
    struct pvr_device *device,
    const VkAllocationCallbacks *allocator,
@@ -371,6 +449,7 @@ static VkResult pvr_render_load_op_state_create(
    const struct pvr_renderpass_hwsetup_render *hw_render,
    uint32_t hw_render_index,
    const struct pvr_per_view_attachment_first_use_info *first_use_info,
+   bool force_load,
    struct pvr_load_op_state **const load_op_state_out)
 {
    const uint32_t view_count = util_bitcount(hw_render->view_mask);
@@ -398,7 +477,8 @@ static VkResult pvr_render_load_op_state_create(
                                        hw_render,
                                        hw_render_index,
                                        view_idx,
-                                       first_use_info);
+                                       first_use_info,
+                                       force_load);
       if (result != VK_SUCCESS)
          goto err_load_op_state_destroy;
 
@@ -596,6 +676,11 @@ pvr_subpass_load_op_cleanup(struct pvr_device *device,
                              allocator,
                              hw_render->subpasses[subpass_idx].load_op);
       }
+      if (hw_render->subpasses[subpass_idx].load_op_fbc) {
+         pvr_load_op_destroy(device,
+                             allocator,
+                             hw_render->subpasses[subpass_idx].load_op_fbc);
+      }
    }
 }
 
@@ -611,7 +696,13 @@ pvr_subpass_load_op_setup(struct pvr_device *device,
       if (!pvr_is_load_op_needed(pass, hw_render, i))
          continue;
 
-      result = pvr_subpass_load_op_init(device, allocator, pass, hw_render, i);
+      result = pvr_subpass_load_op_init(device, allocator, pass, hw_render, i,
+                                        false);
+      if (result == VK_SUCCESS &&
+          pvr_device_supports_fbc(&device->pdevice->dev_info) &&
+          pvr_subpass_may_need_fbc_load(pass, hw_render, i))
+         result = pvr_subpass_load_op_init(device, allocator, pass, hw_render, i,
+                                           true);
       if (result != VK_SUCCESS) {
          /* pvr_subpass_load_op_setup() is responsible for cleaning
           * up all load_ops created in this loop for this hw_render.
@@ -642,26 +733,48 @@ static inline VkResult pvr_hw_render_load_ops_setup(
    }
 
    assert(!hw_render->load_op_state);
-
-   if (hw_render->color_init_count != 0U) {
-      struct pvr_load_op_state *load_op_state = NULL;
-
+   const bool inits_color = pvr_render_inits_color(hw_render);
+   const bool may_need_fbc_load =
+      pvr_device_supports_fbc(&device->pdevice->dev_info) &&
+      pvr_render_may_need_fbc_load(pass, hw_render);
+   if (inits_color || may_need_fbc_load) {
       result =
          pvr_render_add_missing_output_register_write(hw_render, allocator);
       if (result != VK_SUCCESS)
          return result;
+   }
 
+   if (inits_color) {
+      struct pvr_load_op_state *load_op_state = NULL;
       result = pvr_render_load_op_state_create(device,
                                                allocator,
                                                pass,
                                                hw_render,
                                                hw_render_idx,
                                                first_use_info,
+                                               false,
                                                &load_op_state);
       if (result != VK_SUCCESS)
          return result;
-
       hw_render->load_op_state = load_op_state;
+   }
+
+   if (may_need_fbc_load) {
+      result = pvr_render_load_op_state_create(device,
+                                               allocator,
+                                               pass,
+                                               hw_render,
+                                               hw_render_idx,
+                                               first_use_info,
+                                               true,
+                                               &hw_render->load_op_state_fbc);
+      if (result != VK_SUCCESS) {
+         pvr_render_load_op_state_destroy(device,
+                                          allocator,
+                                          hw_render->load_op_state);
+         hw_render->load_op_state = NULL;
+         return result;
+      }
    }
 
    result = pvr_subpass_load_op_setup(device, allocator, pass, hw_render);
@@ -672,6 +785,9 @@ static inline VkResult pvr_hw_render_load_ops_setup(
       pvr_render_load_op_state_destroy(device,
                                        allocator,
                                        hw_render->load_op_state);
+      pvr_render_load_op_state_destroy(device,
+                                       allocator,
+                                       hw_render->load_op_state_fbc);
       return result;
    }
 
@@ -696,6 +812,9 @@ pvr_render_pass_load_ops_cleanup(struct pvr_device *device,
       pvr_render_load_op_state_destroy(device,
                                        allocator,
                                        hw_render->load_op_state);
+      pvr_render_load_op_state_destroy(device,
+                                       allocator,
+                                       hw_render->load_op_state_fbc);
    }
 }
 

@@ -110,6 +110,9 @@ struct wsi_device {
    /* Create headless swapchains. */
    bool force_headless_swapchain;
 
+   /* Real headless surfaces can keep their images in private GPU memory. */
+   bool headless_private_images;
+
    bool force_swapchain_to_currentExtent;
 
    bool disable_unordered_submits;

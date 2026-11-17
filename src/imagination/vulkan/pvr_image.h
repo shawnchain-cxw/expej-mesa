@@ -24,6 +24,10 @@
 #define PVR_MAX_PLANE_COUNT 3
 
 struct pvr_device;
+struct pvr_device_info;
+
+bool pvr_device_has_fbc(const struct pvr_device_info *dev_info);
+bool pvr_device_supports_fbc(const struct pvr_device_info *dev_info);
 
 struct pvr_mip_level {
    /* Offset of the mip level in bytes */
@@ -60,6 +64,14 @@ struct pvr_image {
    pvr_dev_addr_t dev_addr;
 
    enum pvr_memlayout memlayout;
+
+   /* Lossless TFBC frame buffer compression (direct addressing, 8x8). The
+    * hardware keeps an 8-byte header per 8x8 block just below the data
+    * address, growing down, so the first fbc_header_size bytes of the image
+    * hold headers and dev_addr points past them.
+    */
+   bool fbc;
+   VkDeviceSize fbc_header_size;
 
    VkDeviceSize alignment;
    VkDeviceSize total_size;
@@ -129,6 +141,15 @@ pvr_plane_from_aspect_const(const struct pvr_image *image,
    default:
       UNREACHABLE("invalid image aspect");
    }
+}
+
+/* Formats that may be TFBC compressed (see pvr_image_init()). */
+static inline bool pvr_image_format_may_fbc(VkFormat format)
+{
+   return format == VK_FORMAT_R8G8B8A8_UNORM ||
+          format == VK_FORMAT_R8G8B8A8_SRGB ||
+          format == VK_FORMAT_B8G8R8A8_UNORM ||
+          format == VK_FORMAT_B8G8R8A8_SRGB;
 }
 
 struct pvr_image_view {

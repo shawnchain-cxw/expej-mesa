@@ -30,6 +30,7 @@
 
 #include "drm-uapi/drm_fourcc.h"
 #include "pvr_buffer.h"
+#include "pvr_debug.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
 #include "pvr_entrypoints.h"
@@ -41,6 +42,7 @@
 #include "util/u_math.h"
 #include "vk_format.h"
 #include "vk_image.h"
+#include "vk_internal_exts.h"
 #include "vk_log.h"
 #include "vk_object.h"
 #include "vk_util.h"
@@ -298,6 +300,42 @@ void pvr_DestroyImage(VkDevice _device,
    vk_image_destroy(&device->vk, pAllocator, &image->vk);
 }
 
+/* Whether all the formats the image may be viewed with (it may only be viewed
+ * with its own format unless it is mutable) differ from its format at most in
+ * being sRGB, which TFBC data does not depend on.
+ */
+static bool pvr_image_view_formats_may_fbc(const VkImageCreateInfo *pCreateInfo)
+{
+   if (!(pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
+      return true;
+
+   const VkImageFormatListCreateInfo *format_list =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   if (!format_list || !format_list->viewFormatCount)
+      return false;
+
+   const enum pipe_format format =
+      util_format_linear(vk_format_to_pipe_format(pCreateInfo->format));
+   for (uint32_t i = 0; i < format_list->viewFormatCount; i++) {
+      const VkFormat view_format = format_list->pViewFormats[i];
+      if (util_format_linear(vk_format_to_pipe_format(view_format)) != format)
+         return false;
+   }
+
+   return true;
+}
+
+bool pvr_device_has_fbc(const struct pvr_device_info *dev_info)
+{
+   return PVR_HAS_FEATURE(dev_info, tpu_image_state_v2) &&
+          PVR_GET_FEATURE_VALUE(dev_info, fbcdc_algorithm, 0) == 50;
+}
+
+bool pvr_device_supports_fbc(const struct pvr_device_info *dev_info)
+{
+   return !PVR_IS_DEBUG_SET(NO_FBC) && pvr_device_has_fbc(dev_info);
+}
+
 void pvr_image_init(struct pvr_device *device,
                     const VkImageCreateInfo *pCreateInfo,
                     struct pvr_image *image)
@@ -320,6 +358,46 @@ void pvr_image_init(struct pvr_device *device,
    pvr_image_init_memlayout(image);
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    pvr_image_setup_mip_levels(image);
+
+   /* Lossless TFBC for plain colour targets: the PBE compresses 8x8 blocks in
+    * place and the TPU decompresses them. Writers other than the PBE (host
+    * copies, storage, ...) can't keep the headers in step, hence the usage
+    * limit; transfers write through the PBE.
+    */
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   const VkImageUsageFlags fbc_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                                       VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   VkImageCreateFlags fbc_flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   const struct wsi_image_create_info *wsi =
+      vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+
+   /* Swapchain aliases inherit the same create info and backing memory. */
+   if (wsi && wsi->headless_private)
+      fbc_flags |= VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+
+   image->fbc = pvr_device_supports_fbc(dev_info) &&
+                image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
+                /* Whole 8x8 blocks: each takes a full slot in place. */
+                image->planes[0].physical_extent.width >= 8 &&
+                image->planes[0].physical_extent.height >= 8 &&
+                image->vk.image_type == VK_IMAGE_TYPE_2D &&
+                image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+                image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
+                image->plane_count == 1 &&
+                !(pCreateInfo->flags & ~fbc_flags) &&
+                pvr_image_view_formats_may_fbc(pCreateInfo) &&
+                !image->vk.external_handle_types &&
+                (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+                !(pCreateInfo->usage & ~fbc_usage) &&
+                pvr_image_format_may_fbc(image->vk.format);
+   if (image->fbc) {
+      /* 8 header bytes per 256-byte block of 32bpp data. */
+      image->fbc_header_size = align64(image->total_size / 32, image->alignment);
+      image->total_size += image->fbc_header_size;
+   }
 }
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
@@ -396,6 +474,9 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                                image->alignment,
                                &image->vma,
                                &image->dev_addr);
+      if (result == VK_SUCCESS && image->fbc)
+         image->dev_addr =
+            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->fbc_header_size);
       if (result != VK_SUCCESS) {
          while (i--) {
             VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);

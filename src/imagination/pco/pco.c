@@ -23,14 +23,45 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <inttypes.h>
+
+struct pco_internal_cache_entry {
+   struct list_head link;
+   uint8_t key[32];
+   pco_data data;
+   unsigned binary_size;
+   uint8_t binary[];
+};
+
+static uint32_t pco_internal_cache_hash(const void *key)
+{
+   return _mesa_hash_data(key, 32);
+}
+
+static bool pco_internal_cache_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, 32) == 0;
+}
+
+static void pco_internal_cache_entry_free(struct hash_entry *entry)
+{
+   free(entry->data);
+}
 
 /**
  * \brief PCO compiler context destructor.
  *
  * \param[in,out] ptr PCO compiler context pointer.
  */
-static void pco_ctx_destructor(UNUSED void *ptr)
+static void pco_ctx_destructor(void *ptr)
 {
+   pco_ctx *ctx = ptr;
+   if (debug_get_bool_option("PCO_INTERNAL_CACHE_STATS", false))
+      fprintf(stderr, "PCO internal cache: hits=%" PRIu64 " misses=%" PRIu64 "\n",
+              ctx->internal_cache_hits, ctx->internal_cache_misses);
+   if (ctx->internal_cache)
+      _mesa_hash_table_destroy(ctx->internal_cache, pco_internal_cache_entry_free);
+   simple_mtx_destroy(&ctx->internal_cache_mutex);
    glsl_type_singleton_decref();
 }
 
@@ -44,8 +75,16 @@ static void pco_ctx_destructor(UNUSED void *ptr)
 pco_ctx *pco_ctx_create(const struct pvr_device_info *dev_info, void *mem_ctx)
 {
    pco_ctx *ctx = rzalloc_size(mem_ctx, sizeof(*ctx));
+   if (!ctx)
+      return NULL;
 
    ctx->dev_info = dev_info;
+   simple_mtx_init(&ctx->internal_cache_mutex, mtx_plain);
+   list_inithead(&ctx->internal_cache_lru);
+   if (debug_get_bool_option("PCO_INTERNAL_CACHE", true))
+      ctx->internal_cache = _mesa_hash_table_create(NULL,
+                                                   pco_internal_cache_hash,
+                                                   pco_internal_cache_equal);
 
    pco_debug_init();
 
@@ -76,7 +115,12 @@ void pco_ctx_setup_usclib(pco_ctx *ctx, const void *data, unsigned size)
 void pco_ctx_update_dev_info(pco_ctx *ctx,
                              const struct pvr_device_info *dev_info)
 {
+   simple_mtx_lock(&ctx->internal_cache_mutex);
+   if (ctx->internal_cache)
+      _mesa_hash_table_clear(ctx->internal_cache, pco_internal_cache_entry_free);
+   list_inithead(&ctx->internal_cache_lru);
    ctx->dev_info = dev_info;
+   simple_mtx_unlock(&ctx->internal_cache_mutex);
 }
 
 /**
@@ -89,6 +133,8 @@ void pco_ctx_update_dev_info(pco_ctx *ctx,
 pco_shader *pco_shader_create(pco_ctx *ctx, nir_shader *nir, void *mem_ctx)
 {
    pco_shader *shader = rzalloc_size(mem_ctx, sizeof(*shader));
+   if (!shader)
+      return NULL;
 
    shader->ctx = ctx;
    shader->nir = nir;
@@ -99,6 +145,90 @@ pco_shader *pco_shader_create(pco_ctx *ctx, nir_shader *nir, void *mem_ctx)
    list_inithead(&shader->funcs);
 
    return shader;
+}
+
+bool pco_internal_shader_cache_enabled(pco_ctx *ctx)
+{
+   return ctx->internal_cache != NULL;
+}
+
+pco_shader *pco_internal_shader_cache_get(pco_ctx *ctx,
+                                          const uint8_t key[32],
+                                          nir_shader *nir)
+{
+   pco_shader *shader = NULL;
+   if (!ctx->internal_cache)
+      return NULL;
+
+   simple_mtx_lock(&ctx->internal_cache_mutex);
+   struct hash_entry *entry = _mesa_hash_table_search(ctx->internal_cache, key);
+   if (entry) {
+      struct pco_internal_cache_entry *cached = entry->data;
+      shader = pco_shader_create(ctx, nir, NULL);
+      if (shader) {
+         shader->data = cached->data;
+         shader->is_grouped = true;
+         util_dynarray_init(&shader->binary, shader);
+         void *binary = util_dynarray_resize_bytes(&shader->binary,
+                                                    cached->binary_size, 1);
+         if (binary) {
+            memcpy(binary, cached->binary, cached->binary_size);
+            ralloc_steal(shader, nir);
+            list_del(&cached->link);
+            list_addtail(&cached->link, &ctx->internal_cache_lru);
+            ctx->internal_cache_hits++;
+         } else {
+            ralloc_free(shader);
+            shader = NULL;
+         }
+      }
+   }
+   if (!shader)
+      ctx->internal_cache_misses++;
+   simple_mtx_unlock(&ctx->internal_cache_mutex);
+   return shader;
+}
+
+void pco_internal_shader_cache_put(pco_ctx *ctx,
+                                    const uint8_t key[32],
+                                    const pco_shader *shader)
+{
+   /* Bound memory use even if an application generates many unique variants. */
+   if (!ctx->internal_cache || !shader->binary.size ||
+       shader->binary.size > 64 * 1024)
+      return;
+   for (unsigned i = 0; i < ARRAY_SIZE(shader->data.common.desc_sets); i++)
+      if (shader->data.common.desc_sets[i].bindings)
+         return;
+
+   struct pco_internal_cache_entry *cached =
+      malloc(sizeof(*cached) + shader->binary.size);
+   if (!cached)
+      return;
+   memcpy(cached->key, key, 32);
+   cached->data = shader->data;
+   cached->binary_size = shader->binary.size;
+   memcpy(cached->binary, shader->binary.data, shader->binary.size);
+
+   simple_mtx_lock(&ctx->internal_cache_mutex);
+   if (_mesa_hash_table_search(ctx->internal_cache, key)) {
+      free(cached);
+      simple_mtx_unlock(&ctx->internal_cache_mutex);
+      return;
+   }
+   if (ctx->internal_cache->entries >= 256) {
+      struct pco_internal_cache_entry *old =
+         list_first_entry(&ctx->internal_cache_lru,
+                           struct pco_internal_cache_entry, link);
+      list_del(&old->link);
+      _mesa_hash_table_remove_key(ctx->internal_cache, old->key);
+      free(old);
+   }
+   if (_mesa_hash_table_insert(ctx->internal_cache, cached->key, cached))
+      list_addtail(&cached->link, &ctx->internal_cache_lru);
+   else
+      free(cached);
+   simple_mtx_unlock(&ctx->internal_cache_mutex);
 }
 
 /**

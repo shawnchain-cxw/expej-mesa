@@ -53,6 +53,17 @@ pco_data *pco_shader_data(pco_shader *shader);
 unsigned pco_shader_binary_size(pco_shader *shader);
 const void *pco_shader_binary_data(pco_shader *shader);
 
+/* These return binary/data-only shaders for the driver's internal generators.
+ * They must not be passed back to compiler IR passes or IR statistics helpers.
+ */
+bool pco_internal_shader_cache_enabled(pco_ctx *ctx);
+pco_shader *pco_internal_shader_cache_get(pco_ctx *ctx,
+                                          const uint8_t key[32],
+                                          nir_shader *nir);
+void pco_internal_shader_cache_put(pco_ctx *ctx,
+                                    const uint8_t key[32],
+                                    const pco_shader *shader);
+
 void pco_validate_shader(pco_shader *shader, const char *when);
 
 void pco_print_shader_stats(pco_shader *shader, FILE *fp);

@@ -39,6 +39,9 @@ struct wsi_image_create_info {
 
     /* if true, the image is a blit source */
     bool blit_src;
+
+    /* The headless swapchain owns the memory and has no external consumer. */
+    bool headless_private;
 };
 
 struct wsi_memory_allocate_info {

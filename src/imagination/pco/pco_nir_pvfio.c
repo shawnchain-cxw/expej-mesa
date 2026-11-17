@@ -559,7 +559,13 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
       has_depth_feedback = true;
    }
 
-   if (!state->has_sample_check) {
+   /* Hardware coverage already masks uncovered samples. A full API mask adds
+    * no further restriction; explicit shader sample-mask writes still take
+    * the lower_pfo path above. Unknown/dynamic masks retain the runtime check.
+    */
+   bool full_static_mask = state->fs->static_state.sample_mask_known &&
+                           state->fs->static_state.sample_mask == UINT16_MAX;
+   if (!state->has_sample_check && !full_static_mask) {
       b->cursor = nir_after_instr(&state->last_discard_store->instr);
 
       nir_def *smp_msk = nir_ishl(b, nir_imm_int(b, 1), nir_load_sample_id(b));
@@ -587,14 +593,21 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
 
    nir_def *undef = nir_undef(b, 1, 32);
 
+   state->fs->uses.discard = state->has_discards;
+   state->fs->uses.depth_feedback = has_depth_feedback;
+
+   /* An opaque pass with neither a sample discard nor shader depth output
+    * does not expect USC feedback. In particular, do not emit ALPHAF after
+    * specializing away the API sample-mask/alpha-to-coverage checks.
+    */
+   if (!state->has_discards && !has_depth_feedback)
+      return false;
+
    nir_isp_feedback_pco(
       b,
       state->has_discards ? nir_i2b(b, nir_load_reg(b, state->discard_cond_reg))
                           : undef,
       has_depth_feedback ? state->depth_feedback_src : undef);
-
-   state->fs->uses.discard = state->has_discards;
-   state->fs->uses.depth_feedback = has_depth_feedback;
 
    return true;
 }
@@ -702,18 +715,24 @@ static bool lower_demote_samples(nir_builder *b,
    return true;
 }
 
-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader)
+bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, pco_fs_data *fs)
 {
    if (shader->info.internal)
+      return false;
+
+   if (fs->static_state.alpha_to_coverage_known && !fs->uses.alpha_to_coverage)
       return false;
 
    nir_builder b = nir_builder_create(nir_shader_get_entrypoint(shader));
    b.cursor =
       nir_before_block(nir_start_block(nir_shader_get_entrypoint(shader)));
-   nir_def *a2c_enabled = nir_ine_imm(
-      &b,
-      nir_ubitfield_extract_imm(&b, nir_load_fs_meta_pco(&b), 25, 1),
-      0);
+   nir_def *a2c_enabled = fs->static_state.alpha_to_coverage_known
+                            ? nir_imm_true(&b)
+                            : nir_ine_imm(
+                                 &b,
+                                 nir_ubitfield_extract_imm(
+                                    &b, nir_load_fs_meta_pco(&b), 25, 1),
+                                 0);
 
    nir_lower_alpha_to_coverage(shader, true, a2c_enabled);
 
@@ -726,8 +745,13 @@ bool pco_nir_lower_alpha_to_coverage(nir_shader *shader)
 }
 
 static nir_def *
-lower_alpha_to_one(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
+lower_alpha_to_one(nir_builder *b, nir_instr *instr, void *cb_data)
 {
+   const struct pfo_state *state = cb_data;
+   const pco_fs_data *fs = state->fs;
+   if (fs->static_state.alpha_to_one_known && !fs->static_state.alpha_to_one)
+      return NULL;
+
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
 
    nir_src *input_src = &intr->src[0];
@@ -742,8 +766,9 @@ lower_alpha_to_one(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
    b->cursor = nir_before_instr(&intr->instr);
 
    /* TODO: define or other way of representing bit 0 of metadata... */
-   nir_def *alpha_to_one_enabled =
-      nir_ine_imm(b,
+   nir_def *alpha_to_one_enabled = fs->static_state.alpha_to_one_known
+      ? nir_imm_true(b)
+      : nir_ine_imm(b,
                   nir_ubitfield_extract_imm(b, nir_load_fs_meta_pco(b), 0, 1),
                   0);
 
@@ -768,12 +793,15 @@ static bool is_load_sample_mask(const nir_instr *instr,
 }
 
 static nir_def *
-lower_load_sample_mask(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
+lower_load_sample_mask(nir_builder *b, nir_instr *instr, void *cb_data)
 {
+   const pco_fs_data *fs = cb_data;
    b->cursor = nir_before_instr(instr);
 
-   nir_def *smp_msk =
-      nir_ubitfield_extract_imm(b, nir_load_fs_meta_pco(b), 9, 16);
+   nir_def *smp_msk = fs->static_state.sample_mask_known
+                        ? nir_imm_int(b, fs->static_state.sample_mask)
+                        : nir_ubitfield_extract_imm(
+                             b, nir_load_fs_meta_pco(b), 9, 16);
 
    smp_msk = nir_iand(b, smp_msk, nir_load_savmsk_vm_pco(b));
 
@@ -874,7 +902,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    progress |= nir_shader_lower_instructions(shader,
                                              is_load_sample_mask,
                                              lower_load_sample_mask,
-                                             NULL);
+                                             fs);
 
    util_dynarray_fini(&state.stores);
    util_dynarray_fini(&state.loads);

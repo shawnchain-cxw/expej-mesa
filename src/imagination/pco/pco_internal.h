@@ -27,6 +27,7 @@
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
+#include "util/simple_mtx.h"
 
 #include <assert.h>
 #include <stdbool.h>
@@ -45,6 +46,12 @@ typedef struct _pco_ctx {
 
    /** USC library. */
    const nir_shader *usclib;
+
+   simple_mtx_t internal_cache_mutex;
+   struct hash_table *internal_cache;
+   struct list_head internal_cache_lru;
+   uint64_t internal_cache_hits;
+   uint64_t internal_cache_misses;
 } pco_ctx;
 
 void pco_setup_spirv_options(const struct pvr_device_info *dev_info,
@@ -244,6 +251,8 @@ typedef struct _pco_instr {
    unsigned num_dests;
    pco_ref *dest;
    unsigned num_srcs;
+   /* Compiler-only permission for an ordinary SMP; never encoded directly. */
+   bool omit_sample_alpha;
    pco_ref *src;
 
    union {
@@ -1768,7 +1777,8 @@ typedef union PACKED _pco_smp_flags {
       bool array : 1;
       bool integer : 1;
       bool wrt : 1;
-      unsigned pad : 2;
+      bool omit_alpha : 1;
+      unsigned pad : 1;
    };
 
    uint16_t _;
@@ -1794,7 +1804,7 @@ bool pco_nir_link_multiview(nir_shader *producer,
                             pco_data *consumer_data);
 bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
+bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, pco_fs_data *fs);
 bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
 bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data);
 bool pco_nir_lower_clip_cull_vars(nir_shader *shader);
@@ -2914,6 +2924,40 @@ pco_refs_are_equal(pco_ref ref0, pco_ref ref1, bool ignore_dtype)
       return false;
 
    return true;
+}
+
+/**
+ * \brief Checks whether two register references overlap.
+ *
+ * \param[in] ref0 First register reference.
+ * \param[in] ref1 Second register reference.
+ * \return True if register references overlap.
+ */
+static inline bool pco_refs_are_overlapping_regs(pco_ref ref0, pco_ref ref1)
+{
+   assert(pco_ref_is_reg(ref0) || pco_ref_is_idx_reg(ref0));
+   assert(pco_ref_is_reg(ref1) || pco_ref_is_idx_reg(ref1));
+
+   if (pco_ref_get_reg_class(ref0) != pco_ref_get_reg_class(ref1))
+      return false;
+
+   unsigned ref0_start = pco_ref_get_reg_index(ref0);
+   unsigned ref0_end =
+      pco_ref_get_reg_index(ref0) + pco_ref_get_chans(ref0) - 1;
+   /**
+    * Index register accesses have a known minimum index but an unbounded
+    * maximum possible index.
+    */
+   if (pco_ref_is_idx_reg(ref0))
+      ref0_end = ~0;
+
+   unsigned ref1_start = pco_ref_get_reg_index(ref1);
+   unsigned ref1_end =
+      pco_ref_get_reg_index(ref1) + pco_ref_get_chans(ref1) - 1;
+   if (pco_ref_is_idx_reg(ref1))
+      ref1_end = ~0;
+
+   return ref0_start <= ref1_end && ref1_start <= ref0_end;
 }
 
 /**

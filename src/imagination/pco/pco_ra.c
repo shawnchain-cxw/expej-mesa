@@ -799,8 +799,35 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
 
       pco_foreach_instr_dest_ssa (pdest, instr) {
+         struct vec_override *dest_override =
+            _mesa_hash_table_u64_search(overrides, pdest->val);
+         unsigned dest_node =
+            dest_override ? dest_override->ref.val : pdest->val;
+
          pco_foreach_instr_src_ssa (psrc, instr) {
-            ra_add_node_interference(ra_graph, pdest->val, psrc->val);
+            struct vec_override *src_override =
+               _mesa_hash_table_u64_search(overrides, psrc->val);
+            unsigned src_node =
+               src_override ? src_override->ref.val : psrc->val;
+
+            /* COMP and coalesced VEC references share their backing node's
+             * allocation. An edge on their unused SSA nodes cannot prevent
+             * an early repeated write from clobbering a later source read.
+             */
+            if (dest_node != src_node) {
+               ra_add_node_interference(ra_graph, dest_node, src_node);
+            } else {
+               /* A single backing vector can contain both ranges only when
+                * they occupy disjoint components; self-edges cannot fix an
+                * invalid coalescing decision.
+                */
+               ASSERTED unsigned dest_offset =
+                  dest_override ? dest_override->offset : 0;
+               ASSERTED unsigned src_offset =
+                  src_override ? src_override->offset : 0;
+               assert(dest_offset + pco_ref_get_chans(*pdest) <= src_offset ||
+                      src_offset + pco_ref_get_chans(*psrc) <= dest_offset);
+            }
          }
       }
    }

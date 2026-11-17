@@ -19,6 +19,7 @@
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+#include "util/u_debug.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -317,6 +318,13 @@ static inline pco_instr *build_itr(pco_builder *b,
       instr->src[3] = itr_count;
 
    pco_instr_set_itr_mode(instr, itr_mode);
+
+   /* Enhanced DITR/DITRP have an instruction-local data wait. Keep the
+    * non-enhanced FITR/FITRP path unchanged: they have no scheduling field.
+    * The destination-reuse pre-fence is still handled after register allocation.
+    */
+   if (d && debug_get_bool_option("PCO_DITR_INLINE_WDF", true))
+      pco_instr_set_sched(instr, PCO_SCHED_WDF);
 
    pco_builder_insert_instr(b, instr);
 
@@ -1131,6 +1139,32 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    unsigned sh_index =
       fetch_resource_base_reg_packed(common, packed_desc, elem, NULL, NULL);
 
+   if (intr->intrinsic == nir_intrinsic_load_ubo && bits == 32 &&
+       chans <= NIR_MAX_VEC_COMPONENTS && nir_src_is_const(intr->src[1]) &&
+       !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
+       !(nir_src_as_uint(intr->src[1]) % sizeof(uint32_t))) {
+      unsigned desc_set;
+      unsigned binding;
+      pco_unpack_desc(packed_desc, &desc_set, &binding);
+      unsigned dword = nir_src_as_uint(intr->src[1]) / sizeof(uint32_t);
+      for (unsigned u = 0; u < common->num_ubo_preloads; ++u) {
+         const pco_ubo_preload *preload = &common->ubo_preloads[u];
+         if (preload->desc_set != desc_set || preload->binding != binding ||
+             preload->elem != elem || dword < preload->offset ||
+             dword + chans > preload->offset + preload->count)
+            continue;
+
+         /* Scalar sources let normal COMP/copy propagation use shareds
+          * directly, and avoid illegal rpt16 moves for vectorized matrices.
+          */
+         pco_ref comps[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned c = 0; c < chans; ++c)
+            comps[c] = pco_ref_hwreg(preload->start + dword - preload->offset + c,
+                                      PCO_REG_CLASS_SHARED);
+         return pco_vec(&tctx->b, dest, chans, comps);
+      }
+   }
+
    pco_ref base_addr[2];
    pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
 
@@ -1747,6 +1781,15 @@ static pco_instr *lower_smp(trans_ctx *tctx,
                             .array = smp_flags.array,
                             .integer = smp_flags.integer,
                             .wrt = smp_flags.wrt);
+
+   /* The early proof only grants permission. Check the final NIR users too,
+    * since later lowering can make a previously unread component live.
+    */
+   if (smp_flags.omit_alpha && intr->intrinsic == nir_intrinsic_smp_pco &&
+       intr->def.num_components == 4 && intr->def.bit_size == 32 && chans == 4) {
+      nir_component_mask_t read = nir_def_components_read(&intr->def);
+      smp->omit_sample_alpha = read && !(read & BITFIELD_BIT(3));
+   }
 
    return smp;
 }

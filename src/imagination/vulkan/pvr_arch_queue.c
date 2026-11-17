@@ -921,7 +921,7 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
                                           struct vk_sync_signal *signals,
                                           uint32_t signal_count)
 {
-   struct vk_sync_wait signal_waits[PVR_JOB_TYPE_MAX];
+   struct vk_sync_wait signal_waits[PVR_JOB_TYPE_MAX * 2];
    struct pvr_device *device = queue->device;
    VkResult result;
 
@@ -932,6 +932,13 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
       uint32_t wait_count = 0;
 
       for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
+         /* A wait with no following job still precedes this signal. */
+         if (queue->next_job_wait_sync[i]) {
+            signal_waits[wait_count++] = (struct vk_sync_wait){
+               .sync = queue->next_job_wait_sync[i],
+               .stage_mask = ~(VkPipelineStageFlags2)0,
+            };
+         }
          /* Exception for query jobs since that's something internal,
           * so the user provided syncs won't ever have it as a source stage.
           */
@@ -966,7 +973,7 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
    struct pvr_device *device = queue->device;
    VkResult result;
 
-   STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count);
+   STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count + 1);
    if (!stage_waits)
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -990,16 +997,26 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
       if (!stage_wait_count)
          continue;
 
+      struct vk_sync *previous_wait = queue->next_job_wait_sync[i];
+      if (previous_wait) {
+         stage_waits[stage_wait_count++] = (struct vk_sync_wait){
+            .sync = previous_wait,
+            .stage_mask = ~(VkPipelineStageFlags2)0,
+         };
+      }
+
+      struct vk_sync *new_wait;
+
       result = vk_sync_create(&device->vk,
                               &device->pdevice->ws->syncobj_type,
                               0U,
                               0UL,
-                              &queue->next_job_wait_sync[i]);
+                              &new_wait);
       if (result != VK_SUCCESS)
          goto err_free_waits;
 
       next_job_wait_signal_sync = (struct vk_sync_signal){
-         .sync = queue->next_job_wait_sync[i],
+         .sync = new_wait,
          .stage_mask = ~(VkPipelineStageFlags2)0,
          .signal_value = 0,
       };
@@ -1008,8 +1025,13 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
                                                 stage_waits,
                                                 stage_wait_count,
                                                 &next_job_wait_signal_sync);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         vk_sync_destroy(&device->vk, new_wait);
          goto err_free_waits;
+      }
+      if (previous_wait)
+         vk_sync_destroy(&device->vk, previous_wait);
+      queue->next_job_wait_sync[i] = new_wait;
    }
 
    STACK_ARRAY_FINISH(stage_waits);
@@ -1029,9 +1051,14 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
    struct pvr_device *device = driver_queue->device;
    VkResult result;
 
-   result = pvr_clear_last_submits_syncs(driver_queue);
-   if (result != VK_SUCCESS)
-      return result;
+   /* Keep the queue's dependencies across submissions. Kernel jobs retain
+    * their fence references, so releasing a userspace syncobj after chaining
+    * it does not require waiting for GPU completion on the CPU. */
+   if (!debug_get_bool_option("PVR_ASYNC_SUBMIT", true)) {
+      result = pvr_clear_last_submits_syncs(driver_queue);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    if (submit->wait_count) {
       result = pvr_process_queue_waits(driver_queue,

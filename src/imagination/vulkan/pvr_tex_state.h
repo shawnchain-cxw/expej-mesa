@@ -46,6 +46,9 @@
  */
 #define PVR_TEXFLAGS_BUFFER BITFIELD_BIT(2U)
 
+/* Texture is lossless TFBC compressed (direct addressing, 8x8). */
+#define PVR_TEXFLAGS_FBC BITFIELD_BIT(3U)
+
 /** Parameters for #pvr_pack_tex_state(). */
 struct pvr_texture_state_info {
    VkFormat format;

@@ -15,7 +15,10 @@
 #include "pco.h"
 #include "pco_internal.h"
 #include "pvr_limits.h"
+#include "util/u_debug.h"
 
+#include <fenv.h>
+#include <math.h>
 #include <stdio.h>
 
 /** SPIR-V to NIR options. */
@@ -783,6 +786,100 @@ static bool robustness_filter(const nir_intrinsic_instr *intr,
    return false;
 }
 
+/* Keep load grouping within a single read-only fragment block. In particular,
+ * do this before Vulkan texture derefs become backend array-index sources, so
+ * nir_opt_group_loads can identify the actual resource. Resource writes,
+ * control flow and non-ordinary sample modes retain their existing order.
+ * The post-RA sample scheduler still proves every physical dependency and
+ * retains both waits, with at most one request on each DRC.
+ */
+static bool can_group_sample_loads(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT || nir->info.internal)
+      return false;
+
+   unsigned functions = 0;
+   nir_foreach_function_impl (impl, nir) {
+      if (++functions != 1 || !impl->function->is_entrypoint)
+         return false;
+   }
+   if (functions != 1)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   unsigned blocks = 0, samples = 0;
+   nir_foreach_block (block, impl) {
+      if (++blocks != 1)
+         return false;
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_tex) {
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->op != nir_texop_tex ||
+                tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
+                tex->is_sparse || tex->is_shadow || tex->texture_non_uniform ||
+                tex->sampler_non_uniform || tex->coord_components != 2 ||
+                tex->def.bit_size != 32 ||
+                nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+               return false;
+            for (unsigned s = 0; s < tex->num_srcs; ++s) {
+               switch (tex->src[s].src_type) {
+               case nir_tex_src_coord:
+               case nir_tex_src_texture_deref:
+               case nir_tex_src_sampler_deref:
+               case nir_tex_src_texture_handle:
+               case nir_tex_src_sampler_handle:
+                  break;
+               default:
+                  return false;
+               }
+            }
+            ++samples;
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_store_output:
+               continue;
+            case nir_intrinsic_store_deref:
+               if (!nir_deref_mode_is(nir_src_as_deref(intr->src[0]),
+                                      nir_var_shader_out))
+                  return false;
+               continue;
+            case nir_intrinsic_load_deref:
+               if (!nir_deref_mode_is_one_of(nir_src_as_deref(intr->src[0]),
+                                             nir_var_shader_in | nir_var_uniform))
+                  return false;
+               break;
+            case nir_intrinsic_load_ubo:
+            case nir_intrinsic_load_ubo_vec4:
+            case nir_intrinsic_load_push_constant:
+            case nir_intrinsic_load_uniform:
+            case nir_intrinsic_load_input:
+            case nir_intrinsic_load_interpolated_input:
+            case nir_intrinsic_load_barycentric_pixel:
+            case nir_intrinsic_load_barycentric_centroid:
+            case nir_intrinsic_load_barycentric_sample:
+            case nir_intrinsic_load_barycentric_at_sample:
+            case nir_intrinsic_load_barycentric_at_offset:
+            case nir_intrinsic_vulkan_resource_index:
+            case nir_intrinsic_vulkan_resource_reindex:
+            case nir_intrinsic_load_vulkan_descriptor:
+               break;
+            default:
+               return false;
+            }
+            if (!nir_intrinsic_can_reorder(intr))
+               return false;
+         } else if (instr->type != nir_instr_type_alu &&
+                    instr->type != nir_instr_type_load_const &&
+                    instr->type != nir_instr_type_deref &&
+                    instr->type != nir_instr_type_undef) {
+            return false;
+         }
+      }
+   }
+   return samples >= 2;
+}
+
 /**
  * \brief Lowers a NIR shader.
  *
@@ -860,6 +957,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                pco_nir_lower_null_descriptor_all);
    }
 
+   if (can_group_sample_loads(nir))
+      NIR_PASS(_, nir, nir_opt_group_loads, nir_group_same_resource_only, 8);
+
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
    NIR_PASS(_, nir, pco_nir_lower_io);
 
@@ -904,7 +1004,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+      NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage, &data->fs);
 
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
 
@@ -1061,6 +1161,209 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
 
    return true;
 }
+/** Select small, statically addressed UBO ranges for PDS preloading.
+ *
+ * Only unconditional entry-block reads establish the range. A conditional
+ * out-of-range read need not execute, so using it to extend a speculative DMA
+ * could invalidate otherwise legal reads of a smaller descriptor. This first
+ * implementation leaves robust, volatile/coherent, dynamic descriptor,
+ * compute, barrier-using and memory-writing shaders on the existing load path.
+ * Fragment discard/demote/terminate also retains the original loads.
+ */
+static void gather_ubo_preloads(nir_shader *nir, pco_common_data *common)
+{
+   common->num_ubo_preloads = 0;
+   if (!debug_get_bool_option("PVR_UBO_PRELOAD", true) || nir->info.internal ||
+       (nir->info.stage != MESA_SHADER_VERTEX &&
+        nir->info.stage != MESA_SHADER_FRAGMENT) || nir->info.writes_memory ||
+       common->uses.barriers || common->robust_buffer_access ||
+       common->null_descriptor)
+      return;
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       (!debug_get_bool_option("PVR_FS_UBO_PRELOAD", true) ||
+        nir->info.fs.uses_discard))
+      return;
+
+   /* The sticky uses.barriers bit above also rejects barriers already removed
+    * by pco_nir_lower_barriers. Keep this scan for any remaining barriers.
+    */
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier)
+            return;
+      }
+   }
+
+   struct {
+      uint32_t packed_desc;
+      uint32_t elem;
+      uint32_t lo;
+      uint32_t hi;
+   } ubos[16];
+   unsigned num_ubos = 0;
+
+   nir_foreach_instr (instr, nir_start_block(impl)) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_ubo ||
+          intr->def.bit_size != 32 || !nir_src_is_const(intr->src[0]) ||
+          !nir_src_is_const(intr->src[1]) ||
+          (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)) ||
+          nir_src_as_uint(intr->src[1]) % sizeof(uint32_t))
+         continue;
+
+      uint32_t packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
+      uint32_t elem = nir_src_comp_as_uint(intr->src[0], 1);
+      unsigned desc_set;
+      unsigned binding;
+      pco_unpack_desc(packed_desc, &desc_set, &binding);
+      if (desc_set >= ARRAY_SIZE(common->desc_sets) ||
+          binding >= common->desc_sets[desc_set].binding_count ||
+          !common->desc_sets[desc_set].bindings)
+         continue;
+
+      const pco_binding_data *binding_data =
+         &common->desc_sets[desc_set].bindings[binding];
+      if (!binding_data->can_preload_ubo || elem >= binding_data->descriptor_count)
+         continue;
+
+      uint32_t lo = nir_src_as_uint(intr->src[1]) / sizeof(uint32_t);
+      uint32_t hi = lo + intr->def.num_components;
+      unsigned u;
+      for (u = 0; u < num_ubos; ++u) {
+         if (ubos[u].packed_desc == packed_desc && ubos[u].elem == elem)
+            break;
+      }
+
+      if (u == num_ubos) {
+         if (num_ubos == ARRAY_SIZE(ubos))
+            continue;
+
+         ubos[num_ubos].packed_desc = packed_desc;
+         ubos[num_ubos].elem = elem;
+         ubos[num_ubos].lo = lo;
+         ubos[num_ubos].hi = hi;
+         ++num_ubos;
+      } else {
+         ubos[u].lo = MIN2(ubos[u].lo, lo);
+         ubos[u].hi = MAX2(ubos[u].hi, hi);
+      }
+   }
+
+   unsigned total = 0;
+   for (unsigned u = 0;
+        u < num_ubos && common->num_ubo_preloads < PCO_MAX_UBO_PRELOADS;
+        ++u) {
+      /* Align the source down to 16 bytes without extending the end. */
+      unsigned lo = ubos[u].lo & ~3U;
+      unsigned count = ubos[u].hi - lo;
+      if (count > PCO_UBO_PRELOAD_MAX_DWORDS ||
+          count > PCO_UBO_PRELOAD_TOTAL_DWORDS - total)
+         continue;
+
+      unsigned desc_set;
+      unsigned binding;
+      pco_unpack_desc(ubos[u].packed_desc, &desc_set, &binding);
+      common->ubo_preloads[common->num_ubo_preloads++] = (pco_ubo_preload){
+         .desc_set = desc_set,
+         .binding = binding,
+         .elem = ubos[u].elem,
+         .offset = lo,
+         .count = count,
+      };
+      total += count;
+   }
+}
+
+struct literal_color_bounds {
+   float lo, hi;
+};
+
+static nir_scalar color_input(const nir_alu_instr *alu, unsigned src,
+                             unsigned component)
+{
+   return nir_scalar_resolved(alu->src[src].src.ssa,
+                              alu->src[src].swizzle[component]);
+}
+
+static bool get_literal_color_bounds(nir_scalar scalar, unsigned depth,
+                                     struct literal_color_bounds *bounds)
+{
+   if (!depth || scalar.def->bit_size != 32)
+      return false;
+   if (nir_scalar_is_const(scalar)) {
+      float value = nir_scalar_as_float(scalar);
+      if (signbit(value) || (value != 0.0f && !isnormal(value)))
+         return false;
+      *bounds = (struct literal_color_bounds){ value, value };
+      return true;
+   }
+   if (!nir_scalar_is_alu(scalar))
+      return false;
+   const nir_alu_instr *alu = nir_scalar_as_alu(scalar);
+   if (alu->fp_math_ctrl)
+      return false;
+
+   struct literal_color_bounds a, b, c;
+   switch (alu->op) {
+   case nir_op_bcsel:
+      if (!get_literal_color_bounds(color_input(alu, 1, scalar.comp), depth - 1, &a) ||
+          !get_literal_color_bounds(color_input(alu, 2, scalar.comp), depth - 1, &b))
+         return false;
+      *bounds = (struct literal_color_bounds){ MIN2(a.lo, b.lo), MAX2(a.hi, b.hi) };
+      return true;
+   case nir_op_ffma:
+      if (!get_literal_color_bounds(color_input(alu, 0, scalar.comp), depth - 1, &a) ||
+          !get_literal_color_bounds(color_input(alu, 1, scalar.comp), depth - 1, &b) ||
+          !get_literal_color_bounds(color_input(alu, 2, scalar.comp), depth - 1, &c))
+         return false;
+      /* A positive normal addend keeps every result away from denormals.
+       * The remaining operands are finite, and all three are nonnegative.
+       */
+      if (c.lo <= 0.0f)
+         return false;
+      *bounds = (struct literal_color_bounds){
+         fmaf(a.lo, b.lo, c.lo), fmaf(a.hi, b.hi, c.hi),
+      };
+      return isfinite(bounds->hi);
+   default:
+      return false;
+   }
+}
+
+/* Collapse equal literal arms and remove saturation only when every possible
+ * source is already an ordinary nonnegative F32 value no greater than one.
+ */
+static bool simplify_literal_color(nir_builder *b, nir_alu_instr *alu,
+                                   UNUSED void *data)
+{
+   if (alu->def.bit_size != 32 || alu->def.num_components != 1)
+      return false;
+   nir_scalar source;
+   if (alu->op == nir_op_bcsel) {
+      source = color_input(alu, 1, 0);
+      nir_scalar other = color_input(alu, 2, 0);
+      if (!nir_scalar_is_const(source) || !nir_scalar_is_const(other) ||
+          nir_scalar_as_uint(source) != nir_scalar_as_uint(other))
+         return false;
+   } else if (alu->op == nir_op_fsat) {
+      struct literal_color_bounds bounds;
+      source = color_input(alu, 0, 0);
+      if (!get_literal_color_bounds(source, 6, &bounds) || bounds.hi > 1.0f)
+         return false;
+   } else {
+      return false;
+   }
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_channel(b, source.def, source.comp));
+   return true;
+}
+
 /**
  * \brief Runs post-processing passes on a NIR shader.
  *
@@ -1089,6 +1392,18 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    } while (progress);
 
    pco_nir_opt(ctx, nir, false);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
+       !nir->info.float_controls_execution_mode && fegetround() == FE_TONEAREST) {
+      bool changed = false;
+      NIR_PASS(changed, nir, nir_shader_alu_pass, simplify_literal_color,
+               nir_metadata_control_flow, NULL);
+      if (changed) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
 
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
 
@@ -1129,6 +1444,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    gather_data(nir, data);
+   gather_ubo_preloads(nir, &data->common);
 
    if (pco_should_print_nir(nir)) {
       puts("after pco_postprocess_nir:");

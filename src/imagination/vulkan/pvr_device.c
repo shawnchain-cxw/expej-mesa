@@ -164,6 +164,36 @@ void pvr_rstate_entry_add(struct pvr_device *device,
    simple_mtx_unlock(&device->rs_mtx);
 }
 
+struct pvr_render_state *pvr_rstate_cache_acquire(
+   struct pvr_device *device, struct pvr_render_state *fresh,
+   uint32_t samples, uint32_t output_regs)
+{
+   simple_mtx_lock(&device->rs_mtx);
+   list_for_each_entry (struct pvr_render_state, entry,
+                        &device->render_states, link) {
+      if (!entry->cache_idle || entry->width != fresh->width ||
+          entry->height != fresh->height || entry->layers != fresh->layers ||
+          entry->width_alignment != fresh->width_alignment ||
+          entry->height_alignment != fresh->height_alignment ||
+          entry->scratch_buffer_size != fresh->scratch_buffer_size ||
+          entry->cache_samples != samples ||
+          entry->cache_output_regs != output_regs)
+         continue;
+
+      entry->cache_idle = false;
+      entry->cache_subcmds = 0;
+      device->render_state_cache_count--;
+      device->render_state_cache_hits++;
+      list_del(&fresh->link);
+      vk_free(&device->vk.alloc, fresh);
+      simple_mtx_unlock(&device->rs_mtx);
+      return entry;
+   }
+   device->render_state_cache_misses++;
+   simple_mtx_unlock(&device->rs_mtx);
+   return NULL;
+}
+
 void pvr_rstate_entry_remove(struct pvr_device *device,
                              const struct pvr_render_state *rstate)
 {
@@ -177,10 +207,43 @@ void pvr_rstate_entry_remove(struct pvr_device *device,
       if (entry != rstate)
          continue;
 
+      /* Vulkan requires all submitted uses to have completed before reset.
+       * Keep exclusive ownership until that point, just like a framebuffer.
+       * Limit retained states to eight, each with at most 32 MiB scratch.
+       */
+      if (entry->cache_idle)
+         break;
+      bool complete = true;
+      for (uint32_t i = 0; i < entry->render_targets_count; i++) {
+         struct pvr_render_target *rt = &entry->render_targets[i];
+         u_foreach_bit (view, rt->valid_mask)
+            complete &= !rt->rt_dataset[view]->need_frag;
+      }
+      if (entry->cache_eligible && entry->cache_subcmds == 1 && complete) {
+         if (device->render_state_cache_count == 8) {
+            list_for_each_entry (struct pvr_render_state, old,
+                                 &device->render_states, link) {
+               if (!old->cache_idle)
+                  continue;
+               pvr_render_state_cleanup(device, &device->vk.alloc, old);
+               list_del(&old->link);
+               vk_free(&device->vk.alloc, old);
+               device->render_state_cache_count--;
+               break;
+            }
+         }
+         entry->cache_idle = true;
+         list_del(&entry->link);
+         list_addtail(&entry->link, &device->render_states);
+         device->render_state_cache_count++;
+         break;
+      }
+
       pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
       list_del(&entry->link);
 
       vk_free(&device->vk.alloc, entry);
+      break;
    }
 
    simple_mtx_unlock(&device->rs_mtx);

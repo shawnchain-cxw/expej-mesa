@@ -15,6 +15,7 @@
 #define PVR_FRAMEBUFFER_H
 
 #include <pthread.h>
+#include <stdbool.h>
 
 #include "util/list.h"
 
@@ -33,6 +34,13 @@ struct pvr_render_target {
 
 struct pvr_render_state {
    struct list_head link;
+
+   /* Only command-buffer-retired dynamic states can be acquired again. */
+   bool cache_eligible;
+   bool cache_idle;
+   uint32_t cache_samples;
+   uint32_t cache_output_regs;
+   uint32_t cache_subcmds;
 
    uint32_t width;
    uint32_t height;

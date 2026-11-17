@@ -137,6 +137,13 @@ struct pvr_device {
    struct pvr_spm_scratch_buffer_store spm_scratch_buffer_store;
 
    struct pvr_bo_store *bo_store;
+   struct {
+      simple_mtx_t mutex;
+      struct list_head entries;
+      unsigned count;
+      bool enabled;
+      uint64_t hits, misses;
+   } csb_bo_cache;
 
    struct pvr_bo *robustness_buffer;
 
@@ -146,6 +153,9 @@ struct pvr_device {
 
    simple_mtx_t rs_mtx;
    struct list_head render_states;
+   uint32_t render_state_cache_count;
+   uint64_t render_state_cache_hits;
+   uint64_t render_state_cache_misses;
 };
 
 struct pvr_device_memory {
@@ -206,6 +216,10 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
 
 void pvr_rstate_entry_add(struct pvr_device *device,
                           struct pvr_render_state *rstate);
+
+struct pvr_render_state *pvr_rstate_cache_acquire(
+   struct pvr_device *device, struct pvr_render_state *fresh,
+   uint32_t samples, uint32_t output_regs);
 
 void pvr_rstate_entry_remove(struct pvr_device *device,
                              const struct pvr_render_state *rstate);

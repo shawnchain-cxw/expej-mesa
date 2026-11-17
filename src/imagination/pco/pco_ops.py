@@ -477,7 +477,11 @@ O_MUTEX = hw_op('mutex', [OM_MUTEX_OP], 0, 1)
 # Combination (> 1 instructions per group).
 O_SCMP = hw_op('scmp', OM_ALU + [OM_TST_OP_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_BCMP = hw_op('bcmp', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+O_BCMP_P0 = pseudo_op('bcmp.p0', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 2, 2, [], O_BCMP.src_mods)
 O_BCSEL = hw_op('bcsel', OM_ALU, 1, 3, [], [[], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+# Exact BCMP predicate with a bit-zero select arm; three live 32-bit values.
+O_BCMP_ZSEL_TRUE = hw_op('bcmp.zsel.true', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 3, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], []])
+O_BCMP_ZSEL_FALSE = hw_op('bcmp.zsel.false', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 3, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], []])
 O_CSEL = hw_op('csel', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 3, [], [[], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_PSEL = hw_op('psel', OM_ALU, 1, 3)
 O_PSEL_TRIG = hw_op('psel_trig', OM_ALU, 1, 3)
@@ -512,6 +516,52 @@ O_LOGICAL_ATOMIC = hw_op('logical.atomic', OM_ALU_ATOMEXT + [OM_LOGIOP], 2, 2, [
 O_FLUSH_P0 = hw_op('flush.p0', [OM_EXEC_CND, OM_END])
 
 O_MBYP2 = hw_op('mbyp2', OM_ALU, 2, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+
+# Post-RA pairs. Each expands to two independent scalar ALU phases.
+# Only SAT is carried: the pairing pass requires all header controls to be default.
+O_FADD_PAIR = pseudo_op('fadd.pair', [OM_SAT], 2, 4, [], O_FADD.src_mods * 2)
+O_FMUL_PAIR = pseudo_op('fmul.pair', [OM_SAT], 2, 4, [], O_FMUL.src_mods * 2)
+O_FMAD_PAIR = pseudo_op('fmad.pair', [OM_SAT], 2, 6, [], O_FMAD.src_mods * 2)
+
+# Adjacent scalar ALU result selected in phase 2, with no intermediate write.
+# The final two sources are the other select arm and the unchanged condition.
+O_FADD_BCSEL = pseudo_op('fadd.bcsel', [OM_SAT], 1, 4, [], O_FADD.src_mods + [[], []])
+O_FADD_BCSEL_REV = pseudo_op('fadd.bcsel.rev', [OM_SAT], 1, 4, [], O_FADD.src_mods + [[], []])
+O_FMUL_BCSEL = pseudo_op('fmul.bcsel', [OM_SAT], 1, 4, [], O_FMUL.src_mods + [[], []])
+O_FMUL_BCSEL_REV = pseudo_op('fmul.bcsel.rev', [OM_SAT], 1, 4, [], O_FMUL.src_mods + [[], []])
+O_FMAD_BCSEL = pseudo_op('fmad.bcsel', [OM_SAT], 1, 5, [], O_FMAD.src_mods + [[], []])
+O_FMAD_BCSEL_REV = pseudo_op('fmad.bcsel.rev', [OM_SAT], 1, 5, [], O_FMAD.src_mods + [[], []])
+
+# Scalar arithmetic followed by an F32 comparison and zero-arm selection.
+O_FADD_ZSEL_TRUE = pseudo_op('fadd.zsel.true', [OM_TST_OP_MAIN], 1, 4, [], O_FADD.src_mods + [[], []])
+O_FADD_ZSEL_FALSE = pseudo_op('fadd.zsel.false', [OM_TST_OP_MAIN], 1, 4, [], O_FADD.src_mods + [[], []])
+O_FMUL_ZSEL_TRUE = pseudo_op('fmul.zsel.true', [OM_TST_OP_MAIN], 1, 4, [], O_FMUL.src_mods + [[], []])
+O_FMUL_ZSEL_FALSE = pseudo_op('fmul.zsel.false', [OM_TST_OP_MAIN], 1, 4, [], O_FMUL.src_mods + [[], []])
+O_FMAD_ZSEL_TRUE = pseudo_op('fmad.zsel.true', [OM_TST_OP_MAIN], 1, 5, [], O_FMAD.src_mods + [[], []])
+O_FMAD_ZSEL_FALSE = pseudo_op('fmad.zsel.false', [OM_TST_OP_MAIN], 1, 5, [], O_FMAD.src_mods + [[], []])
+
+# Adjacent arithmetic plus F32 MIN/MAX; KEEP also preserves the raw result.
+O_FADD_MINMAX_LEFT = pseudo_op('fadd.minmax.left', [OM_TST_OP_MAIN], 1, 3, [], O_FADD.src_mods + [[]])
+O_FADD_MINMAX_LEFT_KEEP = pseudo_op('fadd.minmax.left.keep', [OM_TST_OP_MAIN], 2, 3, [], O_FADD.src_mods + [[]])
+O_FADD_MINMAX_RIGHT = pseudo_op('fadd.minmax.right', [OM_TST_OP_MAIN], 1, 3, [], O_FADD.src_mods + [[]])
+O_FADD_MINMAX_RIGHT_KEEP = pseudo_op('fadd.minmax.right.keep', [OM_TST_OP_MAIN], 2, 3, [], O_FADD.src_mods + [[]])
+O_FMUL_MINMAX_LEFT = pseudo_op('fmul.minmax.left', [OM_TST_OP_MAIN], 1, 3, [], O_FMUL.src_mods + [[]])
+O_FMUL_MINMAX_LEFT_KEEP = pseudo_op('fmul.minmax.left.keep', [OM_TST_OP_MAIN], 2, 3, [], O_FMUL.src_mods + [[]])
+O_FMUL_MINMAX_RIGHT = pseudo_op('fmul.minmax.right', [OM_TST_OP_MAIN], 1, 3, [], O_FMUL.src_mods + [[]])
+O_FMUL_MINMAX_RIGHT_KEEP = pseudo_op('fmul.minmax.right.keep', [OM_TST_OP_MAIN], 2, 3, [], O_FMUL.src_mods + [[]])
+O_FMAD_MINMAX_LEFT = pseudo_op('fmad.minmax.left', [OM_TST_OP_MAIN], 1, 4, [], O_FMAD.src_mods + [[]])
+O_FMAD_MINMAX_LEFT_KEEP = pseudo_op('fmad.minmax.left.keep', [OM_TST_OP_MAIN], 2, 4, [], O_FMAD.src_mods + [[]])
+O_FMAD_MINMAX_RIGHT = pseudo_op('fmad.minmax.right', [OM_TST_OP_MAIN], 1, 4, [], O_FMAD.src_mods + [[]])
+O_FMAD_MINMAX_RIGHT_KEEP = pseudo_op('fmad.minmax.right.keep', [OM_TST_OP_MAIN], 2, 4, [], O_FMAD.src_mods + [[]])
+
+# Adjacent heterogeneous scalar pairs preserve scalar opcodes and source modifiers.
+O_FADD_FMUL_PAIR = pseudo_op('fadd.fmul.pair', [OM_SAT], 2, 4, [], O_FADD.src_mods + O_FMUL.src_mods)
+O_FADD_FMAD_PAIR = pseudo_op('fadd.fmad.pair', [OM_SAT], 2, 5, [], O_FADD.src_mods + O_FMAD.src_mods)
+O_FMUL_FADD_PAIR = pseudo_op('fmul.fadd.pair', [OM_SAT], 2, 4, [], O_FMUL.src_mods + O_FADD.src_mods)
+O_FMUL_FMAD_PAIR = pseudo_op('fmul.fmad.pair', [OM_SAT], 2, 5, [], O_FMUL.src_mods + O_FMAD.src_mods)
+O_FMAD_FADD_PAIR = pseudo_op('fmad.fadd.pair', [OM_SAT], 2, 5, [], O_FMAD.src_mods + O_FADD.src_mods)
+O_FMAD_FMUL_PAIR = pseudo_op('fmad.fmul.pair', [OM_SAT], 2, 5, [], O_FMAD.src_mods + O_FMUL.src_mods)
+O_FMUL_FMAD_TEST_PAIR = pseudo_op('fmul.fmad.test.pair', [OM_TST_OP_MAIN], 2, 6, [], O_FMUL.src_mods + O_FMAD.src_mods + [[]])
 
 # Pseudo-ops (unmapped).
 O_FNEG = pseudo_op('fneg', OM_ALU, 1, 1)

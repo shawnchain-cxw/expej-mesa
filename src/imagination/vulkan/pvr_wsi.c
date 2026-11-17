@@ -34,6 +34,7 @@
 
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
+#include "pvr_image.h"
 #include "pvr_instance.h"
 #include "pvr_physical_device.h"
 #include "pvr_queue.h"
@@ -80,6 +81,8 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
       return result;
 
    pdevice->wsi_device.supports_modifiers = true;
+   pdevice->wsi_device.headless_private_images =
+      pvr_device_has_fbc(&pdevice->dev_info);
    pdevice->wsi_device.can_present_on_device = pvr_can_present_on_device;
    pdevice->vk.wsi_device = &pdevice->wsi_device;
 

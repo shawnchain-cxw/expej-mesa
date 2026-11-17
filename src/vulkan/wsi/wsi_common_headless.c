@@ -351,6 +351,8 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
 {
    struct wsi_headless_swapchain *chain =
       (struct wsi_headless_swapchain *)wsi_chain;
+   const bool private_images =
+      wsi_chain->image_info.image_type == WSI_IMAGE_TYPE_HEADLESS_PRIVATE;
    struct timespec start_time, end_time;
    struct timespec rel_timeout;
 
@@ -364,15 +366,24 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
       for (uint32_t i = 0; i < chain->base.image_count; i++) {
          if (!chain->images[i].busy_on_host) {
             if (chain->images[i].busy_on_device) {
-               /* simple trick to avoid the just presented image */
-               chain->images[i].busy_on_device = false;
-               continue;
+               if (private_images) {
+                  /* The present fence replaces DMA-BUF synchronization. */
+                  VkResult status = wsi_chain->wsi->GetFenceStatus(
+                     wsi_chain->device, wsi_chain->fences[i]);
+                  if (status == VK_NOT_READY)
+                     continue;
+                  if (status != VK_SUCCESS)
+                     return status;
+               } else {
+                  chain->images[i].busy_on_device = false;
+                  continue;
+               }
             }
 
             /* We found a non-busy image */
             *image_index = i;
             chain->images[i].busy_on_host = true;
-            chain->images[i].busy_on_device = true;
+            chain->images[i].busy_on_device = !private_images;
             return VK_SUCCESS;
          }
       }
@@ -380,8 +391,10 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
       /* Check for timeout. */
       struct timespec current_time;
       clock_gettime(CLOCK_MONOTONIC, &current_time);
-      if (timespec_after(&current_time, &end_time))
+      if (private_images && info->timeout == 0)
          return VK_NOT_READY;
+      if (timespec_after(&current_time, &end_time))
+         return private_images ? VK_TIMEOUT : VK_NOT_READY;
    }
 }
 
@@ -396,6 +409,8 @@ wsi_headless_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
 
    assert(image_index < chain->base.image_count);
 
+   if (wsi_chain->image_info.image_type == WSI_IMAGE_TYPE_HEADLESS_PRIVATE)
+      chain->images[image_index].busy_on_device = true;
    chain->images[image_index].busy_on_host = false;
 
    return VK_SUCCESS;
@@ -456,7 +471,10 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
       .pNext = &mod_list,
    };
-   if (!wsi_device->sw && wsi_device->supports_modifiers) {
+   const bool private_images = wsi_device->headless_private_images &&
+                               icd_surface->platform == VK_ICD_WSI_PLATFORM_HEADLESS &&
+                               !wsi_device->sw && !wsi_device->wants_linear;
+   if (!private_images && !wsi_device->sw && wsi_device->supports_modifiers) {
       wsi_device->GetPhysicalDeviceFormatProperties2(
          wsi_device->pdevice, pCreateInfo->imageFormat, &props);
       assert(mod_list.drmFormatModifierCount > 0);
@@ -475,10 +493,15 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          mods[i] = mod_props[i].drmFormatModifier;
    }
 
-   struct wsi_base_image_params *image_params = NULL;
+   const struct wsi_base_image_params *image_params;
+   const struct wsi_base_image_params private_params = {
+      .image_type = WSI_IMAGE_TYPE_HEADLESS_PRIVATE,
+   };
    struct wsi_cpu_image_params cpu_params;
    struct wsi_drm_image_params drm_params;
-   if (wsi_device->sw) {
+   if (private_images) {
+      image_params = &private_params;
+   } else if (wsi_device->sw) {
       cpu_params = (struct wsi_cpu_image_params) {
          .base.image_type = WSI_IMAGE_TYPE_CPU,
       };

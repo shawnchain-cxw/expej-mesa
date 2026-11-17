@@ -322,6 +322,19 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
       if (image->vk.samples > VK_SAMPLE_COUNT_1_BIT)
          load_op->clears_loads_state.unresolved_msaa_mask |= BITFIELD_BIT(i);
 
+      /* Keep pixels outside the render area that share a TFBC block.
+       * The in-area clear is emitted as a draw.
+       */
+      const struct pvr_image_view *iview = rp_info->attachments[color_init->index];
+      const VkRect2D *area = &rp_info->render_area;
+      if (image->fbc &&
+          (area->offset.x || area->offset.y ||
+           area->extent.width != iview->vk.extent.width ||
+           area->extent.height != iview->vk.extent.height)) {
+         load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
+         continue;
+      }
+
       switch (color_init->op) {
       case VK_ATTACHMENT_LOAD_OP_CLEAR:
          load_op->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);

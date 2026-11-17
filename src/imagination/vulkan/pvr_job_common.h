@@ -88,6 +88,8 @@ struct pvr_pbe_surf_params {
 
    bool z_only_render;
    bool down_scale;
+   /* Lossless TFBC compression (direct addressing, 8x8 blocks). */
+   bool fbc;
 };
 
 /**

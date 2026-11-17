@@ -102,6 +102,15 @@ typedef struct _pco_fs_data {
 
    uint16_t rasterization_samples;
 
+   /* Unspecified state remains dynamic, including non-Vulkan callers. */
+   struct {
+      bool alpha_to_coverage_known;
+      bool alpha_to_one_known;
+      bool alpha_to_one;
+      bool sample_mask_known;
+      uint16_t sample_mask;
+   } static_state;
+
    pco_range tile_buffers;
 
    pco_range sample_locations;
@@ -163,6 +172,12 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is a combined image sampler. */
    bool is_img_smp;
+
+   /** Ordinary immutable-at-record-time UBO descriptor, eligible for PDS
+    * preloading. Dynamic, inline and descriptor-indexing bindings stay off.
+    */
+   bool can_preload_ubo;
+   unsigned descriptor_count; /** Declared descriptor array bound. */
 } pco_binding_data;
 
 /** PCO descriptor set data. */
@@ -182,6 +197,22 @@ typedef struct _pco_push_const_data {
 
    unsigned used;
 } pco_push_const_data;
+
+#define PCO_MAX_UBO_PRELOADS 4U
+#define PCO_UBO_PRELOAD_MAX_DWORDS 64U
+#define PCO_UBO_PRELOAD_TOTAL_DWORDS 128U
+
+/** A UBO range copied by PDS at GPU execution time, never by the CPU. */
+typedef struct _pco_ubo_preload {
+   unsigned desc_set;
+   unsigned binding;
+   unsigned elem;
+   unsigned offset; /** First dword in the descriptor's buffer range. */
+   unsigned count;
+   unsigned start; /** First shared register, allocated by the driver. */
+} pco_ubo_preload;
+
+#define PCO_MAX_FS_LITERAL_DWORDS 16U
 
 /** PCO common data. */
 typedef struct _pco_common_data {
@@ -209,6 +240,16 @@ typedef struct _pco_common_data {
 
    unsigned coeffs; /** Number of allocated coefficient registers. */
    unsigned shareds; /** Number of allocated shared registers. */
+
+   pco_ubo_preload ubo_preloads[PCO_MAX_UBO_PRELOADS];
+   unsigned num_ubo_preloads;
+
+   /* Exact immutable bits, uploaded once per pipeline and read through PDS.
+    * Capacity is approved by the driver before any SHARED access is emitted.
+    */
+   pco_range fs_literals;
+   unsigned fs_literal_capacity;
+   uint32_t fs_literal_values[PCO_MAX_FS_LITERAL_DWORDS];
 
    unsigned entry_offset; /** Offset of the shader entrypoint. */
 

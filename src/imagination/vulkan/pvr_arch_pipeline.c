@@ -61,6 +61,7 @@
 #include "util/ralloc.h"
 #include "util/shader_stats.h"
 #include "util/u_dynarray.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
 #include "vk_blend.h"
@@ -371,6 +372,48 @@ typedef struct pvr_pds_attrib_program (*const pvr_pds_attrib_programs_array_ptr)
  *
  * programs_out_ptr is a pointer to the array where the outputs will be placed.
  */
+/* Non-robust vertex fetches can combine adjacent full-dword attributes when
+ * both the memory and USC input ranges are contiguous. Robust fetching must
+ * keep per-attribute OOB decisions and format-specific fallback values.
+ */
+static bool pvr_vertex_dmas_are_adjacent(const struct pvr_pds_vertex_dma *a,
+                                         const struct pvr_pds_vertex_dma *b)
+{
+   unsigned size = a->size_in_dwords + b->size_in_dwords;
+   unsigned bytes = a->attrib_size_in_bytes + b->attrib_size_in_bytes;
+
+   return a->coalescible && b->coalescible &&
+          a->size_in_dwords && b->size_in_dwords &&
+          a->binding_index == b->binding_index && a->stride == b->stride &&
+          a->flags == b->flags && a->divisor == b->divisor &&
+          !(a->flags & ~PVR_PDS_VERTEX_DMA_FLAGS_INSTANCE_RATE) &&
+          !(a->offset % 4) && !(b->offset % 4) && !(a->stride % 4) &&
+          a->attrib_size_in_bytes == a->size_in_dwords * 4U &&
+          b->attrib_size_in_bytes == b->size_in_dwords * 4U &&
+          a->offset + a->attrib_size_in_bytes == b->offset &&
+          a->destination + a->size_in_dwords == b->destination &&
+          size <= UINT8_MAX && bytes <= UINT8_MAX &&
+          a->destination + size <= UINT8_MAX + 1U;
+}
+
+static uint32_t pvr_coalesce_vertex_dmas(
+   const struct pvr_pds_vertex_dma *input,
+   uint32_t count,
+   struct pvr_pds_vertex_dma *output)
+{
+   uint32_t written = 0;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (written && pvr_vertex_dmas_are_adjacent(&output[written - 1], &input[i])) {
+         output[written - 1].size_in_dwords += input[i].size_in_dwords;
+         output[written - 1].attrib_size_in_bytes += input[i].attrib_size_in_bytes;
+      } else {
+         output[written++] = input[i];
+      }
+   }
+   return written;
+}
+
+
 static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
    struct pvr_device *device,
    const VkAllocationCallbacks *const allocator,
@@ -384,6 +427,18 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
       .dma_list = dma_descriptions,
       .dma_count = dma_count,
    };
+   struct pvr_pds_vertex_dma merged_dma[PVR_MAX_VERTEX_ATTRIB_DMAS];
+   if (!device->vk.enabled_features.robustBufferAccess &&
+       !device->vk.enabled_features.legacyVertexAttributes &&
+       debug_get_bool_option("PVR_COALESCE_VERTEX_DMA", true)) {
+      input.dma_count = pvr_coalesce_vertex_dmas(dma_descriptions, dma_count,
+                                                merged_dma);
+      input.dma_list = merged_dma;
+   }
+   if (debug_get_bool_option("PVR_VERTEX_DMA_STATS", false))
+      mesa_logi("PVR_VERTEX_DMA input=%u merged=%u robust=%u", dma_count,
+                input.dma_count, device->vk.enabled_features.robustBufferAccess);
+
    uint32_t usc_temp_count = shader_data->common.temps;
    struct pvr_pds_attrib_program *const programs_out = *programs_out_ptr;
    VkResult result;
@@ -615,6 +670,38 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
          .type = PVR_BUFFER_TYPE_SAMPLE_LOCATIONS,
          .size_in_dwords = data->fs.sample_locations.count,
          .destination = data->fs.sample_locations.start,
+      };
+   }
+
+   /* Capacity was checked before compiling shared-register accesses. */
+   assert(program.buffer_count + data->common.num_ubo_preloads +
+             (data->common.fs_literals.count > 0) <=
+          ARRAY_SIZE(program.buffers));
+   for (unsigned u = 0; u < data->common.num_ubo_preloads; ++u) {
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_UBO_PRELOAD,
+         .size_in_dwords = data->common.ubo_preloads[u].count,
+         .destination = data->common.ubo_preloads[u].start,
+         .buffer_id = u,
+      };
+   }
+
+   if (data->common.fs_literals.count) {
+      assert(stage == MESA_SHADER_FRAGMENT);
+      assert(data->common.fs_literals.count <= PCO_MAX_FS_LITERAL_DWORDS);
+      result = pvr_gpu_upload(device,
+                              device->heaps.general_heap,
+                              data->common.fs_literal_values,
+                              PVR_DW_TO_BYTES(data->common.fs_literals.count),
+                              pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
+                              &descriptor_state->static_consts);
+      if (result != VK_SUCCESS)
+         goto err_free_entries;
+
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_COMPILE_TIME,
+         .size_in_dwords = data->common.fs_literals.count,
+         .destination = data->common.fs_literals.start,
       };
    }
 
@@ -926,6 +1013,7 @@ pvr_preprocess_shader_data(pco_data *data,
                            struct vk_pipeline_layout *layout,
                            const struct vk_graphics_pipeline_state *state,
                            struct usc_mrt_setup *mrt_setup);
+
 
 static void pvr_postprocess_shader_data(pco_data *data,
                                         nir_shader *nir,
@@ -1467,6 +1555,17 @@ static void pvr_graphics_pipeline_setup_vertex_dma(
        * accessed out of bounds, for robust buffer access.
        */
       dma_desc->attrib_size_in_bytes = fmt_description->block.bits / 8;
+
+      /* For these non-packed formats Vulkan requires every accessed address
+       * to have component alignment, including dynamic binding offsets and
+       * strides. The legacyVertexAttributes relaxation is excluded above.
+       */
+      dma_desc->coalescible =
+         fmt_description->is_array &&
+         fmt_description->layout == UTIL_FORMAT_LAYOUT_PLAIN &&
+         fmt_description->channel[0].size == 32 &&
+         fmt_description->channel[0].type != UTIL_FORMAT_TYPE_VOID;
+
 
       ++*dma_count;
    }
@@ -2464,6 +2563,10 @@ static void pvr_init_descriptors(pco_data *data,
 
          binding_data->is_img_smp = layout_binding->type ==
                                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+         binding_data->can_preload_ubo =
+            layout_binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+            !layout_binding->flags && !set_layout->flags;
+         binding_data->descriptor_count = layout_binding->descriptor_count;
       }
    }
 }
@@ -2680,6 +2783,24 @@ pvr_preprocess_shader_data(pco_data *data,
       if (state->ms)
          data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
 
+      if (state->ms && debug_get_bool_option("PVR_STATIC_FS_STATE", true)) {
+         data->fs.static_state.alpha_to_coverage_known =
+            debug_get_bool_option("PVR_STATIC_FS_ALPHA", true) &&
+            !BITSET_TEST(state->dynamic,
+                         MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE);
+         data->fs.static_state.alpha_to_one_known =
+            debug_get_bool_option("PVR_STATIC_FS_ALPHA", true) &&
+            !BITSET_TEST(state->dynamic,
+                         MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE);
+         if (data->fs.static_state.alpha_to_one_known)
+            data->fs.static_state.alpha_to_one = state->ms->alpha_to_one_enable;
+         data->fs.static_state.sample_mask_known =
+            debug_get_bool_option("PVR_STATIC_FS_MASK", true) &&
+            !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK);
+         if (data->fs.static_state.sample_mask_known)
+            data->fs.static_state.sample_mask = state->ms->sample_mask;
+      }
+
       if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
           (state->cb && state->cb->color_write_enables !=
                            BITFIELD_MASK(MESA_VK_MAX_COLOR_ATTACHMENTS))) {
@@ -2702,6 +2823,108 @@ pvr_preprocess_shader_data(pco_data *data,
 
    /* TODO: common things, like large constants being put into shareds. */
 }
+
+/* Excludes UBO preloads and the immutable literal pool, which are appended
+ * after ordinary descriptor state. Static descriptor sets use another array.
+ */
+static unsigned pvr_descriptor_pds_base_buffers(const pco_data *data,
+                                               mesa_shader_stage stage)
+{
+   unsigned buffers = 0;
+   for (unsigned s = 0; s < ARRAY_SIZE(data->common.desc_sets); ++s)
+      buffers += data->common.desc_sets[s].dynamic_range.count > 0;
+   buffers += data->common.push_consts.range.count > 0;
+   buffers += data->common.point_sampler.count > 0;
+   buffers += data->common.ia_sampler.count > 0;
+   buffers += data->common.spill_info.count > 0;
+   buffers += data->common.scratch_info.count > 0;
+   if (stage == MESA_SHADER_FRAGMENT) {
+      buffers += data->fs.blend_consts.count > 0;
+      buffers += data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count > 0;
+      buffers += data->fs.meta.count > 0;
+      buffers += data->fs.tile_buffers.count > 0;
+      buffers += data->fs.sample_locations.count > 0;
+   }
+
+   return buffers;
+}
+
+/* Reserve shared/PDS space before NIR loads are translated. Rejected ranges
+ * simply retain their original memory-load implementation.
+ */
+static void pvr_setup_ubo_preloads(pco_data *data,
+                                   mesa_shader_stage stage,
+                                   const struct pvr_physical_device *pdevice)
+{
+   if (!data->common.num_ubo_preloads)
+      return;
+
+   unsigned max_shareds;
+   switch (stage) {
+   case MESA_SHADER_VERTEX:
+      max_shareds = ROGUE_MAX_VERTEX_SHARED_REGISTERS;
+      break;
+   case MESA_SHADER_FRAGMENT:
+      /* Preserve room for at least one tile using the same runtime budget
+       * that fragment state setup uses, including allocation fragmentation.
+       * The result is rounded down to the hardware shared-size unit.
+       */
+      max_shareds = MIN2(ROGUE_MAX_PIXEL_SHARED_REGISTERS,
+         pvr_arch_calc_fscommon_size_and_tiles_in_flight(
+            &pdevice->dev_info, &pdevice->dev_runtime_info, UINT32_MAX, 1));
+      break;
+   default:
+      data->common.num_ubo_preloads = 0;
+      return;
+   }
+
+   unsigned buffers = pvr_descriptor_pds_base_buffers(data, stage);
+
+   unsigned kept = 0;
+   for (unsigned u = 0; u < data->common.num_ubo_preloads; ++u) {
+      pco_ubo_preload preload = data->common.ubo_preloads[u];
+      if (buffers >= PVR_PDS_MAX_BUFFERS ||
+          data->common.shareds > max_shareds ||
+          preload.count > max_shareds - data->common.shareds)
+         continue;
+
+      preload.start = data->common.shareds;
+      data->common.ubo_preloads[kept++] = preload;
+      data->common.shareds += preload.count;
+      ++buffers;
+   }
+   data->common.num_ubo_preloads = kept;
+}
+
+/* Fragment-only pool: use the same runtime common-store budget as actual
+ * FS state emission, after descriptors and all accepted UBO DMA ranges. The
+ * compiler appends only the words actually used, never the full capacity.
+ */
+static void pvr_setup_fs_literals(pco_data *data,
+                                  const nir_shader *nir,
+                                  const struct pvr_physical_device *pdevice)
+{
+   pco_common_data *common = &data->common;
+   common->fs_literal_capacity = 0;
+   common->fs_literals = (pco_range){ .start = common->shareds };
+   if (nir->info.internal || nir->info.stage != MESA_SHADER_FRAGMENT)
+      return;
+
+   const unsigned max_shareds = MIN2(ROGUE_MAX_PIXEL_SHARED_REGISTERS,
+      pvr_arch_calc_fscommon_size_and_tiles_in_flight(
+         &pdevice->dev_info, &pdevice->dev_runtime_info, UINT32_MAX, 1));
+   if (common->shareds >= max_shareds)
+      return;
+
+   const unsigned buffers = pvr_descriptor_pds_base_buffers(data, nir->info.stage) +
+                            common->num_ubo_preloads;
+   if (buffers >= PVR_PDS_MAX_BUFFERS)
+      return;
+
+   common->fs_literal_capacity = MIN2(PCO_MAX_FS_LITERAL_DWORDS,
+                                     max_shareds - common->shareds);
+}
+
 
 static void pvr_postprocess_shader_data(pco_data *data,
                                         nir_shader *nir,
@@ -2758,8 +2981,9 @@ static void pvr_postprocess_shader_data(pco_data *data,
    }
 
    pvr_setup_descriptors(data, nir, layout);
-
-   /* TODO: common things, like large constants being put into shareds. */
+   const struct pvr_device *device = vk_to_pvr_device(layout->base.device);
+   pvr_setup_ubo_preloads(data, nir->info.stage, device->pdevice);
+   pvr_setup_fs_literals(data, nir, device->pdevice);
 }
 
 static void pvr_early_init_shader_data(pco_data *data,

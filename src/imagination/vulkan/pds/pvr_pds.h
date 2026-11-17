@@ -927,6 +927,7 @@ struct pvr_pds_descriptor_set {
 #define PVR_BUFFER_TYPE_SPILL_INFO (12)
 #define PVR_BUFFER_TYPE_SCRATCH_INFO (13)
 #define PVR_BUFFER_TYPE_SAMPLE_LOCATIONS (14)
+#define PVR_BUFFER_TYPE_UBO_PRELOAD (15)
 #define PVR_BUFFER_TYPE_INVALID (~0)
 
 struct pvr_pds_buffer {
@@ -1020,6 +1021,7 @@ struct pvr_pds_vertex_dma {
    uint8_t attrib_size_in_bytes;
    uint8_t destination;
    uint8_t binding_index;
+   bool coalescible; /* Native 32-bit component array, not a packed format. */
    uint32_t divisor;
 
    uint16_t robustness_buffer_offset;

@@ -112,7 +112,7 @@ VkResult pvr_bo_store_create(struct pvr_device *device)
 
    if (!PVR_IS_DEBUG_SET(TRACK_BOS)) {
       device->bo_store = NULL;
-      return VK_SUCCESS;
+      goto init_cache;
    }
 
    store = vk_alloc(&device->vk.alloc,
@@ -128,12 +128,28 @@ VkResult pvr_bo_store_create(struct pvr_device *device)
 
    device->bo_store = store;
 
+init_cache:
+   simple_mtx_init(&device->csb_bo_cache.mutex, mtx_plain);
+   list_inithead(&device->csb_bo_cache.entries);
+   device->csb_bo_cache.enabled = debug_get_bool_option("PVR_CSB_CACHE", true);
+
    return VK_SUCCESS;
 }
 
 void pvr_bo_store_destroy(struct pvr_device *device)
 {
    struct pvr_bo_store *store = device->bo_store;
+
+   device->csb_bo_cache.enabled = false;
+   list_for_each_entry_safe (struct pvr_bo, bo, &device->csb_bo_cache.entries, link) {
+      list_del(&bo->link);
+      bo->ref_count = 1;
+      pvr_bo_free(device, bo);
+   }
+   if (debug_get_bool_option("PVR_CSB_CACHE_STATS", false))
+      fprintf(stderr, "PVR CSB cache: hits=%" PRIu64 " misses=%" PRIu64 "\n",
+              device->csb_bo_cache.hits, device->csb_bo_cache.misses);
+   simple_mtx_destroy(&device->csb_bo_cache.mutex);
 
    if (likely(!store))
       return;
@@ -348,6 +364,29 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    struct pvr_bo *pvr_bo;
    VkResult result;
 
+   const bool cache_csb = flags & PVR_BO_ALLOC_FLAG_CACHE_CSB;
+   if (cache_csb) {
+      /* All callers use one 4 KiB, CPU-mapped BO in the general heap. */
+      assert(size == 4096 && heap == device->heaps.general_heap &&
+             flags == (PVR_BO_ALLOC_FLAG_CPU_MAPPED | PVR_BO_ALLOC_FLAG_CACHE_CSB));
+      simple_mtx_lock(&device->csb_bo_cache.mutex);
+      if (device->csb_bo_cache.enabled &&
+          !list_is_empty(&device->csb_bo_cache.entries)) {
+         pvr_bo = list_first_entry(&device->csb_bo_cache.entries, struct pvr_bo, link);
+         list_del(&pvr_bo->link);
+         device->csb_bo_cache.count--;
+         device->csb_bo_cache.hits++;
+         pvr_bo->ref_count = 1;
+         simple_mtx_unlock(&device->csb_bo_cache.mutex);
+         /* Preserve newly allocated storage, including parser guard bytes. */
+         memset(pvr_bo->bo->map, 0, pvr_bo->bo->size);
+         *pvr_bo_out = pvr_bo;
+         return VK_SUCCESS;
+      }
+      device->csb_bo_cache.misses++;
+      simple_mtx_unlock(&device->csb_bo_cache.mutex);
+   }
+
    pvr_bo = pvr_bo_alloc_bo(device);
    if (!pvr_bo) {
       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -355,6 +394,7 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    }
 
    pvr_bo->ref_count = 1;
+   pvr_bo->cache_csb = cache_csb;
 
    result = device->ws->ops->buffer_create(device->ws,
                                            size,
@@ -474,6 +514,17 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
 
    if (!p_atomic_dec_zero(&pvr_bo->ref_count))
       return;
+
+   if (pvr_bo->cache_csb && device->csb_bo_cache.enabled) {
+      simple_mtx_lock(&device->csb_bo_cache.mutex);
+      if (device->csb_bo_cache.count < 64) {
+         list_addtail(&pvr_bo->link, &device->csb_bo_cache.entries);
+         device->csb_bo_cache.count++;
+         simple_mtx_unlock(&device->csb_bo_cache.mutex);
+         return;
+      }
+      simple_mtx_unlock(&device->csb_bo_cache.mutex);
+   }
 
 #if defined(HAVE_VALGRIND)
    vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
