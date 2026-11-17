@@ -1130,7 +1130,8 @@ fetch_indexed_descriptor_base(trans_ctx *tctx, nir_src src,
                                pco_ref *offset)
 {
    const pco_common_data *common = &tctx->shader->data.common;
-   const uint32_t packed_desc = nir_src_comp_as_uint(src, 0);
+   const nir_scalar binding = nir_scalar_resolved(src.ssa, 0);
+   const uint32_t packed_desc = nir_scalar_as_uint(binding);
    nir_scalar elem = nir_scalar_resolved(src.ssa, 1);
    const bool constant = nir_scalar_is_const(elem);
 
