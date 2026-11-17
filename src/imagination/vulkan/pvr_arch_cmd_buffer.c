@@ -4734,6 +4734,17 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
            render_area->extent.height != iview->vk.extent.height)) {
          attachment->load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
       }
+
+      /* Different draws can target different subsets of the color outputs.
+       * Seed the tile color state for an undefined attachment before those
+       * partial writes. Zero initialization needs no reads from the image.
+       */
+      if (attachment->load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+          pRenderingInfo->colorAttachmentCount > 1 &&
+          attachment_info->imageView &&
+          !(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT))
+         attachment->load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
       attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
       attachment->stencil_resolve_mode = VK_RESOLVE_MODE_NONE;
@@ -4794,7 +4805,10 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
          VkClearColorValue *clear_value =
             &state->render_pass_info.clear_values[cur_attach_idx].color;
 
-         *clear_value = attachment_info->clearValue.color;
+         if (attachment_info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+            *clear_value = attachment_info->clearValue.color;
+         else
+            *clear_value = (VkClearColorValue){ 0 };
 
          if (attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE)
             dr_info->hw_render.has_side_effects = true;
