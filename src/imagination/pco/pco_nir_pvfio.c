@@ -560,7 +560,8 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
    /* EarlyFragmentTests has already used interpolated depth by the time
     * the shader writes memory. That pass must not emit depth feedback.
     */
-   if (b->shader->info.writes_memory && !has_depth_feedback &&
+   if ((b->shader->info.writes_memory || state->fs->viewport_depth_clamp) &&
+       !has_depth_feedback &&
        !b->shader->info.fs.early_fragment_tests) {
       nir_variable *var_pos = nir_get_variable_with_location(b->shader,
                                                              nir_var_shader_in,
@@ -584,6 +585,17 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
                         });
 
       has_depth_feedback = true;
+   }
+
+   if (has_depth_feedback && state->fs->viewport_depth_clamp) {
+      /* Clamp the depth sent to the ISP. Shader reads of FragCoord.z still
+       * use the original interpolated value.
+       */
+      b->cursor = nir_after_def(state->depth_feedback_src);
+      nir_def *near = nir_load_fs_depth_range_pco(b, .base = 0);
+      nir_def *far = nir_load_fs_depth_range_pco(b, .base = 1);
+      state->depth_feedback_src =
+         nir_fmin(b, nir_fmax(b, state->depth_feedback_src, near), far);
    }
 
    /* Hardware coverage already masks uncovered samples. A full API mask adds

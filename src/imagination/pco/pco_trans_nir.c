@@ -2430,6 +2430,15 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
                                    PCO_REG_CLASS_SHARED));
       break;
 
+   case nir_intrinsic_load_fs_depth_range_pco: {
+      assert(tctx->stage == MESA_SHADER_FRAGMENT);
+      assert(tctx->shader->data.fs.depth_range.count == 2);
+      unsigned offset = nir_intrinsic_base(intr);
+      assert(offset < tctx->shader->data.fs.depth_range.count);
+      unsigned index = tctx->shader->data.fs.depth_range.start + offset;
+      return pco_mov(&tctx->b, dest, pco_ref_hwreg(index, PCO_REG_CLASS_SHARED));
+   }
+
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddx_fine:
    case nir_intrinsic_ddx_coarse:

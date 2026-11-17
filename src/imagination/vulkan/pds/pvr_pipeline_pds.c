@@ -1630,6 +1630,7 @@ void pvr_pds_generate_descriptor_upload_program(
       case PVR_BUFFER_TYPE_IA_SAMPLER:
       case PVR_BUFFER_TYPE_FRONT_FACE_OP:
       case PVR_BUFFER_TYPE_FS_META:
+      case PVR_BUFFER_TYPE_FS_DEPTH_RANGE:
       case PVR_BUFFER_TYPE_TILE_BUFFERS:
       case PVR_BUFFER_TYPE_SPILL_INFO:
       case PVR_BUFFER_TYPE_SCRATCH_INFO:

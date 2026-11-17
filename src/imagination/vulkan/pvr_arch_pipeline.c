@@ -692,6 +692,14 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       };
    }
 
+   if (stage == MESA_SHADER_FRAGMENT && data->fs.depth_range.count > 0) {
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_FS_DEPTH_RANGE,
+         .size_in_dwords = data->fs.depth_range.count,
+         .destination = data->fs.depth_range.start,
+      };
+   }
+
    if (stage == MESA_SHADER_FRAGMENT && data->fs.tile_buffers.count > 0) {
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
          .type = PVR_BUFFER_TYPE_TILE_BUFFERS,
@@ -2243,12 +2251,16 @@ static void pvr_alloc_fs_sysvals(pco_data *data, nir_shader *nir)
    assert(BITSET_IS_EMPTY(system_values_read));
 
    bool loads_meta = nir->info.internal;
+   bool loads_depth_range = false;
    nir_foreach_function_with_impl (_, impl, nir) {
       nir_foreach_block (block, impl) {
          nir_foreach_instr (instr, block) {
-            loads_meta |= instr->type == nir_instr_type_intrinsic &&
-                          nir_instr_as_intrinsic(instr)->intrinsic ==
-                             nir_intrinsic_load_fs_meta_pco;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            loads_meta |= op == nir_intrinsic_load_fs_meta_pco;
+            loads_depth_range |= op == nir_intrinsic_load_fs_depth_range_pco;
          }
       }
    }
@@ -2258,6 +2270,13 @@ static void pvr_alloc_fs_sysvals(pco_data *data, nir_shader *nir)
       .count = loads_meta,
    };
    data->common.shareds += loads_meta;
+   if (loads_depth_range) {
+      data->fs.depth_range = (pco_range){
+         .start = data->common.shareds,
+         .count = 2,
+      };
+      data->common.shareds += data->fs.depth_range.count;
+   }
 }
 
 static void pvr_alloc_fs_varyings(pco_data *data, nir_shader *nir)
@@ -3042,6 +3061,10 @@ pvr_preprocess_shader_data(pco_data *data,
       if (!nir->info.internal && state->ms)
          data->fs.frag_coord_pixel_center = !state->ms->sample_shading_enable;
 
+      if (!nir->info.internal && state->rs)
+         data->fs.viewport_depth_clamp = state->rs->depth_clamp_enable ||
+            BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE);
+
       data->fs.uses.alpha_to_coverage = false;
       if (state->ms)
          data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
@@ -3105,6 +3128,7 @@ static unsigned pvr_descriptor_pds_base_buffers(const pco_data *data,
       buffers += data->fs.blend_consts.count > 0;
       buffers += data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count > 0;
       buffers += data->fs.meta.count > 0;
+      buffers += data->fs.depth_range.count > 0;
       buffers += data->fs.tile_buffers.count > 0;
       buffers += data->fs.sample_locations.count > 0;
    }

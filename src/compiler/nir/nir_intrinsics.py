@@ -1,6 +1,7 @@
 #
 # Copyright (C) 2018 Red Hat
 # Copyright (C) 2014 Intel Corporation
+# Copyright (c) 2026 Shawn Chain (Expej modifications)
 #
 # Permission is hereby granted, free of charge, to any person obtaining a
 # copy of this software and associated documentation files (the "Software"),
@@ -3047,6 +3048,8 @@ system_value("face_ccw_pco", 1, bit_sizes=[32])
 system_value("front_face_op_pco", 1, bit_sizes=[32])
 
 system_value("fs_meta_pco", 1, bit_sizes=[32])
+intrinsic("load_fs_depth_range_pco", dest_comp=1, indices=[BASE],
+          flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
 
 intrinsic("flush_tile_buffer_pco", src_comp=[1, 1], indices=[BASE, RANGE])
 

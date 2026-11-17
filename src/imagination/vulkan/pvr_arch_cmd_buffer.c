@@ -6530,6 +6530,32 @@ static VkResult pvr_setup_descriptor_mappings(
             break;
          }
 
+         case PVR_BUFFER_TYPE_FS_DEPTH_RANGE: {
+            const struct vk_dynamic_graphics_state *dynamic_state =
+               &cmd_buffer->vk.dynamic_graphics_state;
+            float range[2] = { -INFINITY, INFINITY };
+
+            if (dynamic_state->rs.depth_clamp_enable) {
+               const VkViewport *viewport = &dynamic_state->vp.viewports[0];
+               range[0] = MIN2(viewport->minDepth, viewport->maxDepth);
+               range[1] = MAX2(viewport->minDepth, viewport->maxDepth);
+            }
+
+            struct pvr_suballoc_bo *range_bo;
+            result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                        range,
+                                                        sizeof(range),
+                                                        &range_bo);
+            if (result != VK_SUCCESS)
+               return result;
+
+            PVR_WRITE(qword_buffer,
+                      range_bo->dev_addr.addr,
+                      special_buff_entry->const_offset,
+                      pds_info->data_size_in_dwords);
+            break;
+         }
+
          case PVR_BUFFER_TYPE_TILE_BUFFERS: {
             const struct pvr_device_tile_buffer_state *tile_buffer_state =
                &cmd_buffer->device->tile_buffer_state;
@@ -9270,6 +9296,11 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
     */
    state->dirty.fragment_descriptors |=
       gfx_pipeline->fs_data.common.num_ubo_preloads > 0;
+
+   if (gfx_pipeline->fs_data.fs.depth_range.count > 0 &&
+       (BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+        BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE)))
+      state->dirty.fragment_descriptors = true;
 
    /* FS metadata is uploaded with the fragment descriptor PDS program. */
    if (BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) ||
