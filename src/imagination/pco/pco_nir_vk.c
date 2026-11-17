@@ -58,6 +58,20 @@ static nir_def *lower_load_vulkan_descriptor(nir_builder *b,
 
    set_resource_used(common, desc_set, binding);
 
+   if (intr->def.num_components == 4) {
+      /* Buffer state and texture state live in the same descriptor registers.
+       * Fetch the address, range and dynamic offset before pointer selection.
+       */
+      nir_def *state = nir_load_tex_state_pco(b, 4, elem, .desc_set = desc_set,
+                                             .binding = binding);
+      nir_def *base = nir_pack_64_2x32_split(b, nir_channel(b, state, 0),
+                                               nir_channel(b, state, 1));
+      base = nir_iadd(b, base, nir_u2u64(b, nir_channel(b, state, 3)));
+      nir_def *addr = nir_unpack_64_2x32(b, base);
+      return nir_vec4(b, nir_channel(b, addr, 0), nir_channel(b, addr, 1),
+                         nir_channel(b, state, 2), nir_imm_int(b, 0));
+   }
+
    uint32_t desc_set_binding = pco_pack_desc(desc_set, binding);
    return nir_vec3(b, nir_imm_int(b, desc_set_binding), elem, nir_imm_int(b, 0));
 }

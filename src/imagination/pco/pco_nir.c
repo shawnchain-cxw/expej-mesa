@@ -1127,6 +1127,76 @@ static bool mask_uncovered_fragment_write(nir_builder *b,
    return true;
 }
 
+static bool lower_bounded_global_load(nir_builder *b,
+                                      nir_intrinsic_instr *intr,
+                                      UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_global_bounded)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *base = intr->src[0].ssa;
+   nir_def *bound = intr->src[1].ssa;
+   nir_def *offset = intr->src[2].ssa;
+   const unsigned channels = intr->def.num_components;
+   const unsigned bits = intr->def.bit_size;
+   const unsigned bytes = channels * bits / 8;
+   nir_def *in_bounds = nir_iand(b, nir_uge_imm(b, bound, bytes),
+      nir_uge(b, nir_iadd_imm(b, bound, -(int)bytes), offset));
+
+   nir_if *inside = nir_push_if(b, in_bounds);
+   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, offset));
+   nir_def *value = nir_load_global(b, channels, bits, addr,
+      .access = nir_intrinsic_access(intr),
+      .align_mul = nir_intrinsic_align_mul(intr),
+      .align_offset = nir_intrinsic_align_offset(intr));
+   nir_push_else(b, inside);
+   nir_def *zero = nir_imm_zero(b, channels, bits);
+   nir_pop_if(b, inside);
+   nir_def_replace(&intr->def, nir_if_phi(b, value, zero));
+   return true;
+}
+
+static bool pack_global_address(nir_builder *b,
+                                nir_intrinsic_instr *intr,
+                                UNUSED void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global:
+      value = nir_load_global_2x32(b, intr->def.num_components, intr->def.bit_size,
+         nir_unpack_64_2x32(b, intr->src[0].ssa),
+         .access = nir_intrinsic_access(intr),
+         .align_mul = nir_intrinsic_align_mul(intr),
+         .align_offset = nir_intrinsic_align_offset(intr));
+      break;
+   case nir_intrinsic_store_global:
+      nir_store_global_2x32(b, intr->src[0].ssa,
+         nir_unpack_64_2x32(b, intr->src[1].ssa),
+         .write_mask = nir_intrinsic_write_mask(intr),
+         .access = nir_intrinsic_access(intr),
+         .align_mul = nir_intrinsic_align_mul(intr),
+         .align_offset = nir_intrinsic_align_offset(intr));
+      nir_instr_remove(&intr->instr);
+      return true;
+   case nir_intrinsic_global_atomic:
+      value = nir_global_atomic_2x32(b, intr->def.bit_size,
+         nir_unpack_64_2x32(b, intr->src[0].ssa), intr->src[1].ssa,
+         .atomic_op = nir_intrinsic_atomic_op(intr));
+      break;
+   case nir_intrinsic_global_atomic_swap:
+      value = nir_global_atomic_swap_2x32(b, intr->def.bit_size,
+         nir_unpack_64_2x32(b, intr->src[0].ssa), intr->src[1].ssa, intr->src[2].ssa,
+         .atomic_op = nir_intrinsic_atomic_op(intr));
+      break;
+   default:
+      return false;
+   }
+   nir_def_replace(&intr->def, value);
+   return true;
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
@@ -1157,11 +1227,18 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_opt_vectorize_io_vars, nir_var_shader_out);
 
-   NIR_PASS(_,
-            nir,
-            nir_lower_explicit_io,
-            nir_var_mem_ubo | nir_var_mem_ssbo,
-            nir_address_format_vec2_index_32bit_offset);
+   if (data->common.variable_storage_buffer_pointers) {
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
+               nir_address_format_vec2_index_32bit_offset);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+               nir_address_format_64bit_bounded_global);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               lower_bounded_global_load, nir_metadata_none, NULL);
+   } else {
+      NIR_PASS(_, nir, nir_lower_explicit_io,
+               nir_var_mem_ubo | nir_var_mem_ssbo,
+               nir_address_format_vec2_index_32bit_offset);
+   }
 
    NIR_PASS(_,
             nir,
@@ -1214,12 +1291,15 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    const nir_lower_mem_access_bit_sizes_options access_sizes = {
       .callback = pco_mem_access_size,
-      .modes = nir_var_mem_ssbo,
+      .modes = nir_var_mem_ssbo | nir_var_mem_global,
       .may_lower_unaligned_stores_to_atomics = true,
    };
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &access_sizes);
 
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
+   if (data->common.variable_storage_buffer_pointers)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               pack_global_address, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, pco_nir_lower_io);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);

@@ -272,6 +272,7 @@ typedef struct _pco_common_data {
 
    bool robust_uniform_buffer_access;
    bool robust_storage_buffer_access;
+   bool variable_storage_buffer_pointers;
    bool robust_image_access;
    bool null_descriptor;
    bool image_2d_view_of_3d;

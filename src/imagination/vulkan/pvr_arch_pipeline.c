@@ -37,6 +37,7 @@
 #include "nir/nir.h"
 #include "nir/nir_builder.h"
 #include "nir/nir_lower_blend.h"
+#include "spirv/nir_spirv.h"
 #include "pco/pco.h"
 #include "pco/pco_data.h"
 
@@ -1201,6 +1202,22 @@ pvr_remap_dynamic_rendering_inputs(nir_shader *nir,
 }
 
 /* Compiles and uploads shaders and PDS programs. */
+static bool
+pvr_uses_variable_storage_buffer_pointers(const struct pvr_device *device)
+{
+   return device->vk.enabled_features.variablePointersStorageBuffer ||
+          device->vk.enabled_features.variablePointers;
+}
+
+static struct spirv_to_nir_options
+pvr_spirv_options(const struct pvr_device *device)
+{
+   struct spirv_to_nir_options options = *pco_spirv_options();
+   if (pvr_uses_variable_storage_buffer_pointers(device))
+      options.ssbo_addr_format = nir_address_format_64bit_bounded_global;
+   return options;
+}
+
 static VkResult pvr_compute_pipeline_compile(
    struct pvr_device *const device,
    struct vk_pipeline_cache *cache,
@@ -1221,12 +1238,13 @@ static VkResult pvr_compute_pipeline_compile(
       &compute_pipeline->shader_state;
 
    VkResult result;
+   const struct spirv_to_nir_options spirv_options = pvr_spirv_options(device);
 
    result =
       vk_pipeline_shader_stage_to_nir(&device->vk,
                                       compute_pipeline->base.pipeline_flags,
                                       &pCreateInfo->stage,
-                                      pco_spirv_options(),
+                                      &spirv_options,
                                       pco_nir_options(),
                                       shader_mem_ctx,
                                       &nir);
@@ -2720,6 +2738,8 @@ static void pvr_init_descriptors(pco_data *data,
       robustness->images == VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT;
 
    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
+   data->common.variable_storage_buffer_pointers =
+      pvr_uses_variable_storage_buffer_pointers(device);
 
    data->common.image_2d_view_of_3d =
       device->vk.enabled_features.image2DViewOf3D;
@@ -3517,6 +3537,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    uint32_t vtx_dma_count = 0;
    bool build_fs_passthrough = false;
    bool robust_vertex_inputs = false;
+   const struct spirv_to_nir_options spirv_options = pvr_spirv_options(device);
 
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
       size_t stage_index = gfx_pipeline->stage_indices[stage];
@@ -3529,7 +3550,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          vk_pipeline_shader_stage_to_nir(&device->vk,
                                          gfx_pipeline->base.pipeline_flags,
                                          &pCreateInfo->pStages[stage_index],
-                                         pco_spirv_options(),
+                                         &spirv_options,
                                          pco_nir_options(),
                                          shader_mem_ctx,
                                          &nir_shaders[stage]);
