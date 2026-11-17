@@ -119,7 +119,14 @@ void pvr_physical_device_free_pipeline_cache(
 #endif /* ENABLE_SHADER_CACHE */
 }
 
+static bool pvr_physical_device_supports_vulkan14(
+   const struct pvr_physical_device *pdevice)
+{
+   return pdevice->ws->features.timestamp_buffer;
+}
+
 static void pvr_physical_device_get_supported_extensions(
+   const struct pvr_physical_device *pdevice,
    struct vk_device_extension_table *extensions)
 {
    *extensions = (struct vk_device_extension_table){
@@ -136,6 +143,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_device_group = true,
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
+      .KHR_dynamic_rendering_local_read = pvr_physical_device_supports_vulkan14(pdevice),
       .KHR_external_fence = true,
       .KHR_external_fence_fd = true,
       .KHR_external_memory = true,
@@ -226,9 +234,10 @@ static void pvr_physical_device_get_supported_extensions(
 }
 
 static void pvr_physical_device_get_supported_features(
-   const struct pvr_device_info *const dev_info,
-   struct vk_features *const features)
+   const struct pvr_physical_device *pdevice,
+   struct vk_features *features)
 {
+   const struct pvr_device_info *dev_info = &pdevice->dev_info;
    *features = (struct vk_features){
       /* Vulkan 1.0 */
       .robustBufferAccess = true,
@@ -521,19 +530,22 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.2 / VK_KHR_dynamic_rendering */
       .dynamicRendering = true,
+      .dynamicRenderingLocalRead = pvr_physical_device_supports_vulkan14(pdevice),
 
       /* VK_KHR_pipeline_executable_properties */
       .pipelineExecutableInfo = true,
    };
 }
 
-static uint32_t get_api_version(void)
+static uint32_t get_api_version(const struct pvr_physical_device *pdevice)
 {
    const uint32_t version_override = vk_get_version_override();
    if (version_override)
       return version_override;
 
-   return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
+   return VK_MAKE_API_VERSION(0, 1,
+                              pvr_physical_device_supports_vulkan14(pdevice) ? 4 : 3,
+                              VK_HEADER_VERSION);
 }
 
 static unsigned
@@ -605,7 +617,7 @@ static bool pvr_physical_device_get_properties(
 
    *properties = (struct vk_properties){
       /* Vulkan 1.0 */
-      .apiVersion = get_api_version(),
+      .apiVersion = get_api_version(pdevice),
       .driverVersion = vk_get_driver_version(),
       .vendorID = VK_VENDOR_ID_IMAGINATION,
       .deviceID = dev_info->ident.device_id,
@@ -1206,9 +1218,8 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
    pdevice->memory.memoryTypes[0].heapIndex = 0;
 
-   pvr_physical_device_get_supported_extensions(&supported_extensions);
-   pvr_physical_device_get_supported_features(&pdevice->dev_info,
-                                              &supported_features);
+   pvr_physical_device_get_supported_extensions(pdevice, &supported_extensions);
+   pvr_physical_device_get_supported_features(pdevice, &supported_features);
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,
                          VK_ERROR_INITIALIZATION_FAILED,
