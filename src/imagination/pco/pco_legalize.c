@@ -529,7 +529,10 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
    pco_builder b =
       pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
 
-   unsigned idx_reg_num = 0;
+   /* Dynamic offsets use IDX0. Rebasing a static operand must leave a
+    * dynamic address intact even when both operands feed the same sample.
+    */
+   unsigned idx_reg_num = 1;
    pco_ref idx_reg =
       pco_ref_hwreg_idx(idx_reg_num, idx_reg_num, PCO_REG_CLASS_INDEX);
 

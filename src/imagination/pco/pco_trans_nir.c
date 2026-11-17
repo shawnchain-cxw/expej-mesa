@@ -1793,7 +1793,7 @@ static pco_instr *lower_load_tex_smp_meta(trans_ctx *tctx,
 
 static pco_ref
 trans_smp_indexed_state(trans_ctx *tctx, nir_src src,
-                        pco_ref direct, bool sampler, unsigned idx)
+                        pco_ref direct, bool sampler)
 {
    nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(src.ssa);
    if (!load ||
@@ -1827,9 +1827,9 @@ trans_smp_indexed_state(trans_ctx *tctx, nir_src src,
       base = 0;
    }
 
-   pco_ref index = pco_ref_hwreg_idx(idx, idx, PCO_REG_CLASS_INDEX);
+   pco_ref index = pco_ref_hwreg_idx(0, 0, PCO_REG_CLASS_INDEX);
    pco_mbyp(&tctx->b, index, offset);
-   return pco_ref_hwreg_idx_vec(idx, base, PCO_REG_CLASS_SHARED,
+   return pco_ref_hwreg_idx_vec(0, base, PCO_REG_CLASS_SHARED,
                                 pco_ref_get_chans(direct));
 }
 
@@ -1876,8 +1876,12 @@ static pco_instr *lower_smp(trans_ctx *tctx,
       UNREACHABLE("");
    }
 
-   tex_state = trans_smp_indexed_state(tctx, intr->src[1], tex_state, false, 0);
-   smp_state = trans_smp_indexed_state(tctx, intr->src[2], smp_state, true, 1);
+   /* Use IDX0 for one dynamic state operand. The other descriptor can use
+    * the ordinary register load, leaving IDX1 for large static operands.
+    */
+   tex_state = trans_smp_indexed_state(tctx, intr->src[1], tex_state, false);
+   if (!pco_ref_is_idx_reg(tex_state))
+      smp_state = trans_smp_indexed_state(tctx, intr->src[2], smp_state, true);
 
    pco_ref shared_lod = pco_ref_null();
 
