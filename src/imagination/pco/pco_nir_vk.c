@@ -64,17 +64,19 @@ static nir_def *lower_load_vulkan_descriptor(nir_builder *b,
 
 static nir_def *array_elem_from_deref(nir_builder *b, nir_deref_instr *deref)
 {
-   unsigned array_elem = 0;
-   if (deref->deref_type != nir_deref_type_var) {
-      assert(deref->deref_type == nir_deref_type_array);
+   nir_def *elem = nir_imm_int(b, 0);
+   uint32_t stride = 1;
 
-      array_elem = nir_src_as_uint(deref->arr.index);
+   while (deref->deref_type == nir_deref_type_array) {
+      nir_def *index = nir_u2u32(b, deref->arr.index.ssa);
+      elem = nir_iadd(b, elem, nir_imul_imm(b, index, stride));
 
       deref = nir_deref_instr_parent(deref);
+      stride *= glsl_get_length(deref->type);
    }
 
    assert(deref->deref_type == nir_deref_type_var);
-   return nir_imm_int(b, array_elem);
+   return elem;
 }
 
 static inline bool is_comb_img_smp(unsigned desc_set,

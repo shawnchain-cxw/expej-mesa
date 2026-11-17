@@ -943,9 +943,10 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
    enum glsl_sampler_dim image_dim = nir_intrinsic_image_dim(intr);
    bool is_array = nir_intrinsic_image_array(intr);
    enum pipe_format format = nir_intrinsic_format(intr);
-   unsigned desc_set = nir_src_comp_as_uint(intr->src[0], 0);
-   unsigned binding = nir_src_comp_as_uint(intr->src[0], 1);
-   nir_def *elem = nir_channel(b, intr->src[0].ssa, 2);
+   nir_def *resource = intr->src[0].ssa;
+   unsigned desc_set = nir_scalar_as_uint(nir_scalar_resolved(resource, 0));
+   unsigned binding = nir_scalar_as_uint(nir_scalar_resolved(resource, 1));
+   nir_def *elem = nir_channel(b, resource, 2);
 
    if (intr->intrinsic == nir_intrinsic_image_deref_samples) {
       nir_def *tex_state = nir_load_tex_state_pco(b, ROGUE_NUM_TEXSTATE_DWORDS,
@@ -1174,12 +1175,8 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
 
    if (ia) {
       assert(!is_array);
-      nir_load_const_instr *load =
-         nir_def_as_load_const(intr->src[0].ssa);
-      bool onchip = load->def.num_components == 4;
-
-      if (onchip) {
-         unsigned ia_idx = nir_src_comp_as_uint(intr->src[0], 3);
+      if (resource->num_components == 4) {
+         unsigned ia_idx = nir_scalar_as_uint(nir_scalar_resolved(resource, 3));
          return nir_load_output(b,
                       intr->def.num_components,
                       intr->def.bit_size,

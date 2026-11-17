@@ -775,24 +775,6 @@ static unsigned fetch_resource_base_reg(const pco_common_data *common,
    return reg_index;
 }
 
-static unsigned fetch_resource_base_reg_packed(const pco_common_data *common,
-                                               uint32_t packed_desc,
-                                               unsigned elem,
-                                               unsigned *stride,
-                                               bool *is_img_smp)
-{
-   unsigned desc_set;
-   unsigned binding;
-   pco_unpack_desc(packed_desc, &desc_set, &binding);
-
-   return fetch_resource_base_reg(common,
-                                  desc_set,
-                                  binding,
-                                  elem,
-                                  stride,
-                                  is_img_smp);
-}
-
 /**
  * \brief Translates a NIR fs load_output intrinsic into PCO.
  *
@@ -1125,20 +1107,17 @@ static pco_instr *trans_atomic_shared(trans_ctx *tctx,
 }
 
 static unsigned
-fetch_indexed_descriptor_base(trans_ctx *tctx, nir_src src,
-                               unsigned *stride, bool *is_img_smp,
-                               pco_ref *offset)
+fetch_indexed_resource_base(trans_ctx *tctx, unsigned desc_set,
+                            unsigned binding, nir_scalar elem,
+                            unsigned *stride, bool *is_img_smp, pco_ref *offset)
 {
    const pco_common_data *common = &tctx->shader->data.common;
-   const nir_scalar binding = nir_scalar_resolved(src.ssa, 0);
-   const uint32_t packed_desc = nir_scalar_as_uint(binding);
-   nir_scalar elem = nir_scalar_resolved(src.ssa, 1);
    const bool constant = nir_scalar_is_const(elem);
 
    const unsigned base =
-      fetch_resource_base_reg_packed(common, packed_desc,
-                                     constant ? nir_scalar_as_uint(elem) : 0,
-                                     stride, is_img_smp);
+      fetch_resource_base_reg(common, desc_set, binding,
+                              constant ? nir_scalar_as_uint(elem) : 0,
+                              stride, is_img_smp);
 
    *offset = pco_ref_null();
    if (!constant) {
@@ -1156,6 +1135,19 @@ fetch_indexed_descriptor_base(trans_ctx *tctx, nir_src src,
    }
 
    return base;
+}
+
+static unsigned
+fetch_indexed_descriptor_base(trans_ctx *tctx, nir_src src,
+                               unsigned *stride, bool *is_img_smp,
+                               pco_ref *offset)
+{
+   const nir_scalar binding = nir_scalar_resolved(src.ssa, 0);
+   const nir_scalar elem = nir_scalar_resolved(src.ssa, 1);
+   unsigned desc_set, binding_index;
+   pco_unpack_desc(nir_scalar_as_uint(binding), &desc_set, &binding_index);
+   return fetch_indexed_resource_base(tctx, desc_set, binding_index, elem,
+                                      stride, is_img_smp, offset);
 }
 
 static pco_ref
@@ -1699,6 +1691,25 @@ static bool desc_set_binding_is_comb_img_smp(unsigned desc_set,
    return binding_data->is_img_smp;
 }
 
+static pco_instr *
+load_descriptor_words(trans_ctx *tctx, pco_ref dest, unsigned base,
+                      unsigned chans, pco_ref offset)
+{
+   if (pco_ref_is_null(offset)) {
+      pco_ref words = pco_ref_hwreg_vec(base, PCO_REG_CLASS_SHARED, chans);
+      return pco_mov(&tctx->b, dest, words, .rpt = chans);
+   }
+
+   pco_ref words[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < chans; i++)
+      words[i] = fetch_descriptor_word(tctx, base + i, offset);
+
+   if (chans == 1)
+      return pco_mov(&tctx->b, dest, words[0]);
+
+   return pco_vec(&tctx->b, dest, chans, words);
+}
+
 static pco_instr *lower_load_tex_smp_state(trans_ctx *tctx,
                                            nir_intrinsic_instr *intr,
                                            pco_ref dest,
@@ -1709,36 +1720,32 @@ static pco_instr *lower_load_tex_smp_state(trans_ctx *tctx,
    unsigned start_comp = nir_intrinsic_component(intr);
    unsigned chans = pco_ref_get_chans(dest);
    assert(start_comp + chans <= ROGUE_NUM_TEXSTATE_DWORDS);
-   unsigned elem = nir_src_as_uint(intr->src[0]);
-
-   const pco_common_data *common = &tctx->shader->data.common;
+   nir_scalar elem = nir_scalar_resolved(intr->src[0].ssa, 0);
    bool is_img_smp;
-   unsigned sh_index = fetch_resource_base_reg(common,
-                                               desc_set,
-                                               binding,
-                                               elem,
-                                               NULL,
-                                               &is_img_smp);
-   pco_ref state_words =
-      pco_ref_hwreg_vec(sh_index, PCO_REG_CLASS_SHARED, chans);
+   unsigned stride;
+   pco_ref offset;
+   const unsigned sh_index =
+      fetch_indexed_resource_base(tctx, desc_set, binding, elem, &stride,
+                                   &is_img_smp, &offset);
+   unsigned base = sh_index;
 
    /* Sampler state comes after image state and metadata in combined image
     * samplers.
     */
    if (smp && is_img_smp) {
-      state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
-      state_words = pco_ref_offset(state_words, PCO_IMAGE_META_COUNT);
+      base += ROGUE_NUM_TEXSTATE_DWORDS;
+      base += PCO_IMAGE_META_COUNT;
    }
 
    /* Gather sampler words come after standard sampler state and metadata. */
    if (smp && nir_intrinsic_flags(intr)) {
-      state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
-      state_words = pco_ref_offset(state_words, PCO_SAMPLER_META_COUNT);
+      base += ROGUE_NUM_TEXSTATE_DWORDS;
+      base += PCO_SAMPLER_META_COUNT;
    }
 
-   state_words = pco_ref_offset(state_words, start_comp);
+   base += start_comp;
 
-   return pco_mov(&tctx->b, dest, state_words, .rpt = chans);
+   return load_descriptor_words(tctx, dest, base, chans, offset);
 }
 
 static pco_instr *lower_load_tex_smp_meta(trans_ctx *tctx,
@@ -1750,32 +1757,70 @@ static pco_instr *lower_load_tex_smp_meta(trans_ctx *tctx,
    unsigned binding = nir_intrinsic_binding(intr);
    unsigned start_comp = nir_intrinsic_component(intr);
    unsigned chans = pco_ref_get_chans(dest);
-   unsigned elem = nir_src_as_uint(intr->src[0]);
-
-   const pco_common_data *common = &tctx->shader->data.common;
+   nir_scalar elem = nir_scalar_resolved(intr->src[0].ssa, 0);
    bool is_img_smp;
-   unsigned sh_index = fetch_resource_base_reg(common,
-                                               desc_set,
-                                               binding,
-                                               elem,
-                                               NULL,
-                                               &is_img_smp);
-   pco_ref state_words =
-      pco_ref_hwreg_vec(sh_index, PCO_REG_CLASS_SHARED, chans);
+   unsigned stride;
+   pco_ref offset;
+   const unsigned sh_index =
+      fetch_indexed_resource_base(tctx, desc_set, binding, elem, &stride,
+                                   &is_img_smp, &offset);
+   unsigned base = sh_index;
 
    assert(start_comp + chans <=
           (smp ? PCO_SAMPLER_META_COUNT : PCO_IMAGE_META_COUNT));
 
-   state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
+   base += ROGUE_NUM_TEXSTATE_DWORDS;
 
    if (smp && is_img_smp) {
-      state_words = pco_ref_offset(state_words, PCO_IMAGE_META_COUNT);
-      state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
+      base += PCO_IMAGE_META_COUNT;
+      base += ROGUE_NUM_TEXSTATE_DWORDS;
    }
 
-   state_words = pco_ref_offset(state_words, start_comp);
+   base += start_comp;
 
-   return pco_mov(&tctx->b, dest, state_words, .rpt = chans);
+   return load_descriptor_words(tctx, dest, base, chans, offset);
+}
+
+static pco_ref
+trans_smp_indexed_state(trans_ctx *tctx, nir_src src,
+                        pco_ref direct, bool sampler, unsigned idx)
+{
+   nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(src.ssa);
+   if (!load ||
+       load->intrinsic != (sampler ? nir_intrinsic_load_smp_state_pco :
+                                     nir_intrinsic_load_tex_state_pco))
+      return direct;
+
+   nir_scalar elem = nir_scalar_resolved(load->src[0].ssa, 0);
+   if (nir_scalar_is_const(elem))
+      return direct;
+
+   unsigned stride;
+   bool combined;
+   pco_ref offset;
+   unsigned base = fetch_indexed_resource_base(
+      tctx, nir_intrinsic_desc_set(load), nir_intrinsic_binding(load),
+      elem, &stride, &combined, &offset);
+
+   if (sampler && combined)
+      base += ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT;
+   if (sampler && nir_intrinsic_flags(load))
+      base += ROGUE_NUM_TEXSTATE_DWORDS + PCO_SAMPLER_META_COUNT;
+   base += nir_intrinsic_component(load);
+
+   if (base > UINT8_MAX) {
+      pco_ref bias = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, bias, pco_ref_imm32(base));
+      pco_ref absolute = pco_ref_new_ssa32(tctx->func);
+      pco_iadd32(&tctx->b, absolute, bias, offset, pco_ref_null());
+      offset = absolute;
+      base = 0;
+   }
+
+   pco_ref index = pco_ref_hwreg_idx(idx, idx, PCO_REG_CLASS_INDEX);
+   pco_mbyp(&tctx->b, index, offset);
+   return pco_ref_hwreg_idx_vec(idx, base, PCO_REG_CLASS_SHARED,
+                                pco_ref_get_chans(direct));
 }
 
 static pco_instr *lower_smp(trans_ctx *tctx,
@@ -1820,6 +1865,9 @@ static pco_instr *lower_smp(trans_ctx *tctx,
    default:
       UNREACHABLE("");
    }
+
+   tex_state = trans_smp_indexed_state(tctx, intr->src[1], tex_state, false, 0);
+   smp_state = trans_smp_indexed_state(tctx, intr->src[2], smp_state, true, 1);
 
    pco_ref shared_lod = pco_ref_null();
 
