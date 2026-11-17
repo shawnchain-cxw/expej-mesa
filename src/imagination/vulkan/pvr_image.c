@@ -443,9 +443,9 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                               const VkBindImageMemoryInfo *pBindInfos)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
-   uint32_t i;
+   VkResult overall_result = VK_SUCCESS;
 
-   for (i = 0; i < bindInfoCount; i++) {
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(pvr_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
       VkDeviceSize offset = pBindInfos[i].memoryOffset;
@@ -477,18 +477,16 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
       if (result == VK_SUCCESS && image->fbc)
          image->dev_addr =
             PVR_DEV_ADDR_OFFSET(image->dev_addr, image->fbc_header_size);
-      if (result != VK_SUCCESS) {
-         while (i--) {
-            VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
+      const VkBindMemoryStatusKHR *status =
+         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
+      if (status)
+         *status->pResult = result;
 
-            pvr_unbind_memory(device, image->vma);
-         }
-
-         return result;
-      }
+      if (result != VK_SUCCESS && overall_result == VK_SUCCESS)
+         overall_result = result;
    }
 
-   return VK_SUCCESS;
+   return overall_result;
 }
 
 void pvr_get_image_subresource_layout(const struct pvr_image *image,
