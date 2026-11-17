@@ -6627,7 +6627,8 @@ static void pvr_compute_update_kernel(
    struct pvr_sub_cmd_compute *const sub_cmd,
    pvr_dev_addr_t indirect_addr,
    const uint32_t global_base_group[static const PVR_WORKGROUP_DIMENSIONS],
-   const uint32_t global_workgroup_size[static const PVR_WORKGROUP_DIMENSIONS])
+   const uint32_t group_count[static const PVR_WORKGROUP_DIMENSIONS],
+   const uint32_t original_group_count[static const PVR_WORKGROUP_DIMENSIONS])
 {
    const struct pvr_physical_device *pdevice = cmd_buffer->device->pdevice;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
@@ -6647,11 +6648,17 @@ static void pvr_compute_update_kernel(
       uint32_t *pds_data;
 
       /* Upload and patch PDS data segment. */
-      pvr_cmd_buffer_upload_pds_data(cmd_buffer,
-                                     pipeline->pds_cs_data_section,
-                                     program_info->data_size_in_dwords,
-                                     16,
-                                     &pds_data_upload);
+      VkResult result =
+         pvr_cmd_buffer_upload_pds_data(cmd_buffer,
+                                        pipeline->pds_cs_data_section,
+                                        program_info->data_size_in_dwords,
+                                        16,
+                                        &pds_data_upload);
+      if (result != VK_SUCCESS) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         return;
+      }
+
       pds_data_offset = pds_data_upload.data_offset;
       pds_data = pvr_bo_suballoc_get_map_addr(pds_data_upload.pvr_bo);
 
@@ -6679,7 +6686,7 @@ static void pvr_compute_update_kernel(
 
          unsigned offset = pipeline->num_workgroups_data_patching_offset;
          for (unsigned u = 0; u < PVR_WORKGROUP_DIMENSIONS; ++u) {
-            pds_data[offset + u] = global_workgroup_size[u];
+            pds_data[offset + u] = original_group_count[u];
          }
       }
    }
@@ -6705,9 +6712,9 @@ static void pvr_compute_update_kernel(
 
       /* clang-format off */
       .global_size = {
-         global_workgroup_size[0],
-         global_workgroup_size[1],
-         global_workgroup_size[2]
+         group_count[0],
+         group_count[1],
+         group_count[2]
       },
       /* clang-format on */
    };
@@ -6768,7 +6775,8 @@ static void pvr_cmd_dispatch(
    struct pvr_cmd_buffer *const cmd_buffer,
    const pvr_dev_addr_t indirect_addr,
    const uint32_t base_group[static const PVR_WORKGROUP_DIMENSIONS],
-   const uint32_t workgroup_size[static const PVR_WORKGROUP_DIMENSIONS])
+   const uint32_t group_count[static const PVR_WORKGROUP_DIMENSIONS],
+   const uint32_t original_group_count[static const PVR_WORKGROUP_DIMENSIONS])
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    const struct pvr_compute_pipeline *compute_pipeline =
@@ -6777,7 +6785,9 @@ static void pvr_cmd_dispatch(
    struct pvr_sub_cmd_compute *sub_cmd;
    VkResult result;
 
-   pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);
+   result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);
+   if (result != VK_SUCCESS)
+      return;
 
    sub_cmd = &state->current_sub_cmd->compute;
    sub_cmd->uses_atomic_ops |= cs_data->common.uses.atomics;
@@ -6810,7 +6820,8 @@ static void pvr_cmd_dispatch(
                              sub_cmd,
                              indirect_addr,
                              base_group,
-                             workgroup_size);
+                             group_count,
+                             original_group_count);
 }
 
 void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
@@ -6828,10 +6839,50 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    if (!groupCountX || !groupCountY || !groupCountZ)
       return;
 
-   pvr_cmd_dispatch(cmd_buffer,
-                    PVR_DEV_ADDR_INVALID,
-                    (uint32_t[]){ baseGroupX, baseGroupY, baseGroupZ },
-                    (uint32_t[]){ groupCountX, groupCountY, groupCountZ });
+   const uint32_t groups[] = { groupCountX, groupCountY, groupCountZ };
+   uint32_t base[] = { baseGroupX, baseGroupY, baseGroupZ };
+   const unsigned *local_size =
+      cmd_buffer->state.compute_pipeline->cs_data.cs.workgroup_size;
+   const uint64_t invocation_count =
+      (uint64_t)groups[0] * groups[1] * groups[2] *
+      local_size[0] * local_size[1] * local_size[2];
+
+   /* Bound the size of long direct CDM jobs. Workgroups can be dispatched
+    * independently, so each part can have its own firmware completion.
+    */
+   const uint32_t max_invocations_per_job = 4 * 1024 * 1024;
+   if (invocation_count <= max_invocations_per_job) {
+      pvr_cmd_dispatch(cmd_buffer, PVR_DEV_ADDR_INVALID, base, groups, groups);
+      return;
+   }
+
+   unsigned axis = 0;
+   for (unsigned i = 1; i < ARRAY_SIZE(groups); i++) {
+      if (groups[i] > groups[axis])
+         axis = i;
+   }
+
+   /* Keep bounded command recording cost even for the largest grids. */
+   const uint32_t max_jobs_per_dispatch = 32;
+   const uint64_t invocations_per_slice = invocation_count / groups[axis];
+   const uint32_t slices_per_job =
+      MAX2(DIV_ROUND_UP(groups[axis], max_jobs_per_dispatch),
+           max_invocations_per_job / invocations_per_slice);
+   const uint32_t original_base = base[axis];
+   uint32_t part[] = { groups[0], groups[1], groups[2] };
+
+   if (pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS)
+      return;
+
+   for (uint32_t first = 0; first < groups[axis]; first += slices_per_job) {
+      base[axis] = original_base + first;
+      part[axis] = MIN2(groups[axis] - first, slices_per_job);
+
+      pvr_cmd_dispatch(cmd_buffer, PVR_DEV_ADDR_INVALID, base, part, groups);
+      if (vk_command_buffer_has_error(&cmd_buffer->vk) ||
+          pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS)
+         return;
+   }
 }
 
 void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
@@ -6846,6 +6897,7 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
    pvr_cmd_dispatch(cmd_buffer,
                     PVR_DEV_ADDR_OFFSET(buffer->dev_addr, offset),
                     (uint32_t[]){ 0, 0, 0 },
+                    (uint32_t[]){ 1, 1, 1 },
                     (uint32_t[]){ 1, 1, 1 });
 }
 
