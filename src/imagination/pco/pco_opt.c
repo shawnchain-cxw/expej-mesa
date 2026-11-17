@@ -371,6 +371,11 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
    if (pco_ref_get_chans(*from) != pco_ref_get_chans(*to))
       return false;
 
+   /* The floor modifier cannot encode floor(abs(x)) or floor(-x). */
+   if ((to->flr && (from->abs || from->neg)) ||
+       (to->abs && from->flr))
+      return false;
+
    /* See if the modifiers can be propagated. */
    unsigned to_src_index = to - to_instr->src;
    if (pco_ref_has_mods_set(*from)) {
