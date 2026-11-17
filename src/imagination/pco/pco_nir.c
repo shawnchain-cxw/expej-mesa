@@ -645,6 +645,52 @@ lower_rounding_signed_zero(nir_builder *b, nir_instr *instr, void *data)
    }
 }
 
+static bool
+needs_float_minmax_lowering(const nir_instr *instr, const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   return alu->def.bit_size == 32 &&
+          (alu->op == nir_op_fmin || alu->op == nir_op_fmax) &&
+          (nir_alu_instr_is_signed_zero_preserve(alu) ||
+           nir_alu_instr_is_nan_preserve(alu));
+}
+
+static nir_def *
+lower_float_minmax(nir_builder *b, nir_instr *instr, void *data)
+{
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *c = nir_ssa_for_alu_src(b, alu, 1);
+   nir_def *abs_a = nir_iand_imm(b, a, 0x7fffffff);
+   nir_def *abs_c = nir_iand_imm(b, c, 0x7fffffff);
+   nir_def *result = &alu->def;
+
+   /* FP32 min/max must choose the numeric operand when exactly one is NaN.
+    * Classify the operands by bits so the hardware compare cannot flush or
+    * otherwise modify their values.
+    */
+   if (nir_alu_instr_is_nan_preserve(alu)) {
+      nir_def *infinity = nir_imm_int(b, 0x7f800000);
+      result = nir_bcsel(b, nir_ult(b, infinity, abs_c), a, result);
+      result = nir_bcsel(b, nir_ult(b, infinity, abs_a), c, result);
+   }
+
+   /* Zeroes compare equal in hardware. Choose the negative zero for min and
+    * the positive zero for max when the two inputs have different signs.
+    */
+   if (nir_alu_instr_is_signed_zero_preserve(alu)) {
+      nir_def *both_zero = nir_ieq_imm(b, nir_ior(b, abs_a, abs_c), 0);
+      nir_def *zero = alu->op == nir_op_fmin ? nir_ior(b, a, c)
+                                           : nir_iand(b, a, c);
+      result = nir_bcsel(b, both_zero, zero, result);
+   }
+
+   return result;
+}
+
 static bool mask_inactive_fragment_write(nir_builder *b,
                                          nir_intrinsic_instr *intr,
                                          void *data);
@@ -660,6 +706,10 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir)
    nir_shader_lower_instructions(nir,
                                  needs_rounding_signed_zero_lowering,
                                  lower_rounding_signed_zero,
+                                 NULL);
+   nir_shader_lower_instructions(nir,
+                                 needs_float_minmax_lowering,
+                                 lower_float_minmax,
                                  NULL);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
