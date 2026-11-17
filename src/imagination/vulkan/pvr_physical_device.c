@@ -145,7 +145,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_incremental_present = PVR_USE_WSI_PLATFORM,
       .KHR_image_format_list = true,
       .KHR_imageless_framebuffer = true,
-      .KHR_index_type_uint8 = false,
+      .KHR_index_type_uint8 = true,
       .KHR_line_rasterization = true,
       .KHR_maintenance1 = true,
       .KHR_maintenance2 = true,
@@ -164,6 +164,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_shader_draw_parameters = true,
       .KHR_shader_expect_assume = true,
       .KHR_shader_float_controls = true,
+      .KHR_shader_float_controls2 = true,
       .KHR_shader_integer_dot_product = true,
       .KHR_shader_non_semantic_info = true,
       .KHR_shader_relaxed_extended_instruction = true,
@@ -194,7 +195,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_robustness = true,
       .EXT_inline_uniform_block = true,
-      .EXT_index_type_uint8 = false,
+      .EXT_index_type_uint8 = true,
       .EXT_line_rasterization = true,
       .EXT_map_memory_placed = true,
       .EXT_non_seamless_cube_map = true,
@@ -234,7 +235,7 @@ static void pvr_physical_device_get_supported_features(
       .logicOp = true,
       .multiDrawIndirect = true,
       .drawIndirectFirstInstance = true,
-      .depthClamp = false,
+      .depthClamp = true,
       .depthBiasClamp = true,
       .fillModeNonSolid = false,
       .depthBounds = false,
@@ -249,7 +250,7 @@ static void pvr_physical_device_get_supported_features(
       .occlusionQueryPrecise = false,
       .pipelineStatisticsQuery = false,
       .vertexPipelineStoresAndAtomics = false,
-      .fragmentStoresAndAtomics = false,
+      .fragmentStoresAndAtomics = true,
       .shaderTessellationAndGeometryPointSize = false,
       .shaderImageGatherExtended = false,
       .shaderStorageImageExtendedFormats = true,
@@ -465,6 +466,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_KHR_shader_expect_assume */
       .shaderExpectAssume = true,
+      .shaderFloatControls2 = true,
 
       /* VK_EXT_shader_demote_to_helper_invocation */
       .shaderDemoteToHelperInvocation = true,
@@ -603,7 +605,7 @@ static bool pvr_physical_device_get_properties(
       .maxImageDimensionCube = max_image_size,
       .maxImageArrayLayers = rogue_get_render_size_max_z(dev_info),
       .maxTexelBufferElements = 64U * 1024U,
-      .maxUniformBufferRange = 16U * 1024U,
+      .maxUniformBufferRange = 64U * 1024U,
       .maxStorageBufferRange = 128U * 1024U * 1024U,
       .maxPushConstantsSize = PVR_MAX_PUSH_CONSTANTS_SIZE,
       .maxMemoryAllocationCount = 4096U,
@@ -683,10 +685,10 @@ static bool pvr_physical_device_get_properties(
       .maxSamplerAnisotropy = 16.0f, /* Requires samplerAnisotropy */
       .maxViewports = 1U, /* Requires multiViewport */
 
-      .maxViewportDimensions[0] = MIN2(7680U, max_render_size),
-      .maxViewportDimensions[1] = MIN2(7680U, max_render_size),
-      .viewportBoundsRange[0] = -8192.0f,
-      .viewportBoundsRange[1] = 8191.0f,
+      .maxViewportDimensions[0] = max_render_size,
+      .maxViewportDimensions[1] = max_render_size,
+      .viewportBoundsRange[0] = max_render_size >= 8192U ? -15360.0f : -8192.0f,
+      .viewportBoundsRange[1] = max_render_size >= 8192U ? 15359.0f : 8191.0f,
 
       .viewportSubPixelBits = 0U,
       .minMemoryMapAlignment = pdevice->ws->page_size,
