@@ -111,6 +111,9 @@ struct pvr_render_pass {
 
    struct pvr_render_subpass *subpasses;
 
+   VkMemoryBarrier2 external_begin;
+   VkMemoryBarrier2 external_end;
+
    struct pvr_renderpass_hwsetup *hw_setup;
 
    /*  Derived and other state. */

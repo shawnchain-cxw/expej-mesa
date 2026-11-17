@@ -946,6 +946,8 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
    pass->subpass_count = pCreateInfo->subpassCount;
    pass->subpasses = subpasses;
    pass->max_sample_count = 1;
+   pass->external_begin.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+   pass->external_end.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
 
    /* Copy attachment descriptions. */
    for (uint32_t i = 0; i < pass->attachment_count; i++) {
@@ -1143,10 +1145,23 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
    /* Compute dependencies and populate dep_list and flush_on_dep. */
    for (uint32_t i = 0; i < pCreateInfo->dependencyCount; i++) {
       const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[i];
+      const VkMemoryBarrier2 *sync2 =
+         vk_find_struct_const(dep->pNext, MEMORY_BARRIER_2);
 
-      if (dep->srcSubpass != VK_SUBPASS_EXTERNAL &&
-          dep->dstSubpass != VK_SUBPASS_EXTERNAL &&
-          dep->srcSubpass != dep->dstSubpass) {
+      if (dep->srcSubpass == VK_SUBPASS_EXTERNAL ||
+          dep->dstSubpass == VK_SUBPASS_EXTERNAL) {
+         VkMemoryBarrier2 *barrier = dep->srcSubpass == VK_SUBPASS_EXTERNAL
+                                       ? &pass->external_begin
+                                       : &pass->external_end;
+
+         /* All incoming dependencies can wait before the pass and all
+          * outgoing dependencies can wait for the pass to finish.
+          */
+         barrier->srcStageMask |= sync2 ? sync2->srcStageMask : dep->srcStageMask;
+         barrier->dstStageMask |= sync2 ? sync2->dstStageMask : dep->dstStageMask;
+         barrier->srcAccessMask |= sync2 ? sync2->srcAccessMask : dep->srcAccessMask;
+         barrier->dstAccessMask |= sync2 ? sync2->dstAccessMask : dep->dstAccessMask;
+      } else if (dep->srcSubpass != dep->dstSubpass) {
          struct pvr_render_subpass *subpass = &pass->subpasses[dep->dstSubpass];
          const bool is_dep_fb_local =
             vk_subpass_dependency_is_fb_local(dep,

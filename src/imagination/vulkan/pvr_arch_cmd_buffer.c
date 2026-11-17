@@ -4240,6 +4240,20 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
    return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
 }
 
+static void pvr_render_pass_external_barrier(VkCommandBuffer command_buffer,
+                                             const VkMemoryBarrier2 *barrier)
+{
+   if (!barrier->srcStageMask || !barrier->dstStageMask)
+      return;
+
+   const VkDependencyInfo dependency = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = barrier,
+   };
+   PVR_PER_ARCH(CmdPipelineBarrier2)(command_buffer, &dependency);
+}
+
 void PVR_PER_ARCH(CmdBeginRenderPass2)(
    VkCommandBuffer commandBuffer,
    const VkRenderPassBeginInfo *pRenderPassBeginInfo,
@@ -4258,6 +4272,10 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
 
    assert(!state->render_pass_info.pass);
    assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+
+   pvr_render_pass_external_barrier(commandBuffer, &pass->external_begin);
+   if (vk_command_buffer_has_error(&cmd_buffer->vk))
+      return;
 
    /* FIXME: Create a separate function for everything using pass->subpasses,
     * look at cmd_buffer_begin_subpass() for example. */
@@ -9758,11 +9776,19 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
    /* Save the required fields before clearing render_pass_info struct. */
    attachments = state->render_pass_info.attachments;
    clear_values = state->render_pass_info.clear_values;
+   VkMemoryBarrier2 barrier = state->render_pass_info.pass->external_end;
+
+   /* Deferred attachment resolve and clear operations are transfer jobs. */
+   if (barrier.srcStageMask && state->current_sub_cmd &&
+       state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_TRANSFER &&
+       state->current_sub_cmd->transfer.serialize_with_frag)
+      barrier.srcStageMask |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
 
    memset(&state->render_pass_info, 0, sizeof(state->render_pass_info));
 
    state->render_pass_info.attachments = attachments;
    state->render_pass_info.clear_values = clear_values;
+   pvr_render_pass_external_barrier(commandBuffer, &barrier);
 }
 
 static VkResult
