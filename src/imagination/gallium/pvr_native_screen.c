@@ -7401,9 +7401,9 @@ native_snapshot_key(struct native_screen *screen, struct native_context *ctx,
    if (!view || !rast || !filter.extent[0] || !filter.extent[1] ||
        !target->pristine_clear || target->base.bind != private_bind ||
        target->base.target != PIPE_TEXTURE_2D || target->base.last_level ||
-       target->twiddled || !target->bo.map || target->texture_maps ||
-       !native_blit_rgba8(target->base.format) ||
-       target->bo.size < 128 * 1024 || target->bo.size > 4 * 1024 * 1024)
+       (target->twiddled ? !target->compression_header : !target->bo.map) ||
+       target->texture_maps || !native_blit_rgba8(target->base.format) ||
+       target->bo.size < 128 * 1024 || target->bo.size - target->compression_header > 4 * 1024 * 1024)
       return false;
 
    const struct native_resource *source = (const struct native_resource *)view->texture;
@@ -7421,6 +7421,38 @@ native_snapshot_key(struct native_screen *screen, struct native_context *ctx,
    if (!native_full_color_key(ctx, draw, pair, filter, texture, key))
       return false;
    key->source_revision = source->revision;
+   return true;
+}
+
+/* The proven full overwrite allows replacing the storage without a copy.
+ * Wait for older reads before releasing the linear allocation. */
+static bool
+native_compress_snapshot_target(struct native_screen *screen, struct native_resource *target)
+{
+   if (target->twiddled ||
+       (target->base.format != PIPE_FORMAT_R8G8B8A8_UNORM &&
+        target->base.format != PIPE_FORMAT_B8G8R8A8_UNORM) ||
+       !pvr_native_fbc_extent_supported(target->base.width0, target->base.height0) ||
+       !PVR_HAS_FEATURE(&screen->info, tpu_image_state_v2) ||
+       PVR_GET_FEATURE_VALUE(&screen->info, fbcdc_algorithm, 0) != 50)
+      return true;
+
+   size_t body = align(native_mip_layout(&target->base, 1, NULL), page_size);
+   if (body > 4 * 1024 * 1024)
+      return true;
+   size_t header = align(body / 32, page_size);
+   struct pvr_native_bo packed = {0};
+   if (native_create_resource_bo_locked(screen, &packed, body + header, 0))
+      return true;
+   if (!native_finish_draws_locked(screen)) {
+      native_compute_free_buffer(screen, &packed);
+      return false;
+   }
+   native_compute_free_buffer(screen, &target->bo);
+   target->bo = packed;
+   target->stride = 0;
+   target->twiddled = true;
+   target->compression_header = header;
    return true;
 }
 
@@ -7891,6 +7923,9 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
             native_create_resource_bo_locked(screen, &snapshot->bo, capacity + capacity / 32, 0);
          if (snapshot->bo.handle && (!snapshot->active || snapshot->owner == color ||
              native_materialize_clear(screen, snapshot->owner))) {
+            if (!native_compress_snapshot_target(screen, color))
+               return native_draw_failure("snapshot target compression");
+            surfaces[0] = native_color_surface(color, ctx->color_slice[0]);
             snapshot->owner = color;
             snapshot->key = key;
             snapshot->storage_revision = 0;
