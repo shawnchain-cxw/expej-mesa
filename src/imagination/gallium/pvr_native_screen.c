@@ -1866,8 +1866,14 @@ static bool native_can_replace_texture_storage(const struct native_resource *res
    if (res->shared || res->scanout)
       return false;
 #endif
-   return res->base.bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
-          res->bo.map && !res->twiddled && native_can_cache_texture(res, res->bo.size);
+   /* Small private twiddled images already have fence-backed retirement.
+    * A complete discard upload can fill fresh storage while reads of
+    * the original backing finish.
+    */
+   return res->bo.map && (native_can_retire_texture(res) ||
+          (!res->twiddled &&
+           res->base.bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
+           native_can_cache_texture(res, res->bo.size)));
 }
 
 static bool native_replace_resource_storage_locked(struct native_screen *screen,
@@ -1987,6 +1993,18 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    struct native_transfer *mapping = calloc(1, sizeof(*mapping));
    if (!mapping)
       return NULL;
+   /* Allocate the CPU staging before the full-discard path can replace
+    * the backing BO. A failed map must leave the old contents intact.
+    */
+   if (res->twiddled && !res->compression_header && !resolve) {
+      size_t bytes = (size_t)box->width * util_format_get_blocksize(resource->format) *
+                     box->height * box->depth;
+      mapping->linear = malloc(bytes);
+      if (!mapping->linear) {
+         free(mapping);
+         return NULL;
+      }
+   }
    struct native_screen *screen = (struct native_screen *)ctx->screen;
    mtx_lock(&screen->mutex);
    /* The GPU only reads private vertex and index buffers. A CPU read
@@ -2054,6 +2072,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    }
    mtx_unlock(&screen->mutex);
    if (!ready) {
+      free(mapping->linear);
       free(mapping);
       return NULL;
    }
@@ -2127,11 +2146,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    transfer->stride = res->twiddled ? box->width * cpp : res->stride;
    transfer->layer_stride = transfer->stride * (res->twiddled ? box->height : height);
    if (res->twiddled) {
-      mapping->linear = malloc((size_t)transfer->layer_stride * box->depth);
-      if (!mapping->linear) {
-         free(mapping);
-         return NULL;
-      }
+      assert(mapping->linear);
       /* A write-only MSAA mapping supplies one new value per pixel.
        * Unmap or explicit flush replicates it across the samples.
        */
