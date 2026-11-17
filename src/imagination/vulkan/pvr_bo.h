@@ -26,6 +26,10 @@
  * SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #ifndef PVR_BO_H
 #define PVR_BO_H
 

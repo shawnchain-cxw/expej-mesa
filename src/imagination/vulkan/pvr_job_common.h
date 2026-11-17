@@ -21,6 +21,10 @@
  * SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #ifndef PVR_JOB_COMMON_H
 #define PVR_JOB_COMMON_H
 

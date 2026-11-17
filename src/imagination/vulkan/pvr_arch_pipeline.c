@@ -24,6 +24,13 @@
  * SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ *
+ * Transform feedback backport from Mesa merge request !44385.
+ * Upstream contributions in this file by Ashish Chauhan, Simon Perretta.
+ */
+
 #include "pvr_pipeline.h"
 
 #include <assert.h>

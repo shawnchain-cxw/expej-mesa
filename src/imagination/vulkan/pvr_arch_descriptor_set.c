@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #include "pvr_descriptor_set.h"
 
 #include "vk_descriptor_update_template.h"

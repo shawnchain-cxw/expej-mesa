@@ -11,6 +11,10 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #ifndef PVR_DESCRIPTOR_SET_H
 #define PVR_DESCRIPTOR_SET_H
 

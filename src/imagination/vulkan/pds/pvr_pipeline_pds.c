@@ -21,6 +21,10 @@
  * SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>

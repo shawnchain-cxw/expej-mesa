@@ -10,6 +10,13 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ *
+ * Transform feedback backport from Mesa merge request !44385.
+ * Upstream contributions in this file by Ashish Chauhan.
+ */
+
 #include "pvr_device.h"
 
 #include "vk_log.h"

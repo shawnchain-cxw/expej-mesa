@@ -21,6 +21,10 @@
  * IN THE SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #include "vk_sync.h"
 
 #include <assert.h>

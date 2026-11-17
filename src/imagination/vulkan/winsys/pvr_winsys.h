@@ -25,6 +25,10 @@
  * SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #ifndef PVR_WINSYS_H
 #define PVR_WINSYS_H
 

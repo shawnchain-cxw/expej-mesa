@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_intrinsics_indices.h"

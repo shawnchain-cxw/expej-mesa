@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Transform feedback backport from Mesa merge request !44385.
+ * Upstream contributions in this file by Ashish Chauhan.
+ */
+
 #ifndef GE7800_H
 #define GE7800_H
 

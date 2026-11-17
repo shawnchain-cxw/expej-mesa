@@ -20,6 +20,10 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
 #ifndef WSI_COMMON_PRIVATE_H
 #define WSI_COMMON_PRIVATE_H
 

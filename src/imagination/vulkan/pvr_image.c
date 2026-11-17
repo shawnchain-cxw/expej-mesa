@@ -21,6 +21,10 @@
  * SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #include "pvr_image.h"
 
 #include <assert.h>

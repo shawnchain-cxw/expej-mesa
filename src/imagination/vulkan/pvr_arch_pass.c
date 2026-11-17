@@ -21,6 +21,10 @@
  * SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #include "pvr_pass.h"
 
 #include <stdbool.h>

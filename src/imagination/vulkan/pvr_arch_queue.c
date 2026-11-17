@@ -25,6 +25,10 @@
  * SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 /**
  * This file implements VkQueue, VkFence, and VkSemaphore
  */

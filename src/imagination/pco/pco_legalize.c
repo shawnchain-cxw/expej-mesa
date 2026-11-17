@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ *
+ * Conditional DITR pre-fence backport by Duncan Brawley.
+ * Upstream commit 31e9a56fd56183cfb92191258ec81521a9fc41c8.
+ */
+
 /**
  * \file pco_legalize.c
  *

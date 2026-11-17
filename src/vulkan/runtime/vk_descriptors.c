@@ -22,6 +22,10 @@
  * IN THE SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #include <stdlib.h>
 #include <string.h>
 #include "vk_descriptors.h"

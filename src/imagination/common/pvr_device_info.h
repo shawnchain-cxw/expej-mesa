@@ -21,6 +21,11 @@
  * SOFTWARE.
  */
 
+/*
+ * Transform feedback backport from Mesa merge request !44385.
+ * Upstream contributions in this file by Ashish Chauhan.
+ */
+
 #ifndef PVR_DEVICE_INFO_H
 #define PVR_DEVICE_INFO_H
 

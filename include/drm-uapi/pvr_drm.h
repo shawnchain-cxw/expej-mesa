@@ -1,4 +1,8 @@
 /* SPDX-License-Identifier: (GPL-2.0-only WITH Linux-syscall-note) OR MIT */
+
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
 /* Copyright (c) 2023 Imagination Technologies Ltd. */
 
 #ifndef PVR_DRM_UAPI_H

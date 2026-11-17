@@ -1,6 +1,8 @@
 # Copyright © 2024 Imagination Technologies Ltd.
 # SPDX-License-Identifier: MIT
 
+# Copyright (c) 2026 Shawn Chain (Expej modifications)
+
 from mako.template import Template, exceptions
 from pco_map import *
 

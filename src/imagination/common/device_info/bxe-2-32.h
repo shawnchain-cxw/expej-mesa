@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Transform feedback backport from Mesa merge request !44385.
+ * Upstream contributions in this file by Ashish Chauhan.
+ */
+
 #ifndef BXE_2_32_H
 #define BXE_2_32_H
 

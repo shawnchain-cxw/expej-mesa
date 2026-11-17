@@ -4,6 +4,10 @@
  */
 
 /*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
+/*
  * This file contains a variety of mesa-internal extension structs and
  * enumerants.  These are not exposed to apps but are instead used for the
  * runtime components (including meta and WSI) to communicate additional

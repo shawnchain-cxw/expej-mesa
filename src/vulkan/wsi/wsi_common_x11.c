@@ -21,6 +21,10 @@
  * IN THE SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #include <X11/Xlib-xcb.h>
 #include <X11/xshmfence.h>
 #define XK_MISCELLANY

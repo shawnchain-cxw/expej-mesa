@@ -22,6 +22,10 @@
  * IN THE SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 #ifndef VK_DESCRIPTORS_H
 #define VK_DESCRIPTORS_H
 

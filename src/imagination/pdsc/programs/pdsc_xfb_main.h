@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Transform feedback backport from Mesa merge request !44385.
+ * Upstream contributions in this file by Ashish Chauhan.
+ */
+
 #ifndef PDSC_XFB_MAIN_H
 #define PDSC_XFB_MAIN_H
 

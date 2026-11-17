@@ -21,6 +21,16 @@
  * SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ *
+ * Transform feedback backport from Mesa merge request !44385.
+ * Upstream contributions in this file by Ashish Chauhan, Frank Binns.
+ * Additional transform feedback fixes by Ashish Chauhan.
+ * Upstream commit fef00314b672e7c88b37e5054a1c7226352ec8d8.
+ * Upstream commit c2713c9474f0fc64da3a4307a9decde7122a7b85.
+ */
+
 #include "pvr_cmd_buffer.h"
 
 #include <assert.h>

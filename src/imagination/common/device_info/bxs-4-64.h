@@ -21,6 +21,11 @@
  * SOFTWARE.
  */
 
+/*
+ * Transform feedback backport from Mesa merge request !44385.
+ * Upstream contributions in this file by Ashish Chauhan.
+ */
+
 #ifndef BXS_4_64_H
 #define BXS_4_64_H
 

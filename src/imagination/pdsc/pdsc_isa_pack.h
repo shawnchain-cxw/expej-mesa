@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ *
+ * Mesa PDS compiler by Simon Perretta.
+ * Upstream commit a1c75a99f4dddf9473121ed83b0e391697de7e5f.
+ */
+
 #ifndef PDSC_ISA_PACK_H
 #define PDSC_ISA_PACK_H
 

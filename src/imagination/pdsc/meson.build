@@ -1,6 +1,9 @@
 # Copyright © 2025 Imagination Technologies Ltd.
 # SPDX-License-Identifier: MIT
 
+# Mesa PDS compiler by Simon Perretta.
+# Upstream commit a1c75a99f4dddf9473121ed83b0e391697de7e5f.
+
 inc_powervr_pdsc = include_directories(['.'])
 
 libpowervr_pdsc_files = files(

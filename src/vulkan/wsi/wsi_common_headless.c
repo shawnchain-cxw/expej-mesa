@@ -21,6 +21,10 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ */
+
 /** VK_EXT_headless_surface */
 
 #include "util/macros.h"

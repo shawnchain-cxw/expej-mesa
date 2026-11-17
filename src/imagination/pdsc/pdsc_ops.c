@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Mesa PDS compiler by Simon Perretta.
+ * Upstream commit a1c75a99f4dddf9473121ed83b0e391697de7e5f.
+ */
+
 /**
  * \file pdsc_ops.c
  *

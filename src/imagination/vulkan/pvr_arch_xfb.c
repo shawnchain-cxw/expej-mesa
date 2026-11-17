@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ *
+ * Transform feedback backport from Mesa merge request !44385.
+ * Upstream contributions in this file by Ashish Chauhan.
+ * Additional transform feedback fixes by Ashish Chauhan.
+ * Upstream commit fef00314b672e7c88b37e5054a1c7226352ec8d8.
+ */
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>

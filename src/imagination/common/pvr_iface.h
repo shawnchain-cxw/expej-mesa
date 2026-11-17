@@ -3,6 +3,15 @@
  * SPDX-License-Identifier: MIT
  */
 
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ *
+ * Transform feedback backport from Mesa merge request !44385.
+ * Upstream contributions in this file by Ashish Chauhan.
+ * Additional transform feedback fixes by Ashish Chauhan.
+ * Upstream commit c2713c9474f0fc64da3a4307a9decde7122a7b85.
+ */
+
 #ifndef PVR_IFACE_H
 #define PVR_IFACE_H
 
