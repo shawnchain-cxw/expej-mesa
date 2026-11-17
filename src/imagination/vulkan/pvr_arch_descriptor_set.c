@@ -124,6 +124,28 @@ write_image_sampler(const struct pvr_descriptor_set *set,
       VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
       image_sampler_desc.image =
          image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
+      /* A8 is sampled with U8, whose border table entry takes its value
+       * from red. For opaque black the only stored channel is alpha = 1,
+       * so the U8 entry must contain the same value as opaque white.
+       */
+      if (image_view->vk.format == VK_FORMAT_A8_UNORM &&
+          sampler->vk.border_color == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK) {
+         uint64_t border_mask;
+         uint64_t border_white;
+
+         pvr_csb_pack (&border_mask, TEXSTATE_SAMPLER_WORD0, word) {
+            word.bordercolor_index =
+               ROGUE_TEXSTATE_SAMPLER_WORD0_BORDERCOLOR_INDEX_MAX_SIZE;
+         }
+         pvr_csb_pack (&border_white, TEXSTATE_SAMPLER_WORD0, word) {
+            word.bordercolor_index = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+         }
+         image_sampler_desc.sampler.words[0] =
+            (image_sampler_desc.sampler.words[0] & ~border_mask) | border_white;
+         image_sampler_desc.sampler.gather_words[0] =
+            (image_sampler_desc.sampler.gather_words[0] & ~border_mask) |
+            border_white;
+      }
       if (image_view->sampler_words[0]) {
          for (unsigned i = 0; i < ROGUE_NUM_TEXSTATE_SAMPLER_WORDS; i++) {
             image_sampler_desc.sampler.words[i] |= image_view->sampler_words[i];
