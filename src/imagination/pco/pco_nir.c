@@ -901,11 +901,13 @@ static bool robustness_filter(const nir_intrinsic_instr *intr,
    const pco_common_data *common = data;
    switch (intr->intrinsic) {
    case nir_intrinsic_load_ubo:
+      return common->robust_uniform_buffer_access;
+
    case nir_intrinsic_load_ssbo:
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
-      return common->robust_buffer_access;
+      return common->robust_storage_buffer_access;
 
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_store:
@@ -1094,7 +1096,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL,
             NULL);
 
-   if (data->common.robust_buffer_access || data->common.robust_image_access)
+   if (data->common.robust_uniform_buffer_access ||
+       data->common.robust_storage_buffer_access ||
+       data->common.robust_image_access)
       NIR_PASS(_, nir, nir_lower_robust_access, robustness_filter, &data->common);
 
    if (data->common.null_descriptor) {
@@ -1328,7 +1332,7 @@ static void gather_ubo_preloads(nir_shader *nir, pco_common_data *common)
    if (!debug_get_bool_option("PVR_UBO_PRELOAD", true) || nir->info.internal ||
        (nir->info.stage != MESA_SHADER_VERTEX &&
         nir->info.stage != MESA_SHADER_FRAGMENT) || nir->info.writes_memory ||
-       common->uses.barriers || common->robust_buffer_access ||
+       common->uses.barriers || common->robust_uniform_buffer_access ||
        common->null_descriptor)
       return;
 

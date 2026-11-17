@@ -251,12 +251,13 @@ static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
    struct pvr_device *const device,
    const VkAllocationCallbacks *const allocator,
    struct pvr_pds_vertex_primary_program_input *const input,
+   bool robust_vertex_inputs,
    struct pvr_pds_attrib_program *const program_out)
 {
    const size_t const_entries_size_in_bytes =
       pvr_pds_get_max_vertex_program_const_map_size_in_bytes(
          &device->pdevice->dev_info,
-         device->vk.enabled_features.robustBufferAccess);
+         robust_vertex_inputs);
    struct pvr_pds_upload *const program = &program_out->program;
    struct pvr_pds_info *const info = &program_out->info;
    struct pvr_const_map_entry *new_entries;
@@ -283,7 +284,7 @@ static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
       input,
       NULL,
       info,
-      device->vk.enabled_features.robustBufferAccess,
+      robust_vertex_inputs,
       &device->pdevice->dev_info);
 
    code_size_in_dwords = info->code_size_in_dwords;
@@ -304,7 +305,7 @@ static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
       input,
       staging_buffer,
       info,
-      device->vk.enabled_features.robustBufferAccess,
+      robust_vertex_inputs,
       &device->pdevice->dev_info);
 
    assert(info->code_size_in_dwords <= code_size_in_dwords);
@@ -422,6 +423,7 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
    const struct pvr_pds_vertex_dma
       dma_descriptions[static const PVR_MAX_VERTEX_ATTRIB_DMAS],
    uint32_t dma_count,
+   bool robust_vertex_inputs,
    pvr_pds_attrib_programs_array_ptr programs_out_ptr)
 {
    struct pvr_pds_vertex_primary_program_input input = {
@@ -429,7 +431,7 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
       .dma_count = dma_count,
    };
    struct pvr_pds_vertex_dma merged_dma[PVR_MAX_VERTEX_ATTRIB_DMAS];
-   if (!device->vk.enabled_features.robustBufferAccess &&
+   if (!robust_vertex_inputs &&
        !device->vk.enabled_features.legacyVertexAttributes &&
        debug_get_bool_option("PVR_COALESCE_VERTEX_DMA", true)) {
       input.dma_count = pvr_coalesce_vertex_dmas(dma_descriptions, dma_count,
@@ -438,7 +440,7 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
    }
    if (debug_get_bool_option("PVR_VERTEX_DMA_STATS", false))
       mesa_logi("PVR_VERTEX_DMA input=%u merged=%u robust=%u", dma_count,
-                input.dma_count, device->vk.enabled_features.robustBufferAccess);
+                input.dma_count, robust_vertex_inputs);
 
    uint32_t usc_temp_count = shader_data->common.temps;
    struct pvr_pds_attrib_program *const programs_out = *programs_out_ptr;
@@ -510,6 +512,7 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
          pvr_pds_vertex_attrib_program_create_and_upload(device,
                                                          allocator,
                                                          &input,
+                                                         robust_vertex_inputs,
                                                          &programs_out[i]);
       if (result != VK_SUCCESS) {
          for (uint32_t j = 0; j < i; j++) {
@@ -1020,6 +1023,7 @@ pvr_preprocess_shader_data(pco_data *data,
                            const void *pCreateInfo,
                            struct vk_pipeline_layout *layout,
                            const struct vk_graphics_pipeline_state *state,
+                           const struct vk_pipeline_robustness_state *robustness,
                            struct usc_mrt_setup *mrt_setup);
 
 
@@ -1153,11 +1157,15 @@ static VkResult pvr_compute_pipeline_compile(
 
    pvr_early_init_shader_data(&shader_data, nir, pCreateInfo);
    pco_preprocess_nir(pco_ctx, nir);
+   struct vk_pipeline_robustness_state robustness;
+   vk_pipeline_robustness_state_fill(&device->vk, &robustness,
+                                      pCreateInfo->pNext, pCreateInfo->stage.pNext);
    pvr_preprocess_shader_data(&shader_data,
                               nir,
                               pCreateInfo,
                               layout,
                               NULL,
+                              &robustness,
                               NULL);
 
    const struct lower_ycbcr_state ycbcr_state = {
@@ -2622,12 +2630,16 @@ static void pvr_alloc_cs_shmem(pco_data *data, nir_shader *nir)
 
 static void pvr_init_descriptors(pco_data *data,
                                  nir_shader *nir,
-                                 struct vk_pipeline_layout *layout)
+                                 struct vk_pipeline_layout *layout,
+                                 const struct vk_pipeline_robustness_state *robustness)
 {
    const struct pvr_device *device = vk_to_pvr_device(layout->base.device);
-   data->common.robust_buffer_access =
-      device->vk.enabled_features.robustBufferAccess;
-   data->common.robust_image_access = device->vk.enabled_features.robustImageAccess;
+   data->common.robust_uniform_buffer_access =
+      robustness->uniform_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+   data->common.robust_storage_buffer_access =
+      robustness->storage_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+   data->common.robust_image_access =
+      robustness->images == VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT;
 
    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
 
@@ -2842,6 +2854,7 @@ pvr_preprocess_shader_data(pco_data *data,
                            const void *pCreateInfo,
                            struct vk_pipeline_layout *layout,
                            const struct vk_graphics_pipeline_state *state,
+                           const struct vk_pipeline_robustness_state *robustness,
                            struct usc_mrt_setup *mrt_setup)
 {
    const VkGraphicsPipelineCreateInfo *pGraphicsCreateInfo = pCreateInfo;
@@ -2920,7 +2933,7 @@ pvr_preprocess_shader_data(pco_data *data,
       UNREACHABLE("");
    }
 
-   pvr_init_descriptors(data, nir, layout);
+   pvr_init_descriptors(data, nir, layout, robustness);
 
    /* TODO: common things, like large constants being put into shareds. */
 }
@@ -3425,6 +3438,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    struct pvr_pds_vertex_dma vtx_dma_descriptions[PVR_MAX_VERTEX_ATTRIB_DMAS];
    uint32_t vtx_dma_count = 0;
    bool build_fs_passthrough = false;
+   bool robust_vertex_inputs = false;
 
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
       size_t stage_index = gfx_pipeline->stage_indices[stage];
@@ -3505,11 +3519,21 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       if (!nir_shaders[stage])
          continue;
 
+      const size_t stage_index = gfx_pipeline->stage_indices[stage];
+      const void *stage_next = stage_index == ~0 ? NULL : pCreateInfo->pStages[stage_index].pNext;
+      struct vk_pipeline_robustness_state robustness;
+      vk_pipeline_robustness_state_fill(&device->vk, &robustness,
+                                         pCreateInfo->pNext, stage_next);
+      if (stage == MESA_SHADER_VERTEX)
+         robust_vertex_inputs = robustness.vertex_inputs ==
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+
       pvr_preprocess_shader_data(&shader_data[stage],
                                  nir_shaders[stage],
                                  pCreateInfo,
                                  layout,
                                  state,
+                                 &robustness,
                                  &mrt_setup);
 
       const struct lower_ycbcr_state ycbcr_state = {
@@ -3701,6 +3725,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       &gfx_pipeline->vs_data,
       vtx_dma_descriptions,
       vtx_dma_count,
+      robust_vertex_inputs,
       &vertex_state->pds_attrib_programs);
    if (result != VK_SUCCESS)
       goto err_free_frag_descriptor_program;

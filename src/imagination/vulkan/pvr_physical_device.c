@@ -196,6 +196,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_robustness = true,
+      .EXT_pipeline_robustness = true,
       .EXT_inline_uniform_block = true,
       .EXT_index_type_uint8 = true,
       .EXT_line_rasterization = true,
@@ -382,6 +383,7 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustBufferAccess2 = false,
       .robustImageAccess = true,
+      .pipelineRobustness = true,
       .robustImageAccess2 = false,
       .nullDescriptor = true,
 
@@ -824,6 +826,16 @@ static bool pvr_physical_device_get_properties(
 
       /* VK_EXT_map_memory_placed */
       .minPlacedMemoryMapAlignment = pdevice->ws->page_size,
+
+      /* Vulkan 1.4 / VK_EXT_pipeline_robustness */
+      .defaultRobustnessStorageBuffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      .defaultRobustnessUniformBuffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      .defaultRobustnessVertexInputs =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      .defaultRobustnessImages =
+         VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT,
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = true,
