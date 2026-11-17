@@ -1021,6 +1021,13 @@ static void pvr_pbe_setup_swizzle(const struct pvr_transfer_cmd *transfer_cmd,
    state->usc_pixel_width = MAX2(pixel_size, 1U);
 
    switch (dst->vk_format) {
+   case VK_FORMAT_A8_UNORM:
+      surf_params->swizzle[0U] = PIPE_SWIZZLE_X;
+      surf_params->swizzle[1U] = PIPE_SWIZZLE_0;
+      surf_params->swizzle[2U] = PIPE_SWIZZLE_0;
+      surf_params->swizzle[3U] = PIPE_SWIZZLE_0;
+      break;
+
    case VK_FORMAT_X8_D24_UNORM_PACK32:
    case VK_FORMAT_D24_UNORM_S8_UINT:
    case VK_FORMAT_S8_UINT:
@@ -1685,7 +1692,13 @@ static inline VkResult pvr_image_state_set_codegen_defaults(
    if (surface->fbc)
       info.flags |= PVR_TEXFLAGS_FBC;
 
-   if (surface->vk_format == VK_FORMAT_S8_UINT &&
+   if (dst_vk_format == VK_FORMAT_A8_UNORM) {
+      /* Route source alpha to the only channel the transfer program keeps. */
+      info.swizzle[0U] = pvr_get_format_swizzle(info.format)[3];
+      info.swizzle[1U] = PIPE_SWIZZLE_0;
+      info.swizzle[2U] = PIPE_SWIZZLE_0;
+      info.swizzle[3U] = PIPE_SWIZZLE_0;
+   } else if (surface->vk_format == VK_FORMAT_S8_UINT &&
        (dst_vk_format == VK_FORMAT_D24_UNORM_S8_UINT ||
         dst_vk_format == VK_FORMAT_S8_UINT)) {
       info.swizzle[0U] = PIPE_SWIZZLE_X;
@@ -2669,6 +2682,8 @@ static VkResult pvr_pack_clear_color(VkFormat format,
    case ROGUE_PBESTATE_PACKMODE_U8:
       if (format == VK_FORMAT_S8_UINT)
          pkd_color[0] = color[1].ui & 0xFFU;
+      else if (format == VK_FORMAT_A8_UNORM)
+         pkd_color[0] = (uint32_t)pvr_float_to_f16(color[3].f, false);
       else if (pbe_norm)
          pkd_color[0] = (uint32_t)pvr_float_to_f16(color[0].f, false);
       else

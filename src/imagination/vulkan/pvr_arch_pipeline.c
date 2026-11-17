@@ -2561,7 +2561,11 @@ static void pvr_init_fs_blend(pco_data *data,
    for (unsigned u = 0; u < count; ++u) {
       const struct vk_color_blend_attachment_state *rt = &cb->attachments[u];
       gl_frag_result location = FRAG_RESULT_DATA0 + u;
-      blend_opts->rt[u].format = data->fs.output_formats[location];
+      enum pipe_format format = data->fs.output_formats[location];
+      /* Blend in the four-lane tile representation so alpha is retained. */
+      blend_opts->rt[u].format = format == PIPE_FORMAT_A8_UNORM
+                                   ? PIPE_FORMAT_R8G8B8A8_UNORM
+                                   : format;
 
       if (cb->logic_op_enable) {
          /* No blending, but we get the colour mask below */
