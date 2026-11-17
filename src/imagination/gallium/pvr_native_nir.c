@@ -492,6 +492,34 @@ static bool native_match_scaled_sample(nir_scalar value, nir_scalar input,
           native_float_in_range(factor, minimum, maximum);
 }
 
+/* PCK with U8888 scaling implements packUnorm4x8's own [0, 1] clamp.
+ * A scalar may pass through one vector construction on the way to the pack.
+ */
+static bool native_consumed_by_unorm8_pack(const nir_def *value, bool follow_vec)
+{
+   if (nir_def_used_by_if(value))
+      return false;
+
+   nir_foreach_use(use, value) {
+      nir_instr *consumer = nir_src_parent_instr(use);
+      if (consumer->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(consumer);
+         if (intr->intrinsic != nir_intrinsic_pack_pco ||
+             !util_format_is_rgba8_variant(util_format_description(nir_intrinsic_format(intr))) ||
+             !util_format_is_unorm(nir_intrinsic_format(intr)))
+            return false;
+      } else if (follow_vec && consumer->type == nir_instr_type_alu) {
+         nir_alu_instr *vec = nir_instr_as_alu(consumer);
+         if (!nir_op_is_vec_or_mov(vec->op) ||
+             !native_consumed_by_unorm8_pack(&vec->def, false))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
 /* Combine the powers in a piecewise curve on a normalized input:
  *   pow(x < t ? k*x : pow(a*x+c, p), q)
  * becomes one power with a selected base and exponent. The high base is
@@ -556,9 +584,11 @@ static bool native_fuse_piecewise_power(nir_builder *b, nir_alu_instr *alu,
    nir_def *exponent = nir_bcsel(b, cond, nir_imm_float(b, outer_exponent),
                                      nir_imm_float(b, inner_exponent * outer_exponent));
    nir_def *power = nir_fexp2(b, nir_fmul(b, nir_flog2(b, base), exponent));
+   if (!native_consumed_by_unorm8_pack(&alu->def, true))
+      power = nir_fsat(b, power);
    nir_def *zero = nir_imm_float(b, 0.0f);
    nir_def_replace(&alu->def,
-                   nir_bcsel(b, nir_flt(b, zero, base), nir_fsat(b, power), zero));
+                   nir_bcsel(b, nir_flt(b, zero, base), power, zero));
    return true;
 }
 
