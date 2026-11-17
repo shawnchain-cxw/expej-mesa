@@ -151,6 +151,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_maintenance2 = true,
       .KHR_maintenance3 = true,
       .KHR_maintenance4 = true,
+      .KHR_maintenance5 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_executable_properties = true,
@@ -347,6 +348,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.3 / VK_KHR_maintenance4 */
       .maintenance4 = true,
+      .maintenance5 = true,
       .inlineUniformBlock = true,
       .synchronization2 = true,
       .subgroupSizeControl = true,

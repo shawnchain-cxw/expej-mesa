@@ -519,6 +519,31 @@ void pvr_GetImageSubresourceLayout(VkDevice device,
    pvr_get_image_subresource_layout(image, subresource, layout);
 }
 
+void pvr_GetImageSubresourceLayout2KHR(VkDevice device,
+                                        VkImage image,
+                                        const VkImageSubresource2KHR *pSubresource,
+                                        VkSubresourceLayout2KHR *pLayout)
+{
+   pvr_GetImageSubresourceLayout(device, image, &pSubresource->imageSubresource,
+                                 &pLayout->subresourceLayout);
+}
+
+void pvr_GetDeviceImageSubresourceLayoutKHR(
+   VkDevice _device,
+   const VkDeviceImageSubresourceInfoKHR *pInfo,
+   VkSubresourceLayout2KHR *pLayout)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   struct pvr_image image = { 0 };
+
+   vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
+   pvr_image_init(device, pInfo->pCreateInfo, &image);
+   pvr_get_image_subresource_layout(&image, &pInfo->pSubresource->imageSubresource,
+                                    &pLayout->subresourceLayout);
+   pvr_image_fini(device, &image);
+   vk_image_finish(&image.vk);
+}
+
 /* Leave this at the very end, to avoid leakage of HW-defs here */
 #define PVR_BUILD_ARCH_ROGUE
 #include "pvr_csb.h"

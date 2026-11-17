@@ -268,8 +268,10 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0U; i < pBlitImageInfo->regionCount; i++) {
       const VkImageBlit2 *region = &pBlitImageInfo->pRegions[i];
 
-      assert(region->srcSubresource.layerCount ==
-             region->dstSubresource.layerCount);
+      const uint32_t layers =
+         vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
+      assert(layers ==
+             vk_image_subresource_layer_count(&dst->vk, &region->dstSubresource));
       const bool inverted_dst_z =
          (region->dstOffsets[1].z < region->dstOffsets[0].z);
       const bool inverted_src_z =
@@ -364,7 +366,7 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
       initial_depth_offset =
          (inverted_dst_z ? max_src_z : min_src_z) + (0.5f * z_slice_stride);
 
-      for (uint32_t j = 0U; j < region->srcSubresource.layerCount; j++) {
+      for (uint32_t j = 0U; j < layers; j++) {
          struct pvr_transfer_cmd_surface src_surface = { 0 };
          struct pvr_transfer_cmd_surface dst_surface = { 0 };
          VkRect2D src_rect;
@@ -917,10 +919,12 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
    buffer_slice_size = height_in_blks * row_length;
    buffer_layer_size = buffer_slice_size * region->imageExtent.depth;
 
+   const uint32_t layers =
+      vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
    for (uint32_t i = 0; i < region->imageExtent.depth; i++) {
       const uint32_t depth = i + (uint32_t)region->imageOffset.z;
 
-      for (uint32_t j = 0; j < region->imageSubresource.layerCount; j++) {
+      for (uint32_t j = 0; j < layers; j++) {
          const VkDeviceSize buffer_offset = region->bufferOffset +
                                             (j * buffer_layer_size) +
                                             (i * buffer_slice_size);

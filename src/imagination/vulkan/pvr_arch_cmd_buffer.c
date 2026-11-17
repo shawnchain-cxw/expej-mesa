@@ -3610,6 +3610,18 @@ void PVR_PER_ARCH(CmdBindIndexBuffer)(VkCommandBuffer commandBuffer,
    state->dirty.index_buffer_binding = true;
 }
 
+void PVR_PER_ARCH(CmdBindIndexBuffer2KHR)(VkCommandBuffer commandBuffer,
+                                          VkBuffer buffer,
+                                          VkDeviceSize offset,
+                                          VkDeviceSize size,
+                                          VkIndexType indexType)
+{
+   /* Out-of-range index fetches are undefined without robustBufferAccess2.
+    * The address and type used for valid fetches match CmdBindIndexBuffer.
+    */
+   PVR_PER_ARCH(CmdBindIndexBuffer)(commandBuffer, buffer, offset, indexType);
+}
+
 static void update_push_constants(struct pvr_push_constants *push_consts,
                                   uint32_t offset,
                                   uint32_t size,
