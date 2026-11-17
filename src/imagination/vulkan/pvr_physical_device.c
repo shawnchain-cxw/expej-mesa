@@ -123,6 +123,9 @@ static void pvr_physical_device_get_supported_extensions(
    struct vk_device_extension_table *extensions)
 {
    *extensions = (struct vk_device_extension_table){
+      .KHR_8bit_storage = true,
+      .KHR_16bit_storage = true,
+      .KHR_shader_float16_int8 = true,
       .KHR_bind_memory2 = true,
       .KHR_buffer_device_address = true,
       .KHR_copy_commands2 = true,
@@ -268,7 +271,7 @@ static void pvr_physical_device_get_supported_features(
       .shaderCullDistance = true,
       .shaderFloat64 = false,
       .shaderInt64 = false,
-      .shaderInt16 = false,
+      .shaderInt16 = true,
       .shaderResourceResidency = false,
       .shaderResourceMinLod = false,
       .sparseBinding = false,
@@ -284,7 +287,7 @@ static void pvr_physical_device_get_supported_features(
       .inheritedQueries = false,
 
       /* Vulkan 1.1 */
-      .storageBuffer16BitAccess = false,
+      .storageBuffer16BitAccess = true,
       .uniformAndStorageBuffer16BitAccess = false,
       .storagePushConstant16 = false,
       .storageInputOutput16 = false,
@@ -295,13 +298,13 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.2 */
       .samplerMirrorClampToEdge = true,
       .drawIndirectCount = false,
-      .storageBuffer8BitAccess = false,
+      .storageBuffer8BitAccess = true,
       .uniformAndStorageBuffer8BitAccess = false,
       .storagePushConstant8 = false,
       .shaderBufferInt64Atomics = false,
       .shaderSharedInt64Atomics = false,
       .shaderFloat16 = false,
-      .shaderInt8 = false,
+      .shaderInt8 = true,
       .descriptorIndexing = false,
       .shaderInputAttachmentArrayDynamicIndexing = false,
       .shaderUniformTexelBufferArrayDynamicIndexing = false,

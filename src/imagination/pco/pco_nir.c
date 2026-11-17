@@ -38,6 +38,10 @@ static const struct spirv_to_nir_options spirv_options = {
 
 /** NIR options. */
 static const nir_shader_compiler_options nir_options = {
+   .lower_pack_32_2x16_split = true,
+   .lower_unpack_32_2x16_split = true,
+   .lower_extract_byte = true,
+   .lower_extract_word = true,
    .discard_is_demote = true,
    .fuse_ffma32 = true,
 
@@ -455,6 +459,48 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    return true;
 }
 
+/* PCO integer ALU instructions work on 32-bit registers. Keep narrow
+ * storage and bitcasts intact, and widen only arithmetic and comparisons.
+ */
+static unsigned
+pco_lower_int_bit_size(const nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return 0;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   const nir_op_info *info = &nir_op_infos[alu->op];
+
+   if (info->is_conversion || nir_op_is_vec_or_mov(alu->op) ||
+       alu->op == nir_op_bcsel)
+      return 0;
+
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      const nir_alu_type type = info->input_types[i];
+      if (nir_alu_type_get_type_size(type) || type == nir_type_bool)
+         continue;
+      if (type != nir_type_int && type != nir_type_uint)
+         return 0;
+   }
+
+   const nir_alu_type out = nir_alu_type_get_base_type(info->output_type);
+   if (out != nir_type_uint && out != nir_type_int && out != nir_type_bool)
+      return 0;
+
+   if (!nir_alu_type_get_type_size(info->output_type) &&
+       (alu->def.bit_size == 8 || alu->def.bit_size == 16))
+      return 32;
+
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      const unsigned bits = alu->src[i].src.ssa->bit_size;
+      if (!nir_alu_type_get_type_size(info->input_types[i]) &&
+          (bits == 8 || bits == 16))
+         return 32;
+   }
+
+   return 0;
+}
+
 static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, bool algebraic)
 {
    bool progress;
@@ -697,6 +743,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir)
             UINT32_MAX);
 
    pco_nir_opt(ctx, nir, true);
+   NIR_PASS(_, nir, nir_lower_bit_size, pco_lower_int_bit_size, NULL);
    NIR_PASS(_, nir, nir_opt_idiv_const, 32);
    NIR_PASS(_,
             nir,
@@ -1026,6 +1073,25 @@ static bool can_group_sample_loads(nir_shader *nir)
  * \param[in,out] nir NIR shader.
  * \param[in,out] data Shader data.
  */
+/* Rogue buffer loads read dwords. Reuse NIR's aligned load and masked
+ * store lowering for integer storage with smaller component sizes.
+ */
+static nir_mem_access_size_align
+pco_mem_access_size(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size,
+                    uint32_t align_mul, uint32_t align_offset,
+                    bool offset_is_const, enum gl_access_qualifier access,
+                    const void *data)
+{
+   const unsigned align = align_offset ? MIN2(align_mul, align_offset & -align_offset)
+                                       : align_mul;
+   return (nir_mem_access_size_align){
+      .num_components = bit_size < 32 ? 1 : MIN2(4, bytes / (bit_size / 8)),
+      .bit_size = MAX2(bit_size, 32),
+      .align = bit_size < 32 ? 4 : MIN2(align, 4),
+      .shift = nir_mem_access_shift_method_scalar,
+   };
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
@@ -1110,6 +1176,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (can_group_sample_loads(nir))
       NIR_PASS(_, nir, nir_opt_group_loads, nir_group_same_resource_only, 8);
+
+   const nir_lower_mem_access_bit_sizes_options access_sizes = {
+      .callback = pco_mem_access_size,
+      .modes = nir_var_mem_ssbo,
+      .may_lower_unaligned_stores_to_atomics = true,
+   };
+   NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &access_sizes);
 
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
    NIR_PASS(_, nir, pco_nir_lower_io);
@@ -1645,6 +1718,15 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    } while (progress);
 
    pco_nir_opt(ctx, nir, false);
+
+   bool lowered_int = false;
+   NIR_PASS(lowered_int, nir, nir_lower_bit_size, pco_lower_int_bit_size, NULL);
+   if (lowered_int) {
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
        !nir->info.float_controls_execution_mode && fegetround() == FE_TONEAREST) {

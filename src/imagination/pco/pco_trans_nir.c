@@ -3118,6 +3118,36 @@ trans_trig(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
 }
 
 static pco_instr *
+trans_int_conv(trans_ctx *tctx, pco_ref dest, pco_ref src, bool sign_extend)
+{
+   const unsigned src_bits = pco_ref_get_bits(src);
+   const unsigned dest_bits = pco_ref_get_bits(dest);
+   src = pco_ref_bits(src, 32);
+   dest = pco_ref_bits(dest, 32);
+
+   if (sign_extend && src_bits < dest_bits) {
+      pco_ref shifted = pco_ref_new_ssa32(tctx->func);
+      pco_ref amount = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, amount, pco_ref_imm32(32 - src_bits));
+      trans_shift(tctx, nir_op_ishl, shifted, src, amount);
+
+      if (dest_bits == 32)
+         return trans_shift(tctx, nir_op_ishr, dest, shifted, amount);
+
+      src = pco_ref_new_ssa32(tctx->func);
+      trans_shift(tctx, nir_op_ishr, src, shifted, amount);
+   }
+
+   const unsigned retained_bits = sign_extend ? dest_bits : MIN2(src_bits, dest_bits);
+   if (retained_bits == 32)
+      return pco_mov(&tctx->b, dest, src);
+
+   pco_ref mask = pco_ref_new_ssa32(tctx->func);
+   pco_movi32(&tctx->b, mask, pco_ref_imm32(BITFIELD_MASK(retained_bits)));
+   return trans_logical(tctx, nir_op_iand, dest, src, mask);
+}
+
+static pco_instr *
 trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
 {
    bool roundzero;
@@ -3127,9 +3157,11 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
    switch (op) {
    /* b2* ops are just sels. */
    case nir_op_b2f32:
+   case nir_op_b2i8:
+   case nir_op_b2i16:
    case nir_op_b2i32:
       return pco_bcsel(&tctx->b,
-                       dest,
+                       pco_ref_bits(dest, 32),
                        src,
                        op == nir_op_b2f32 ? pco_fone : pco_one,
                        pco_zero);
@@ -3158,6 +3190,21 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
       src = pco_ref_bits(src, 32);
       break;
 
+   case nir_op_f2i8:
+   case nir_op_f2i16:
+   case nir_op_f2u8:
+   case nir_op_f2u16: {
+      bool signed_result = op == nir_op_f2i8 || op == nir_op_f2i16;
+      if (pco_ref_get_bits(src) != 32) {
+         pco_ref full = pco_ref_new_ssa32(tctx->func);
+         trans_conv(tctx, nir_op_f2f32, full, src);
+         src = full;
+      }
+      pco_ref full = pco_ref_new_ssa32(tctx->func);
+      trans_conv(tctx, signed_result ? nir_op_f2i32 : nir_op_f2u32, full, src);
+      return trans_int_conv(tctx, dest, full, signed_result);
+   }
+
    case nir_op_f2i32:
    case nir_op_f2i32_rtne:
    case nir_op_f2u32:
@@ -3166,18 +3213,23 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
       unpck = false;
       break;
 
-   /* Just consume/treat as 32-bit for now. */
-   /* TODO: support non-32 bit vars. */
+   case nir_op_i2i8:
    case nir_op_i2i16:
    case nir_op_i2i32:
+      return trans_int_conv(tctx, dest, src, true);
+
+   case nir_op_u2u8:
    case nir_op_u2u16:
    case nir_op_u2u32:
-      dest = pco_ref_bits(dest, 32);
-      src = pco_ref_bits(src, 32);
-      return pco_mov(&tctx->b, dest, src);
+      return trans_int_conv(tctx, dest, src, false);
 
    case nir_op_i2f32:
    case nir_op_u2f32:
+      if (pco_ref_get_bits(src) < 32) {
+         pco_ref full = pco_ref_new_ssa32(tctx->func);
+         trans_int_conv(tctx, full, src, op == nir_op_i2f32);
+         src = full;
+      }
       roundzero = tctx->ftz32b;
       pck_fmt = (op == nir_op_u2f32) ? PCO_PCK_FMT_U32 : PCO_PCK_FMT_S32;
       unpck = true;
@@ -3512,18 +3564,26 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_b2f32:
+   case nir_op_b2i8:
+   case nir_op_b2i16:
    case nir_op_b2i32:
    case nir_op_f2f16:
    case nir_op_f2f16_rtne:
    case nir_op_f2f16_rtz:
    case nir_op_f2f32:
+   case nir_op_f2i8:
+   case nir_op_f2i16:
+   case nir_op_f2u8:
+   case nir_op_f2u16:
    case nir_op_f2i32:
    case nir_op_f2i32_rtne:
    case nir_op_f2u32:
    case nir_op_i2f32:
+   case nir_op_i2i8:
    case nir_op_i2i16:
    case nir_op_i2i32:
    case nir_op_u2f32:
+   case nir_op_u2u8:
    case nir_op_u2u16:
    case nir_op_u2u32:
       instr = trans_conv(tctx, alu->op, dest, src[0]);
