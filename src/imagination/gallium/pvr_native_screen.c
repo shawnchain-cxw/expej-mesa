@@ -116,7 +116,7 @@ enum {
    /* Keep 32 fence lifetimes while fitting medium batches in a single
     * slot. Splitting a batch can require reloading its attachments. */
    short_render_slots = 30, short_render_draws = 40,
-   client_slot_draws = 100,
+   client_slot_draws = 150,
    client_slot_count = full_render_slots + short_render_slots * short_render_draws / client_slot_draws,
    render_slots = full_render_slots + short_render_slots,
    render_draws = full_render_slots * full_render_draws + short_render_slots * short_render_draws,
