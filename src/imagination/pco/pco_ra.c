@@ -41,6 +41,58 @@ struct live_range {
    unsigned end;
 };
 
+static int
+compare_range_starts(const void *a, const void *b)
+{
+   uint64_t left = *(const uint64_t *)a;
+   uint64_t right = *(const uint64_t *)b;
+   return (left > right) - (left < right);
+}
+
+static void
+add_live_range_interference(struct ra_graph *graph,
+                            const struct live_range *ranges,
+                            unsigned count)
+{
+   uint64_t *starts = ralloc_array(graph, uint64_t, count);
+   unsigned *active = ralloc_array(starts, unsigned, count);
+   unsigned num_starts = 0;
+   unsigned num_active = 0;
+
+   /* Order by start position, breaking ties by node number. */
+   for (unsigned node = 0; node < count; ++node) {
+      if (ranges[node].start != ~0U)
+         starts[num_starts++] = ((uint64_t)ranges[node].start << 32) | node;
+   }
+   qsort(starts, num_starts, sizeof(*starts), compare_range_starts);
+
+   for (unsigned i = 0; i < num_starts; ++i) {
+      unsigned node = (uint32_t)starts[i];
+      const struct live_range range = ranges[node];
+      unsigned retained = 0;
+
+      for (unsigned j = 0; j < num_active; ++j) {
+         unsigned other = active[j];
+         if (ranges[other].end <= range.start)
+            continue;
+
+         active[retained++] = other;
+         if (ranges[other].start < range.end &&
+             ranges[MAX2(other, node)].end != ~0U)
+            ra_add_node_interference(graph, other, node);
+      }
+
+      /* A zero-length range may conflict with a range spanning it, but
+       * cannot reach any later start position.
+       */
+      if (range.start < range.end)
+         active[retained++] = node;
+      num_active = retained;
+   }
+
+   ralloc_free(starts);
+}
+
 /** Vector override information. */
 struct vec_override {
    pco_ref ref;
@@ -402,6 +454,14 @@ spill(unsigned spill_index, unsigned channels, pco_func *func, pco_ra_ctx *ctx)
 
          /* Keep the definition in a short-lived vector before its store. */
          pco_ref value = pco_ref_new_ssa(func, 32, channels);
+         if (instr->op == PCO_OP_VEC) {
+            pco_vec_info *info =
+               _mesa_hash_table_u64_search(func->vec_infos, dest->val);
+            if (info) {
+               _mesa_hash_table_u64_remove(func->vec_infos, dest->val);
+               _mesa_hash_table_u64_insert(func->vec_infos, value.val, info);
+            }
+         }
          dest->val = value.val;
          _mesa_hash_table_insert(ctx->spill_defs, instr, instr);
 
@@ -442,8 +502,102 @@ spill(unsigned spill_index, unsigned channels, pco_func *func, pco_ra_ctx *ctx)
          src->val = reload.val;
       }
    }
+}
 
-   pco_index(func->parent_shader, false);
+struct spill_candidate {
+   unsigned node;
+   unsigned uses;
+   unsigned width;
+};
+
+static int
+compare_spill_costs(const void *a, const void *b)
+{
+   const struct spill_candidate *left = a;
+   const struct spill_candidate *right = b;
+   uint64_t left_cost = (uint64_t)left->uses * right->width;
+   uint64_t right_cost = (uint64_t)right->uses * left->width;
+
+   if (left_cost != right_cost)
+      return left_cost < right_cost ? -1 : 1;
+   return (left->node > right->node) - (left->node < right->node);
+}
+
+static bool
+spill_excess_live_values(pco_func *func, pco_ra_ctx *ctx,
+                        const struct live_range *ranges,
+                        const unsigned *widths, const unsigned *uses,
+                        BITSET_WORD *batchable, void *mem_ctx)
+{
+   unsigned capacity = ctx->allocable_temps + ctx->allocable_vtxins;
+   unsigned count = func->next_ssa;
+   unsigned positions = func->next_instr;
+   int64_t *changes = rzalloc_array(mem_ctx, int64_t, positions);
+
+   /* This counts only spillable values, so it understates total pressure. */
+   for (unsigned node = 0; node < count; ++node) {
+      struct live_range range = ranges[node];
+      if (!BITSET_TEST(batchable, node) || range.start >= range.end ||
+          range.end >= positions)
+         continue;
+
+      changes[range.start] += widths[node];
+      changes[range.end] -= widths[node];
+   }
+
+   int64_t pressure = 0;
+   int64_t peak_pressure = 0;
+   unsigned peak = 0;
+   for (unsigned i = 0; i < positions; ++i) {
+      pressure += changes[i];
+      if (pressure > peak_pressure) {
+         peak_pressure = pressure;
+         peak = i;
+      }
+   }
+   if (peak_pressure <= (int64_t)capacity + 1)
+      return false;
+
+   /* The reload must stay outside the gap where we need to free registers. */
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->index == peak || instr->index == peak + 1) {
+         pco_foreach_instr_src_ssa (src, instr)
+            BITSET_CLEAR(batchable, src->val);
+      }
+   }
+   pco_foreach_if_in_func (pif, func) {
+      if (pco_ref_is_ssa(pif->cond))
+         BITSET_CLEAR(batchable, pif->cond.val);
+   }
+
+   struct spill_candidate *candidates =
+      ralloc_array(mem_ctx, struct spill_candidate, count);
+   unsigned num_candidates = 0;
+   for (unsigned node = 0; node < count; ++node) {
+      if (BITSET_TEST(batchable, node) && uses[node] &&
+          ranges[node].start < peak && ranges[node].end > peak + 1 &&
+          ranges[node].end < positions) {
+         candidates[num_candidates++] =
+            (struct spill_candidate){ node, uses[node], widths[node] };
+      }
+   }
+   if (num_candidates < 2)
+      return false;
+
+   qsort(candidates, num_candidates, sizeof(*candidates), compare_spill_costs);
+   int64_t remaining = peak_pressure - capacity;
+   bool progress = false;
+   for (unsigned i = 0; i < num_candidates && remaining; ++i) {
+      struct spill_candidate candidate = candidates[i];
+      if (candidate.width > remaining)
+         continue;
+
+      spill(candidate.node, candidate.width, func, ctx);
+      remaining -= candidate.width;
+      progress = true;
+   }
+
+   return progress;
 }
 
 /**
@@ -774,17 +928,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (live_ranges[var].start != ~0U && live_ranges[var].end == 0)
          live_ranges[var].end = live_ranges[var].start;
 
-   /* Build interference graph from overlapping live ranges. */
-   for (unsigned var0 = 0; var0 < num_vars; ++var0) {
-      for (unsigned var1 = var0 + 1; var1 < num_vars; ++var1) {
-         /* If the live ranges overlap, the register nodes interfere. */
-         if ((live_ranges[var0].start != ~0U && live_ranges[var1].end != ~0U) &&
-             !(live_ranges[var0].start >= live_ranges[var1].end ||
-               live_ranges[var1].start >= live_ranges[var0].end)) {
-            ra_add_node_interference(ra_graph, var0, var1);
-         }
-      }
-   }
+   add_live_range_interference(ra_graph, live_ranges, num_vars);
 
    pco_foreach_instr_in_func_rev (vec, func) {
       if (vec->op != PCO_OP_VEC)
@@ -859,29 +1003,39 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
       unsigned *uses = rzalloc_array_size(ra_regs, sizeof(*uses), num_ssas);
       unsigned *widths = rzalloc_array_size(ra_regs, sizeof(*widths), num_ssas);
+      BITSET_WORD *batchable =
+         rzalloc_array(ra_regs, BITSET_WORD, BITSET_WORDS(num_ssas));
       pco_foreach_instr_in_func (instr, func) {
          if (!_mesa_hash_table_search(ctx->spill_defs, instr)) {
             pco_foreach_instr_dest_ssa (dest, instr) {
                unsigned channels = pco_ref_get_chans(*dest);
-               if (channels <= 4 && !_mesa_hash_table_u64_search(overrides, dest->val))
+               if (channels <= 4 && !_mesa_hash_table_u64_search(overrides, dest->val)) {
                   widths[dest->val] = channels;
+                  if (instr->num_dests == 1)
+                     BITSET_SET(batchable, dest->val);
+               }
             }
          }
          pco_foreach_instr_src_ssa (src, instr)
             ++uses[src->val];
       }
 
-      for (unsigned u = 0; u < num_ssas; ++u)
-         ra_set_node_spill_cost(ra_graph, u, (float)(uses[u] * widths[u]));
+      if (!spill_excess_live_values(func, ctx, live_ranges, widths, uses,
+                                   batchable, ra_regs)) {
+         for (unsigned u = 0; u < num_ssas; ++u)
+            ra_set_node_spill_cost(ra_graph, u, (float)(uses[u] * widths[u]));
 
-      unsigned spill_index = ra_get_best_spill_node(ra_graph);
-      if (spill_index == ~0) {
-         fprintf(stderr, "FATAL: Failed to get best spill node.\n");
-         abort();
+         unsigned spill_index = ra_get_best_spill_node(ra_graph);
+         if (spill_index == ~0) {
+            fprintf(stderr, "FATAL: Failed to get best spill node.\n");
+            abort();
+         }
+
+         spill(spill_index, widths[spill_index], func, ctx);
       }
 
-      spill(spill_index, widths[spill_index], func, ctx);
-
+      /* Keep the selected SSA IDs stable until all spills are inserted. */
+      pco_index(func->parent_shader, false);
       ralloc_free(ra_regs);
       return false;
    }
