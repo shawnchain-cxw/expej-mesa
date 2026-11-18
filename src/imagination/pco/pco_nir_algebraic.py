@@ -59,6 +59,19 @@ lower_b2b = [
 
 lower_algebraic.extend(lower_b2b)
 
+# Keep a physical address increment as one unsigned two-register add.
+addr_lo = 'lo@32'
+addr_hi = 'hi@32'
+addr_offset = 'offset@32'
+sum_lo = ('iadd', addr_lo, addr_offset)
+carry = ('ult', sum_lo, addr_lo)
+lower_algebraic.extend([
+   (('vec2', sum_lo, ('iadd', addr_hi, ('b2i32', carry))),
+    ('uadd64_32', addr_lo, addr_hi, addr_offset)),
+   (('vec2', sum_lo, ('iadd', addr_hi, ('bcsel', carry, 1, 0))),
+    ('uadd64_32', addr_lo, addr_hi, addr_offset)),
+])
+
 lower_scmp = [
    # Float comparisons + bool conversions.
    (('b2f32', ('flt', a, b)), ('slt', a, 'b@32'), '!options->lower_scmp'),

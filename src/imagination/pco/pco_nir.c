@@ -467,6 +467,12 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    if (num_components > 4 || !nir_num_components_valid(num_components))
       return false;
 
+   if (bit_size == 32) {
+      unsigned align = util_next_power_of_two(num_components * sizeof(uint32_t));
+      if ((align_mul | align_offset) & (align - 1))
+         return false;
+   }
+
    return true;
 }
 
@@ -1304,6 +1310,36 @@ static bool pack_global_address(nir_builder *b,
    return true;
 }
 
+static bool
+lower_physical_pointer_index(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_instr_as_deref(instr);
+   if (deref->deref_type != nir_deref_type_ptr_as_array ||
+       !nir_deref_mode_is(deref, nir_var_mem_global))
+      return false;
+
+   /* The two-word address format adds a zero-extended offset. Pointer
+    * arithmetic can move backwards, including when NIR merges loads.
+    * Keep the signed index and full stride product until after the add.
+    */
+   const unsigned stride = nir_deref_instr_array_stride(deref);
+   unsigned align_mul = 0, align_offset = 0;
+   nir_get_explicit_deref_align(deref, false, &align_mul, &align_offset);
+
+   b->cursor = nir_before_instr(instr);
+   nir_def *base = nir_pack_64_2x32(b, deref->parent.ssa);
+   nir_def *index = nir_i2i64(b, deref->arr.index.ssa);
+   nir_def *offset = nir_imul_imm(b, index, stride);
+   nir_def *addr = nir_unpack_64_2x32(b, nir_iadd(b, base, offset));
+   nir_deref_instr *cast = nir_build_deref_cast_with_alignment(
+      b, addr, deref->modes, deref->type, stride, align_mul, align_offset);
+   nir_def_replace(&deref->def, &cast->def);
+   return true;
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
@@ -1347,11 +1383,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                nir_address_format_vec2_index_32bit_offset);
    }
 
+   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_physical_pointer_index,
+            nir_metadata_control_flow, NULL);
    NIR_PASS(_,
             nir,
             nir_lower_explicit_io,
             nir_var_mem_global,
             nir_address_format_2x32bit_global);
+   NIR_PASS(_, nir, pco_nir_lower_algebraic);
 
    nir_move_options move_options = nir_move_load_global | nir_move_load_ubo |
                                    nir_move_load_ssbo | nir_move_load_input |
