@@ -1,6 +1,7 @@
 /**************************************************************************
  *
  * Copyright 2009, VMware, Inc.
+ * Copyright (c) 2026 Shawn Chain
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -410,6 +411,9 @@ struct notify_before_flush_cb_args {
    unsigned flags;
    enum __DRI2throttleReason reason;
    bool swap_msaa_buffers;
+   struct pipe_resource *present_target;
+   int *present_fd;
+   bool implicit_sync;
 };
 
 static void
@@ -458,7 +462,13 @@ notify_before_flush_cb(void* _args)
               args->drawable->textures[ST_ATTACHMENT_BACK_LEFT]);
    }
 
-   pipe->flush_resource(pipe, args->drawable->textures[ST_ATTACHMENT_BACK_LEFT]);
+   struct pipe_resource *back = args->drawable->textures[ST_ATTACHMENT_BACK_LEFT];
+   if (args->present_fd && args->present_target == back && pipe->flush_resource_for_present) {
+      *args->present_fd = pipe->flush_resource_for_present(pipe, back, args->implicit_sync);
+      if (*args->present_fd >= 0)
+         return;
+   }
+   pipe->flush_resource(pipe, back);
 }
 
 /**
@@ -469,15 +479,19 @@ notify_before_flush_cb(void* _args)
  * \param flags             a combination of _DRI2_FLUSH_xxx flags
  * \param throttle_reason   the reason for throttling, 0 = no throttling
  */
-void
-dri_flush(struct dri_context *ctx,
-          struct dri_drawable *drawable,
-          unsigned flags,
-          enum __DRI2throttleReason reason)
+static void
+dri_flush_impl(struct dri_context *ctx, struct dri_drawable *drawable,
+               unsigned flags, enum __DRI2throttleReason reason,
+               struct pipe_resource *present_target, int *present_fd,
+               bool implicit_sync)
 {
    struct st_context *st;
    unsigned flush_flags;
-   struct notify_before_flush_cb_args args = { 0 };
+   struct notify_before_flush_cb_args args = {
+      .present_target = present_target,
+      .present_fd = present_fd,
+      .implicit_sync = implicit_sync,
+   };
 
    if (!ctx) {
       assert(0);
@@ -493,6 +507,7 @@ dri_flush(struct dri_context *ctx,
          return;
 
       drawable->flushing = true;
+      drawable->fenced_back = NULL;
    }
    else {
       flags &= ~__DRI2_FLUSH_DRAWABLE;
@@ -564,6 +579,31 @@ dri_flush(struct dri_context *ctx,
    }
 
    st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
+}
+
+void
+dri_flush(struct dri_context *ctx, struct dri_drawable *drawable, unsigned flags,
+          enum __DRI2throttleReason reason)
+{
+   dri_flush_impl(ctx, drawable, flags, reason, NULL, NULL, false);
+}
+
+bool
+dri_can_flush_for_present(struct dri_context *ctx)
+{
+   return ctx && ctx->st->pipe->flush_resource_for_present;
+}
+
+int
+dri_flush_for_present(struct dri_context *ctx, struct dri_drawable *drawable,
+                      unsigned flags, struct pipe_resource *target, bool implicit_sync)
+{
+   int fd = -1;
+   dri_flush_impl(ctx, drawable, flags, __DRI2_NOTHROTTLE_SWAPBUFFER,
+                  target, &fd, implicit_sync);
+   if (fd >= 0)
+      drawable->fenced_back = target;
+   return fd;
 }
 
 /**

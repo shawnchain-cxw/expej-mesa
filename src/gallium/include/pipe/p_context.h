@@ -1,6 +1,7 @@
 /**************************************************************************
  *
  * Copyright 2007 VMware, Inc.
+ * Copyright (c) 2026 Shawn Chain
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -1082,6 +1083,16 @@ struct pipe_context {
     */
    void (*flush_resource)(struct pipe_context *ctx,
                           struct pipe_resource *resource);
+
+   /**
+    * Flush a presentation back buffer and return its completion sync file.
+    * If implicit_sync is set, also publish the fence to the shared buffer.
+    * Success completes the upcoming end-of-frame flush for this context.
+    * Return -1 if the caller needs to flush the resource normally.
+    */
+   int (*flush_resource_for_present)(struct pipe_context *ctx,
+                                     struct pipe_resource *resource,
+                                     bool implicit_sync);
 
    /**
     * Invalidate the contents of the resource. This is used to
