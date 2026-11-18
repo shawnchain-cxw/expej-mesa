@@ -22,6 +22,8 @@
  *
  */
 
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
+
 #ifndef NIR_BLEND_H
 #define NIR_BLEND_H
 
@@ -47,6 +49,9 @@ typedef struct {
 
    /* 4-bit colormask. 0x0 for none, 0xF for RGBA, 0x1 for R */
    unsigned colormask:4;
+
+   unsigned fuse_src_alpha:1;
+
 
    unsigned advanced_blend:1;
    enum pipe_advanced_blend_mode blend_mode;

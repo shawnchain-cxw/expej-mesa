@@ -21,6 +21,8 @@
  * OF THIS SOFTWARE.
  */
 
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
+
 #ifndef LOADER_DRI3_HEADER_H
 #define LOADER_DRI3_HEADER_H
 
@@ -78,10 +80,11 @@ struct loader_dri3_buffer {
    uint32_t     flags;
    uint32_t     width, height;
    uint64_t     last_swap;
+   struct dri3_present_fence *acquire;
 };
 
 
-#define LOADER_DRI3_MAX_BACK   4
+#define LOADER_DRI3_MAX_BACK   10
 #define LOADER_DRI3_BACK_ID(i) (i)
 #define LOADER_DRI3_FRONT_ID   (LOADER_DRI3_MAX_BACK)
 
@@ -151,7 +154,9 @@ struct loader_dri3_drawable {
    /* Last received UST/MSC values from present notify msc event */
    uint64_t notify_ust, notify_msc;
 
-   struct loader_dri3_buffer *buffers[LOADER_DRI3_NUM_BUFFERS];
+   struct loader_dri3_buffer **buffers;
+   /* Preserve the layout used by the separately built GLX and EGL loaders. */
+   uintptr_t reserved_buffer_storage[4];
    int cur_back;
    int cur_num_back;
    int max_num_back;
@@ -186,6 +191,7 @@ struct loader_dri3_drawable {
    cnd_t event_cnd;
    unsigned last_special_event_sequence;
    bool has_event_waiter;
+   struct util_queue *present_queue;
 };
 
 PUBLIC void
@@ -237,6 +243,10 @@ loader_dri3_copy_sub_buffer(struct loader_dri3_drawable *draw,
                             int width, int height,
                             bool flush);
 
+PUBLIC bool
+loader_dri3_post_sub_buffer(struct loader_dri3_drawable *draw,
+                           int x, int y, int width, int height);
+
 PUBLIC void
 loader_dri3_copy_drawable(struct loader_dri3_drawable *draw,
                           xcb_drawable_t dest,
@@ -270,7 +280,7 @@ loader_dri3_get_buffers(struct dri_drawable *driDrawable,
                         uint32_t buffer_mask,
                         struct __DRIimageList *buffers);
 
-PUBLIC void
+PUBLIC bool
 loader_dri3_update_drawable_geometry(struct loader_dri3_drawable *draw);
 
 PUBLIC void

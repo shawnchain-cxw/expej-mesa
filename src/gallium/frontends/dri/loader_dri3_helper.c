@@ -21,7 +21,11 @@
  * OF THIS SOFTWARE.
  */
 
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
+
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
@@ -29,6 +33,7 @@
 #include <X11/xshmfence.h>
 #include <xcb/xcb.h>
 #include <xcb/dri3.h>
+#include <xcb/xcbext.h>
 #include <xcb/present.h>
 #include <xcb/xfixes.h>
 
@@ -40,6 +45,8 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/simple_mtx.h"
+#include "util/u_queue.h"
+#include "dri_drawable.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "dri_screen.h"
 #include "dri_util.h"
@@ -275,21 +282,47 @@ dri3_fence_await(xcb_connection_t *c, struct loader_dri3_drawable *draw,
    }
 }
 
+static bool
+dri3_is_xwayland(const struct loader_dri3_drawable *draw)
+{
+   static xcb_extension_t xwayland = { "XWAYLAND", 0 };
+   const xcb_query_extension_reply_t *extension =
+      xcb_get_extension_data(draw->conn, &xwayland);
+   return extension && extension->present;
+}
+
 static void
 dri3_update_max_num_back(struct loader_dri3_drawable *draw)
 {
    switch (draw->last_present_mode) {
    case XCB_PRESENT_COMPLETE_MODE_FLIP: {
-      if (draw->swap_interval == 0)
-         draw->max_num_back = 4;
-      else
-         draw->max_num_back = 3;
+      draw->max_num_back = draw->swap_interval == 0 ? 4 : 3;
+      if (draw->swap_interval == 0 && draw->type == LOADER_DRI3_DRAWABLE_WINDOW &&
+          draw->dri_screen_render_gpu == draw->dri_screen_display_gpu &&
+          draw->width > 0 && draw->height > 0 && dri3_is_xwayland(draw)) {
+         /* Keep the extra queueing space proportional to the pixmap cost.
+          * Include headroom for a compressed image's metadata and alignment.
+          */
+         uint64_t pixels = (uint64_t)draw->width * draw->height;
+         uint64_t image_bytes = 5 * pixels;
+         unsigned within_budget = (24u * 1024u * 1024u) / image_bytes;
+         draw->max_num_back = CLAMP(within_budget, 4, LOADER_DRI3_MAX_BACK);
+      }
 
       assert(draw->max_num_back <= LOADER_DRI3_MAX_BACK);
       break;
    }
 
    case XCB_PRESENT_COMPLETE_MODE_SKIP:
+      break;
+
+   case XCB_PRESENT_COMPLETE_MODE_COPY:
+   case XCB_PRESENT_COMPLETE_MODE_SUBOPTIMAL_COPY:
+      /* Keep an idle buffer available while the X server copies a frame.
+       * Synchronized swaps retain the existing queue depth.
+       */
+      draw->max_num_back = draw->swap_interval == 0 &&
+                           draw->dri_screen_render_gpu == draw->dri_screen_display_gpu ? 3 : 2;
       break;
 
    default:
@@ -327,6 +360,70 @@ dri3_set_render_buffer(struct loader_dri3_drawable *draw, int buf_id,
    draw->buffers[buf_id] = buffer;
 }
 
+struct dri3_present_fence {
+   struct util_queue_fence job;
+   xcb_connection_t *conn;
+   xcb_sync_fence_t fence;
+   int fd;
+};
+
+static void
+dri3_signal_present(void *data, void *global, int thread_index)
+{
+   struct dri3_present_fence *acquire = data;
+   struct pollfd poll_fd = {.fd = acquire->fd, .events = POLLIN};
+   int ret;
+   do {
+      ret = poll(&poll_fd, 1, -1);
+   } while (ret < 0 && errno == EINTR);
+   close(acquire->fd);
+
+   /* A failed GPU job also signals its sync file. Complete the X request
+    * so an application can observe the reset and recover the drawable.
+    */
+   assert(ret == 1);
+   xcb_sync_trigger_fence(acquire->conn, acquire->fence);
+   xcb_flush(acquire->conn);
+}
+
+static bool
+dri3_prepare_present_fence(struct loader_dri3_drawable *draw,
+                           struct loader_dri3_buffer *back)
+{
+   if (!draw->present_queue) {
+      struct util_queue *queue = calloc(1, sizeof(*queue));
+      if (!queue)
+         return false;
+      if (!util_queue_init(queue, "dri3-present", LOADER_DRI3_MAX_BACK, 1, 0, NULL)) {
+         free(queue);
+         return false;
+      }
+      draw->present_queue = queue;
+   }
+
+   if (back->acquire) {
+      util_queue_fence_wait(&back->acquire->job);
+      return true;
+   }
+
+   struct dri3_present_fence *acquire = calloc(1, sizeof(*acquire));
+   if (!acquire)
+      return false;
+   acquire->conn = draw->conn;
+   acquire->fence = xcb_generate_id(draw->conn);
+   xcb_void_cookie_t create =
+      xcb_sync_create_fence_checked(draw->conn, draw->drawable, acquire->fence, true);
+   xcb_generic_error_t *error = xcb_request_check(draw->conn, create);
+   if (error) {
+      free(error);
+      free(acquire);
+      return false;
+   }
+   util_queue_fence_init(&acquire->job);
+   back->acquire = acquire;
+   return true;
+}
+
 /** dri3_free_render_buffer
  *
  * Free everything associated with one render buffer including pixmap, fence
@@ -341,6 +438,12 @@ dri3_free_render_buffer(struct loader_dri3_drawable *draw,
    if (!buffer)
       return;
 
+   if (buffer->acquire) {
+      util_queue_fence_wait(&buffer->acquire->job);
+      xcb_sync_destroy_fence(draw->conn, buffer->acquire->fence);
+      util_queue_fence_destroy(&buffer->acquire->job);
+      free(buffer->acquire);
+   }
    if (buffer->own_pixmap)
       xcb_free_pixmap(draw->conn, buffer->pixmap);
    xcb_sync_destroy_fence(draw->conn, buffer->sync_fence);
@@ -363,8 +466,9 @@ loader_dri3_drawable_fini(struct loader_dri3_drawable *draw)
 
    driDestroyDrawable(draw->dri_drawable);
 
-   for (i = 0; i < ARRAY_SIZE(draw->buffers); i++)
+   for (i = 0; i < LOADER_DRI3_NUM_BUFFERS; i++)
       dri3_free_render_buffer(draw, i);
+   free(draw->buffers);
 
    if (draw->special_event) {
       xcb_void_cookie_t cookie =
@@ -377,6 +481,11 @@ loader_dri3_drawable_fini(struct loader_dri3_drawable *draw)
 
    if (draw->region)
       xcb_xfixes_destroy_region(draw->conn, draw->region);
+
+   if (draw->present_queue) {
+      util_queue_destroy(draw->present_queue);
+      free(draw->present_queue);
+   }
 
    cnd_destroy(&draw->event_cnd);
    mtx_destroy(&draw->mtx);
@@ -398,6 +507,10 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
    xcb_get_geometry_reply_t *reply;
    xcb_generic_error_t *error;
 
+   draw->buffers = calloc(LOADER_DRI3_NUM_BUFFERS, sizeof(*draw->buffers));
+   if (!draw->buffers)
+      return 1;
+
    draw->conn = conn;
    draw->vtable = vtable;
    draw->drawable = drawable;
@@ -417,6 +530,7 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
    draw->block_on_depleted_buffers = false;
 
    draw->cur_blit_source = -1;
+   draw->present_queue = NULL;
    draw->back_format = DRM_FORMAT_INVALID;
    mtx_init(&draw->mtx, mtx_plain);
    cnd_init(&draw->event_cnd);
@@ -450,13 +564,15 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
                                             type == LOADER_DRI3_DRAWABLE_PIXMAP, draw);
 
    if (!draw->dri_drawable)
-      return 1;
+      goto fail;
 
    cookie = xcb_get_geometry(draw->conn, draw->drawable);
    reply = xcb_get_geometry_reply(draw->conn, cookie, &error);
    if (reply == NULL || error != NULL) {
       driDestroyDrawable(draw->dri_drawable);
-      return 1;
+      free(reply);
+      free(error);
+      goto fail;
    }
 
    draw->screen = get_screen_for_root(draw->conn, reply->root);
@@ -473,6 +589,13 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
    loader_dri3_set_swap_interval(draw, draw->swap_interval);
 
    return 0;
+
+fail:
+   cnd_destroy(&draw->event_cnd);
+   mtx_destroy(&draw->mtx);
+   free(draw->buffers);
+   draw->buffers = NULL;
+   return 1;
 }
 
 /* XXX this belongs in presentproto */
@@ -528,7 +651,7 @@ dri3_handle_present_event(struct loader_dri3_drawable *draw,
           */
          if (ce->mode == XCB_PRESENT_COMPLETE_MODE_COPY &&
              draw->last_present_mode == XCB_PRESENT_COMPLETE_MODE_FLIP) {
-            for (int b = 0; b < ARRAY_SIZE(draw->buffers); b++) {
+            for (int b = 0; b < LOADER_DRI3_NUM_BUFFERS; b++) {
                if (draw->buffers[b])
                   draw->buffers[b]->reallocate = true;
             }
@@ -539,7 +662,7 @@ dri3_handle_present_event(struct loader_dri3_drawable *draw,
           */
          if (ce->mode == XCB_PRESENT_COMPLETE_MODE_SUBOPTIMAL_COPY &&
              draw->last_present_mode != ce->mode) {
-            for (int b = 0; b < ARRAY_SIZE(draw->buffers); b++) {
+            for (int b = 0; b < LOADER_DRI3_NUM_BUFFERS; b++) {
                if (draw->buffers[b])
                   draw->buffers[b]->reallocate = true;
             }
@@ -558,7 +681,7 @@ dri3_handle_present_event(struct loader_dri3_drawable *draw,
       xcb_present_idle_notify_event_t *ie = (void *) ge;
       int b;
 
-      for (b = 0; b < ARRAY_SIZE(draw->buffers); b++) {
+      for (b = 0; b < LOADER_DRI3_NUM_BUFFERS; b++) {
          struct loader_dri3_buffer *buf = draw->buffers[b];
 
          if (buf && buf->pixmap == ie->pixmap)
@@ -831,18 +954,17 @@ loader_dri3_flush(struct loader_dri3_drawable *draw,
    }
 }
 
-void
-loader_dri3_copy_sub_buffer(struct loader_dri3_drawable *draw,
-                            int x, int y,
-                            int width, int height,
-                            bool flush)
+static bool
+dri3_copy_sub_buffer(struct loader_dri3_drawable *draw,
+                     int x, int y, int width, int height,
+                     bool flush, bool egl_post)
 {
    struct loader_dri3_buffer *back;
    unsigned flags = __DRI2_FLUSH_DRAWABLE;
 
    /* Check we have the right attachments */
    if (!draw->have_back || draw->type != LOADER_DRI3_DRAWABLE_WINDOW)
-      return;
+      return true;
 
    if (flush)
       flags |= __DRI2_FLUSH_CONTEXT;
@@ -850,7 +972,7 @@ loader_dri3_copy_sub_buffer(struct loader_dri3_drawable *draw,
 
    back = dri3_find_back_alloc(draw);
    if (!back)
-      return;
+      return false;
 
    y = draw->height - y - height;
 
@@ -866,13 +988,30 @@ loader_dri3_copy_sub_buffer(struct loader_dri3_drawable *draw,
    }
 
    loader_dri3_swapbuffer_barrier(draw);
+   if (egl_post && draw->swap_interval > 0) {
+      int64_t ust, msc, sbc;
+      mtx_lock(&draw->mtx);
+      int64_t target = MAX2(draw->msc, draw->notify_msc) + draw->swap_interval;
+      mtx_unlock(&draw->mtx);
+      if (!loader_dri3_wait_for_msc(draw, target, 0, 0, &ust, &msc, &sbc))
+         return false;
+   }
+
    dri3_fence_reset(draw->conn, back);
-   dri3_copy_area(draw->conn,
-                  back->pixmap,
-                  draw->drawable,
-                  dri3_drawable_gc(draw),
-                  x, y, x, y, width, height);
+   xcb_void_cookie_t copy = xcb_copy_area_checked(draw->conn, back->pixmap,
+                                                 draw->drawable, dri3_drawable_gc(draw),
+                                                 x, y, x, y, width, height);
    dri3_fence_trigger(draw->conn, back);
+   if (egl_post) {
+      xcb_generic_error_t *error = xcb_request_check(draw->conn, copy);
+      if (error) {
+         free(error);
+         dri3_fence_await(draw->conn, draw, back);
+         return false;
+      }
+   } else {
+      xcb_discard_reply(draw->conn, copy.sequence);
+   }
    /* Refresh the fake front (if present) after we just damaged the real
     * front.
     */
@@ -893,6 +1032,22 @@ loader_dri3_copy_sub_buffer(struct loader_dri3_drawable *draw,
       dri3_fence_await(draw->conn, NULL, dri3_front_buffer(draw));
    }
    dri3_fence_await(draw->conn, draw, back);
+   return true;
+}
+
+void
+loader_dri3_copy_sub_buffer(struct loader_dri3_drawable *draw,
+                            int x, int y, int width, int height,
+                            bool flush)
+{
+   dri3_copy_sub_buffer(draw, x, y, width, height, flush, false);
+}
+
+bool
+loader_dri3_post_sub_buffer(struct loader_dri3_drawable *draw,
+                            int x, int y, int width, int height)
+{
+   return dri3_copy_sub_buffer(draw, x, y, width, height, true, true);
 }
 
 void
@@ -1038,9 +1193,48 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
    if (!draw->have_back || draw->type == LOADER_DRI3_DRAWABLE_PIXMAP)
       return ret;
 
-   draw->vtable->flush_drawable(draw, flush_flags);
+   int acquire_fd = -1;
+   bool flushed = false;
+   back = draw->buffers[LOADER_DRI3_BACK_ID(draw->cur_back)];
+   /* Publish the render fence on the DMA-BUF for synchronized swaps. An
+    * X Sync fence signaled through another X request can block a client
+    * that grabs the server and then allocates or waits for a back buffer.
+    */
+   bool implicit_sync = draw->swap_interval != 0;
+   bool copy_mode =
+      draw->last_present_mode == XCB_PRESENT_COMPLETE_MODE_COPY ||
+      draw->last_present_mode == XCB_PRESENT_COMPLETE_MODE_SUBOPTIMAL_COPY ||
+      (draw->present_queue && draw->last_present_mode == XCB_PRESENT_COMPLETE_MODE_SKIP);
+   if (back && !back->busy && draw->type == LOADER_DRI3_DRAWABLE_WINDOW &&
+       target_msc == 0 && divisor == 0 && remainder == 0 &&
+       !force_copy && !draw->have_fake_front && !back->linear_buffer &&
+       draw->dri_screen_render_gpu == draw->dri_screen_display_gpu &&
+       draw->vtable->in_current_context(draw)) {
+      struct dri_context *ctx = draw->vtable->get_dri_context(draw);
+      if (dri_can_flush_for_present(ctx) && draw->dri_drawable->stvis.samples <= 1) {
+         if (!implicit_sync) {
+            /* Xwayland passes flipped pixmaps to its Wayland compositor as
+             * DMA-BUFs. Publish the producer fence before submitting Present,
+             * including for the first pixmap before its mode is known.
+             */
+            implicit_sync = dri3_is_xwayland(draw);
+         }
 
-   back = dri3_find_back_alloc(draw);
+         if (implicit_sync || (copy_mode && dri3_prepare_present_fence(draw, back))) {
+            acquire_fd = dri_flush_for_present(ctx, draw->dri_drawable, flush_flags,
+                                              back->image->texture, implicit_sync);
+            flushed = true;
+         }
+      }
+   }
+   if (acquire_fd < 0) {
+      if (!flushed)
+         draw->vtable->flush_drawable(draw, flush_flags);
+      back = dri3_find_back_alloc(draw);
+   } else if (implicit_sync) {
+      close(acquire_fd);
+      acquire_fd = -1;
+   }
    /* Could only happen when error case, like display is already closed. */
    if (!back)
       return ret;
@@ -1189,6 +1383,11 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
          xcb_xfixes_set_region(draw->conn, region, n_rects, xcb_rects);
       }
 
+      xcb_sync_fence_t wait_fence = XCB_NONE;
+      if (acquire_fd >= 0) {
+         wait_fence = back->acquire->fence;
+         xcb_sync_reset_fence(draw->conn, wait_fence);
+      }
       xcb_present_pixmap(draw->conn,
                          draw->drawable,
                          back->pixmap,
@@ -1198,12 +1397,17 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
                          0,                                    /* x_off */
                          0,                                    /* y_off */
                          None,                                 /* target_crtc */
-                         None,
+                         wait_fence,
                          back->sync_fence,
                          options,
                          target_msc,
                          divisor,
                          remainder, 0, NULL);
+      if (acquire_fd >= 0) {
+         back->acquire->fd = acquire_fd;
+         util_queue_add_job(draw->present_queue, back->acquire, &back->acquire->job,
+                            dri3_signal_present, NULL, 0);
+      }
    } else {
       /* This can only be reached by double buffered GLXPbuffer. */
       assert(draw->type == LOADER_DRI3_DRAWABLE_PBUFFER);
@@ -1496,14 +1700,18 @@ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
 
          free(mod_reply);
       }
+      unsigned use = __DRI_IMAGE_USE_SHARE | __DRI_IMAGE_USE_BACKBUFFER;
+      /* Use the layouts advertised by Xwayland for its own pixmap import.
+       * A separate scanout constraint would override those modifiers.
+       */
+      if (!count || draw->type != LOADER_DRI3_DRAWABLE_WINDOW ||
+          !dri3_is_xwayland(draw))
+         use |= __DRI_IMAGE_USE_SCANOUT;
+      if (draw->is_protected_content)
+         use |= __DRI_IMAGE_USE_PROTECTED;
       buffer->image = dri_create_image_with_modifiers(draw->dri_screen_render_gpu,
-                                              width, height, format,
-                                              __DRI_IMAGE_USE_SHARE |
-                                              __DRI_IMAGE_USE_SCANOUT |
-                                              __DRI_IMAGE_USE_BACKBUFFER |
-                                              (draw->is_protected_content ?
-                                               __DRI_IMAGE_USE_PROTECTED : 0),
-                                              modifiers, count, buffer);
+                                                      width, height, format, use,
+                                                      modifiers, count, buffer);
       free(modifiers);
 
       pixmap_buffer = buffer->image;
@@ -2289,7 +2497,7 @@ loader_dri3_get_buffers(struct dri_drawable *driDrawable,
  *
  * Get the current drawable geometry.
  */
-void
+bool
 loader_dri3_update_drawable_geometry(struct loader_dri3_drawable *draw)
 {
    xcb_get_geometry_cookie_t geom_cookie;
@@ -2309,7 +2517,10 @@ loader_dri3_update_drawable_geometry(struct loader_dri3_drawable *draw)
       }
 
       free(geom_reply);
+      return true;
    }
+
+   return false;
 }
 
 /**

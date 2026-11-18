@@ -14,6 +14,8 @@
  * \brief PCO optimization passes.
  */
 
+/* Copyright (c) 2026 Shawn Chain (Expej modifications) */
+
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_map.h"
