@@ -2677,9 +2677,7 @@ try_collate_vec(pco_ref *src, pco_instr *from, pco_ref vec, unsigned vec_chans)
     */
    for (unsigned s = 1; s < vec_chans; ++s) {
       pco_instr *parent_instr = find_parent_instr_from(src[s], from);
-      assert(parent_instr);
-
-      if (parent_instr->op != PCO_OP_COMP)
+      if (!parent_instr || parent_instr->op != PCO_OP_COMP)
          return pco_ref_null();
 
       pco_ref comp_src = parent_instr->src[0];
@@ -2721,14 +2719,14 @@ static unsigned try_collate_vec_srcs(trans_ctx *tctx,
          pco_prev_block_nonempty(pco_cursor_block(tctx->b.cursor)));
    }
 
-   assert(from);
+   if (!from)
+      return 0;
 
    for (unsigned s = 0; s < num_srcs; ++s) {
       pco_instr *parent_instr = find_parent_instr_from(src[s], from);
-      assert(parent_instr);
 
-      /* This is a purely scalar source; append it and continue. */
-      if (parent_instr->op != PCO_OP_COMP) {
+      /* Only collate when the scalar's definition is available. */
+      if (!parent_instr || parent_instr->op != PCO_OP_COMP) {
          collated_src[num_srcs_collated++] = src[s];
          continue;
       }
