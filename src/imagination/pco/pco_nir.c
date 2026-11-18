@@ -461,6 +461,12 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    if (bit_size > 32 || hole_size > 0)
       return false;
 
+   /* Keep physical dereference loads in their original storage width. */
+   if (low->intrinsic == nir_intrinsic_load_deref &&
+       nir_deref_mode_may_be(nir_src_as_deref(low->src[0]), nir_var_mem_global) &&
+       (bit_size != low->def.bit_size || bit_size != high->def.bit_size))
+      return false;
+
    /* Keep explicit buffer operations in the dword format expected by PCO.
     * Dereferences can still be combined at their storage width because the
     * memory access lowering pass will convert those accesses afterward.
