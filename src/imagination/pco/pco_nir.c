@@ -461,6 +461,15 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    if (bit_size > 32 || hole_size > 0)
       return false;
 
+   /* Keep explicit buffer operations in the dword format expected by PCO.
+    * Dereferences can still be combined at their storage width because the
+    * memory access lowering pass will convert those accesses afterward.
+    */
+   if (bit_size < 32 &&
+       low->intrinsic != nir_intrinsic_load_deref &&
+       low->intrinsic != nir_intrinsic_store_deref)
+      return false;
+
    if (bit_size == 32 && ((align_mul | align_offset) & 3))
       return false;
 
