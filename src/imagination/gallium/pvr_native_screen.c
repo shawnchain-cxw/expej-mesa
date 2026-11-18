@@ -11472,7 +11472,7 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    caps->max_texture_array_layers = PVR_NATIVE_TEXTURE_ARRAY_LAYERS;
    caps->max_render_targets = PVR_NATIVE_COLOR_ATTACHMENTS;
    caps->glsl_feature_level = 330;
-   caps->glsl_feature_level_compatibility = 130;
+   caps->glsl_feature_level_compatibility = 150;
    caps->query_timestamp = native_get_timestamp(&screen->base) != 0;
    if (caps->query_timestamp)
       screen->base.get_timestamp = native_get_timestamp;
