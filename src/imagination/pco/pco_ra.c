@@ -56,8 +56,12 @@ typedef struct _pco_ra_ctx {
 
    bool spilling_setup;
    pco_ref spill_inst_addr_comps[2];
+   pco_ref spill_addr_comps[2];
+   pco_ref spill_addr;
+   pco_ref spill_data;
    struct hash_table *spill_defs;
    unsigned spilled_temps;
+   unsigned spill_channels;
 
    bool done;
 } pco_ra_ctx;
@@ -363,20 +367,16 @@ static void setup_spill_base(pco_shader *shader,
                pco_ref_null());
 }
 
-/* Build the address in allocatable SSA temporaries. Separate reloads of
- * different operands must be live together at the consuming instruction.
+/* The address is dead after each transfer. Keep it out of the allocation
+ * graph; only the separately loaded values need distinct SSA temporaries.
  */
-static pco_instr *
-spill_address(pco_builder *b, pco_func *func, const pco_ra_ctx *ctx,
-              unsigned offset, pco_ref addr[static 2])
+static void
+spill_address(pco_builder *b, const pco_ra_ctx *ctx, unsigned offset)
 {
-   pco_ref index = pco_ref_new_ssa32(func);
-   pco_instr *imm = pco_movi32(b, index, pco_ref_imm32(offset));
-   _mesa_hash_table_insert(ctx->spill_defs, imm, imm);
-   pco_ref_new_ssa_addr_comps(func, addr);
-   return pco_imadd64(b, addr[0], addr[1], index, pco_4,
-                     ctx->spill_inst_addr_comps[0],
-                     ctx->spill_inst_addr_comps[1], pco_ref_null());
+   pco_movi32(b, ctx->spill_data, pco_ref_imm32(offset));
+   pco_imadd64(b, ctx->spill_addr_comps[0], ctx->spill_addr_comps[1],
+                ctx->spill_data, pco_4, ctx->spill_inst_addr_comps[0],
+                ctx->spill_inst_addr_comps[1], pco_ref_null());
 }
 
 static void
@@ -384,6 +384,16 @@ spill(unsigned spill_index, unsigned channels, pco_func *func, pco_ra_ctx *ctx)
 {
    const unsigned offset = ctx->spilled_temps;
    ctx->spilled_temps += channels;
+
+   /* Keep the consecutive address and store data in the reserved registers.
+    * A wider spill may require more staging registers on the next allocation.
+    */
+   if (channels > ctx->spill_channels) {
+      unsigned extra = channels - ctx->spill_channels;
+      ctx->allocable_temps -= extra;
+      ctx->temp_alloc_offset += extra;
+      ctx->spill_channels = channels;
+   }
 
    pco_foreach_instr_in_func_safe (instr, func) {
       pco_foreach_instr_dest_ssa (dest, instr) {
@@ -400,19 +410,13 @@ spill(unsigned spill_index, unsigned channels, pco_func *func, pco_ra_ctx *ctx)
             after = instr;
          pco_builder b =
             pco_builder_create(func, pco_cursor_after_instr(after));
-         pco_ref parts[3] = { [2] = value };
-         pco_instr *addr = spill_address(&b, func, ctx, offset, parts);
-         _mesa_hash_table_insert(ctx->spill_defs, addr, addr);
-
-         pco_ref addr_data = pco_ref_new_ssa_addr_data(func, channels);
-         pco_instr *vec = pco_vec(&b, addr_data, ARRAY_SIZE(parts), parts);
-         _mesa_hash_table_insert(ctx->spill_defs, vec, vec);
-         pco_ref data = pco_ref_new_ssa(func, 32, channels);
-         pco_instr *comp = pco_comp(&b, data, addr_data, pco_ref_val16(2));
-         _mesa_hash_table_insert(ctx->spill_defs, comp, comp);
+         spill_address(&b, ctx, offset);
+         pco_ref addr_data = pco_ref_chans(ctx->spill_addr, 2 + channels);
+         pco_ref data = pco_ref_chans(ctx->spill_data, channels);
+         pco_mbyp(&b, data, value, .rpt = channels);
          pco_st32(&b, data, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(channels),
                   addr_data, pco_ref_null());
-         pco_idf(&b, pco_ref_drc(PCO_DRC_0), pco_ref_chans(addr_data, 2));
+         pco_idf(&b, pco_ref_drc(PCO_DRC_0), ctx->spill_addr);
          pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
          break;
       }
@@ -425,16 +429,11 @@ spill(unsigned spill_index, unsigned channels, pco_func *func, pco_ra_ctx *ctx)
          if (pco_ref_is_null(reload)) {
             pco_builder b =
                pco_builder_create(func, pco_cursor_before_instr(instr));
-            pco_ref words[2];
-            pco_instr *addr = spill_address(&b, func, ctx, offset, words);
-            _mesa_hash_table_insert(ctx->spill_defs, addr, addr);
-            pco_ref location = pco_ref_new_ssa_addr(func);
-            pco_instr *vec = pco_vec(&b, location, ARRAY_SIZE(words), words);
-            _mesa_hash_table_insert(ctx->spill_defs, vec, vec);
+            spill_address(&b, ctx, offset);
 
             reload = pco_ref_new_ssa(func, 32, channels);
             pco_instr *load = pco_ld(&b, reload, pco_ref_drc(PCO_DRC_0),
-                                    pco_ref_imm8(channels), location,
+                                    pco_ref_imm8(channels), ctx->spill_addr,
                                     .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_BYPASS);
             _mesa_hash_table_insert(ctx->spill_defs, load, load);
             pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
@@ -845,8 +844,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          ctx->spill_inst_addr_comps[0] = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
          ctx->spill_inst_addr_comps[1] = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
 
-         ctx->allocable_temps -= 2;
-         ctx->temp_alloc_offset = 2;
+         ctx->spill_addr_comps[0] = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+         ctx->spill_addr_comps[1] = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+         ctx->spill_addr = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 2);
+         ctx->spill_data = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+         ctx->allocable_temps -= 5;
+         ctx->temp_alloc_offset = 5;
+         ctx->spill_channels = 1;
          ctx->spill_defs = _mesa_pointer_hash_table_create(func);
 
          setup_spill_base(func->parent_shader, ctx->spill_inst_addr_comps);
