@@ -461,10 +461,14 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    if (bit_size > 32 || hole_size > 0)
       return false;
 
-   /* Keep physical dereference loads in their original storage width. */
+   /* Retyping a physical dereference must keep each new component aligned.
+    * For example, two byte vectors at byte alignment cannot be treated as
+    * a single vector of halfwords.
+    */
    if (low->intrinsic == nir_intrinsic_load_deref &&
        nir_deref_mode_may_be(nir_src_as_deref(low->src[0]), nir_var_mem_global) &&
-       (bit_size != low->def.bit_size || bit_size != high->def.bit_size))
+       (bit_size != low->def.bit_size || bit_size != high->def.bit_size) &&
+       ((align_mul | align_offset) & ((bit_size / 8) - 1)))
       return false;
 
    /* Keep explicit buffer operations in the dword format expected by PCO.
