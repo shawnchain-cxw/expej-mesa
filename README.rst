@@ -1,5 +1,15 @@
+.. Copyright (c) 2026 Shawn Chain (Expej documentation)
+
 `Mesa <https://mesa3d.org>`_ - The 3D Graphics Library
 ======================================================
+
+Expej on A733
+-------------
+
+The Expej packaging repository documents how to install the PowerVR kernel
+module and the Vulkan, OpenGL and GLES Debian packages on a stock A733 image.
+`English <https://github.com/shawnchain-cxw/expej-packaging/blob/main/README.md#install-on-a733>`_ ·
+`简体中文 <https://github.com/shawnchain-cxw/expej-packaging/blob/main/README.zh-CN.md#在-a733-上安装>`_
 
 
 Source
