@@ -533,6 +533,45 @@ pco_lower_int_bit_size(const nir_instr *instr, UNUSED void *data)
    return 0;
 }
 
+static bool
+fold_constant_address_add(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *add = nir_instr_as_alu(instr);
+   if (add->op != nir_op_uadd64_32 || !nir_src_is_const(add->src[2].src))
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   uint64_t offset = nir_alu_src_as_uint(add->src[2]);
+   if (!offset) {
+      nir_def_replace(&add->def, nir_vec2(b, nir_ssa_for_alu_src(b, add, 0),
+                                         nir_ssa_for_alu_src(b, add, 1)));
+      return true;
+   }
+
+   nir_def *base = add->src[0].src.ssa;
+   if (add->src[1].src.ssa != base || add->src[0].swizzle[0] != 0 ||
+       add->src[1].swizzle[0] != 1 || !nir_src_is_alu(add->src[0].src))
+      return false;
+
+   nir_alu_instr *parent = nir_src_as_alu(add->src[0].src);
+   if (parent->op != nir_op_uadd64_32 || !nir_src_is_const(parent->src[2].src))
+      return false;
+
+   /* Preserve the high-word carry when both increments exceed one dword. */
+   offset += nir_alu_src_as_uint(parent->src[2]);
+   if (offset > UINT32_MAX)
+      return false;
+
+   nir_def_replace(&add->def,
+                   nir_uadd64_32(b, nir_ssa_for_alu_src(b, parent, 0),
+                                 nir_ssa_for_alu_src(b, parent, 1),
+                                 nir_imm_intN_t(b, offset, 32)));
+   return true;
+}
+
 static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, bool algebraic)
 {
    bool progress;
@@ -584,6 +623,8 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, bool algebraic)
       if (algebraic) {
          NIR_PASS(progress, nir, nir_opt_algebraic);
          NIR_PASS(progress, nir, pco_nir_lower_algebraic);
+         NIR_PASS(progress, nir, nir_shader_instructions_pass,
+                  fold_constant_address_add, nir_metadata_control_flow, NULL);
       }
 
       NIR_PASS(progress, nir, nir_opt_constant_folding);
