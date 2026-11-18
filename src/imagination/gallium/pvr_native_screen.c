@@ -78,7 +78,7 @@ enum { page_size = 4096, render_command_stride = 2 * page_size,
        program_offset = 0x2000, data_offset = 0x40 };
 enum { mip_data_offset = 0x100, mip_shader_offset = 0x100, max_mip_transfers = 13 };
 enum { copy_program_offset = program_offset + page_size };
-enum { native_texture_3d_levels = 9 };
+enum { native_texture_3d_levels = 10 };
 enum { native_border_table_bytes = 256 * 1024 };
 #ifdef HAVE_POWERVR
 /* PowerVR DRM ABI: V13 direct lossless 16x4, one plane with a leading header. */
