@@ -11410,7 +11410,10 @@ struct pipe_screen *pvr_native_create_screen(int fd)
       caps->context_priority_mask |= PIPE_CONTEXT_PRIORITY_HIGH;
    }
    caps->device_reset_status_query = true;
-   caps->robust_buffer_access_behavior = true;
+   /* Robust vertex fetch does not bound the size of a draw submitted for
+    * attributes outside their buffers. Keep caller-side validation active. */
+   caps->robust_buffer_access_behavior = false;
+
    caps->image_store_formatted = true;
    caps->anisotropic_filter = true;
    caps->max_texture_anisotropy = 16.0f;
