@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Shawn Chain */
 /**************************************************************************
  * 
  * Copyright 2007 VMware, Inc.
@@ -32,6 +33,7 @@
   */
  
 
+#include "main/context.h"
 #include "main/macros.h"
 #include "main/glformats.h"
 #include "main/samplerobj.h"
@@ -69,6 +71,9 @@ st_convert_sampler(const struct st_context *st,
    memcpy(sampler, &msamp->Attrib.state, sizeof(*sampler));
 
    sampler->seamless_cube_map |= seamless_cube_map;
+   /* ES 3.0 and desktop GL 4.6 use a crossover of zero. */
+   sampler->legacy_lod_crossover = _mesa_is_desktop_gl(st->ctx) ?
+      st->ctx->Version < 46 : !_mesa_is_gles3(st->ctx);
 
    if (texobj->_IsIntegerFormat ||
        (texobj->_IsFloat && st->ctx->Const.ForceFloat32TexNearest)) {

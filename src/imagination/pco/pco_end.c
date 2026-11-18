@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Shawn Chain */
 /*
  * Copyright © 2024 Imagination Technologies Ltd.
  *
@@ -33,7 +34,7 @@ bool pco_end(pco_shader *shader)
    pco_builder b =
       pco_builder_create(entry, pco_cursor_after_block(last_block));
 
-   if (shader->stage == MESA_SHADER_VERTEX) {
+   if (shader->stage == MESA_SHADER_VERTEX && !shader->data.vs.writes_uvs_inputs) {
       if (last_instr && last_instr->op == PCO_OP_UVSW_WRITE &&
           pco_instr_has_default_exec(last_instr) &&
           pco_instr_get_rpt(last_instr) == 1) {
@@ -46,6 +47,8 @@ bool pco_end(pco_shader *shader)
       } else {
          last_instr = pco_uvsw_emit_endtask(&b);
       }
+   } else if (shader->stage == MESA_SHADER_GEOMETRY) {
+      last_instr = pco_uvsw_endtask(&b);
    }
 
    if (last_instr && pco_instr_has_end(last_instr)) {

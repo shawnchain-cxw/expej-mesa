@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Shawn Chain
 # Copyright © 2017 Dylan Baker
 # SPDX-License-Identifier: MIT
 
@@ -23,6 +24,9 @@ if with_gallium_etnaviv
 endif
 if with_gallium_lima
   renderonly_drivers_c_args += '-DGALLIUM_LIMA'
+endif
+if with_gallium_powervr
+  renderonly_drivers_c_args += '-DGALLIUM_POWERVR'
 endif
 if with_gallium_v3d
   renderonly_drivers_c_args += '-DGALLIUM_V3D'

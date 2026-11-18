@@ -13,17 +13,26 @@ inc_imagination = include_directories([
   'include',
 ])
 
-if with_imagination_vk or with_tools.contains('imagination')
+if with_imagination_vk or with_gallium_powervr or with_tools.contains('imagination')
   subdir('common')
   subdir('csbgen')
   subdir('pco')
 endif
 
-if with_imagination_vk
+if with_imagination_vk or with_gallium_powervr
   subdir('pdsc')
+endif
+
+if with_imagination_vk
   subdir('vulkan')
 
   if with_tools.contains('drm-shim')
     subdir('drm-shim')
   endif
+elif with_gallium_powervr
+  subdir('vulkan/pds')
+endif
+
+if with_gallium_powervr
+  subdir('gallium')
 endif

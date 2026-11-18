@@ -2090,7 +2090,7 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       return NULL;
 
    case nir_intrinsic_store_output:
-      if (tctx->stage == MESA_SHADER_VERTEX)
+      if (tctx->stage == MESA_SHADER_VERTEX || tctx->stage == MESA_SHADER_GEOMETRY)
          instr = trans_store_output_vs(tctx, intr, src[0]);
       else if (tctx->stage == MESA_SHADER_FRAGMENT)
          instr = trans_store_output_fs(tctx, intr, src[0]);
@@ -2105,6 +2105,32 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_uvsw_write_pco:
       instr = trans_uvsw_write(tctx, intr, src[0], src[1]);
       break;
+
+   case nir_intrinsic_emit_vertex:
+      assert(tctx->stage == MESA_SHADER_GEOMETRY);
+      instr = pco_uvsw_emit(&tctx->b, .uvsw_stream = nir_intrinsic_stream_id(intr));
+      break;
+
+   case nir_intrinsic_end_primitive:
+      assert(tctx->stage == MESA_SHADER_GEOMETRY);
+      instr = pco_uvsw_cut(&tctx->b, .uvsw_stream = nir_intrinsic_stream_id(intr));
+      break;
+
+   case nir_intrinsic_load_uvs_pco:
+   case nir_intrinsic_store_uvs_pco: {
+      const bool store = intr->intrinsic == nir_intrinsic_store_uvs_pco;
+      const pco_ref value = store ? src[1] : dest;
+      const unsigned channels = pco_ref_get_chans(value);
+      const unsigned component = nir_intrinsic_base(intr);
+      assert(component + channels <= 256);
+      pco_ref index = pco_ref_hwreg_idx(0, 0, PCO_REG_CLASS_INDEX);
+      /* The geometry pipeline addresses UVS through indexed bank 2. */
+      pco_ref uvs = pco_ref_hwreg_idx_vec(0, component, PCO_REG_CLASS_COEFF, channels);
+      pco_mov(&tctx->b, index, src[0]);
+      instr = pco_mov(&tctx->b, store ? uvs : dest, store ? value : uvs,
+                      .rpt = channels);
+      break;
+   }
 
    case nir_intrinsic_load_vtxin_pco:
       instr = trans_load_reg(tctx, intr, dest, src[0], PCO_REG_CLASS_VTXIN);
@@ -2538,6 +2564,16 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       instr = pco_mov(&tctx->b,
                       dest,
                       pco_ref_hwreg(PCO_SR_INST_NUM, PCO_REG_CLASS_SPEC));
+      break;
+
+   case nir_intrinsic_load_slot_num_pco:
+      instr = pco_mov(&tctx->b, dest,
+                      pco_ref_hwreg(PCO_SR_SLOT_NUM, PCO_REG_CLASS_SPEC));
+      break;
+
+   case nir_intrinsic_load_cluster_num_pco:
+      instr = pco_mov(&tctx->b, dest,
+                      pco_ref_hwreg(PCO_SR_CLUSTER_NUM, PCO_REG_CLASS_SPEC));
       break;
 
    case nir_intrinsic_load_shared_reg_alloc_size_pco:

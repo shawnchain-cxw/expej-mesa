@@ -1022,6 +1022,7 @@ struct pvr_pds_descriptor_program_input {
 #define PVR_PDS_VERTEX_FLAGS_DRAW_INDEX_REQUIRED BITFIELD_BIT(6U)
 #define PVR_PDS_VERTEX_FLAGS_VIEW_INDEX_REQUIRED BITFIELD_BIT(7U)
 #define PVR_PDS_VERTEX_FLAGS_NULL_INDEX BITFIELD_BIT(8U)
+#define PVR_PDS_VERTEX_FLAGS_UVS_INDEX_REQUIRED BITFIELD_BIT(9U)
 
 #define PVR_PDS_VERTEX_DMA_FLAGS_INSTANCE_RATE BITFIELD_BIT(0U)
 
@@ -1061,6 +1062,10 @@ struct pvr_pds_vertex_primary_program_input {
    uint16_t base_vertex_register;
    uint16_t draw_index_register;
    uint16_t view_index_register;
+   uint16_t uvs_index_register;
+
+   /* Optional zero-filled address for robust attribute fetches. */
+   uint64_t robust_zero_address;
 };
 
 #define PVR_PDS_CONST_MAP_ENTRY_TYPE_NULL (0)

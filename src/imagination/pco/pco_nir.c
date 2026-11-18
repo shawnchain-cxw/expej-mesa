@@ -437,6 +437,7 @@ static void gather_data(nir_shader *nir, pco_data *data)
       return gather_fs_data(nir, data);
 
    case MESA_SHADER_VERTEX:
+   case MESA_SHADER_GEOMETRY:
       return gather_vs_data(nir, data);
 
    case MESA_SHADER_COMPUTE:
@@ -1084,13 +1085,13 @@ static bool robustness_filter(const nir_intrinsic_instr *intr,
    const pco_common_data *common = data;
    switch (intr->intrinsic) {
    case nir_intrinsic_load_ubo:
-      return common->robust_uniform_buffer_access;
+      return common->robust_buffer_access || common->robust_uniform_buffer_access;
 
    case nir_intrinsic_load_ssbo:
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
-      return common->robust_storage_buffer_access;
+      return common->robust_buffer_access || common->robust_storage_buffer_access;
 
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_store:
@@ -1418,7 +1419,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                nir_metadata_control_flow, NULL);
    }
 
-   NIR_PASS(_, nir, pco_nir_lower_barriers, data);
+   const bool allow_shared_spill = nir->info.stage == MESA_SHADER_COMPUTE &&
+                                   data->cs.local_mem_dwords != 0;
+   if (!allow_shared_spill)
+      NIR_PASS(_, nir, pco_nir_lower_barriers, data);
 
    if (!nir->info.assume_no_data_races)
       NIR_PASS(_, nir, nir_lower_memory_model);
@@ -1480,7 +1484,26 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL,
             NULL);
 
-   if (data->common.robust_uniform_buffer_access ||
+   if (allow_shared_spill) {
+      /* Leave space for common-store descriptors, workgroup IDs and barriers. */
+      const unsigned budget = 3 * data->cs.local_mem_dwords;
+      if (nir->info.shared_size > budget) {
+         const unsigned slots = PVR_GET_FEATURE_VALUE(ctx->dev_info, usc_slots, 1);
+         data->cs.global_shmem_bytes = ALIGN_POT(nir->info.shared_size, 16);
+         data->cs.global_shmem_base = ALIGN_POT(data->common.shareds, 2);
+         data->common.shareds = data->cs.global_shmem_base + 2;
+         data->cs.zero_global_shmem = nir->info.zero_initialize_shared_memory;
+         nir->info.shared_size = data->cs.global_shmem_bytes;
+         NIR_PASS(_, nir, pco_nir_lower_shared_io_to_global, data->cs.global_shmem_base, slots);
+         nir->info.shared_size = 0;
+         nir->info.zero_initialize_shared_memory = false;
+      }
+      /* The linked barrier helper retains its on-chip coefficient counter. */
+      NIR_PASS(_, nir, pco_nir_lower_barriers, data);
+   }
+
+   if (data->common.robust_buffer_access ||
+       data->common.robust_uniform_buffer_access ||
        data->common.robust_storage_buffer_access ||
        data->common.robust_image_access)
       NIR_PASS(_, nir, nir_lower_robust_access, robustness_filter, &data->common);
@@ -2090,7 +2113,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_trivialize_registers);
 
-   if (!nir->info.internal) {
+   if (!nir->info.internal || (nir->info.stage == MESA_SHADER_COMPUTE && nir->scratch_size)) {
       nir_shader_instructions_pass(nir,
                                    remat_load_const,
                                    nir_metadata_none,

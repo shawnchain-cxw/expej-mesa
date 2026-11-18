@@ -464,6 +464,8 @@ void pvr_pds_generate_vertex_primary_program(
    uint32_t write_base_vertex_control = ~0;
    uint32_t pvr_write_draw_index_control = ~0;
    uint32_t write_view_index_control = ~0;
+   uint32_t write_uvs_index_control = ~0;
+   uint32_t uvs_index_temp = PVR_INVALID_TEMP;
 
    uint32_t ddmad_count = 0;
    uint32_t doutw_count = 0;
@@ -477,6 +479,7 @@ void pvr_pds_generate_vertex_primary_program(
    struct pvr_temp_usage temp_usage = { 0 };
 
    uint32_t zero_temp = PVR_INVALID_TEMP;
+   uint32_t robust_zero_address = 0;
 
    uint32_t max_index_temp = PVR_INVALID_TEMP;
    uint32_t current_index_temp = PVR_INVALID_TEMP;
@@ -527,6 +530,13 @@ void pvr_pds_generate_vertex_primary_program(
    index_id_temp = pvr_get_temps(&temp_usage, RESERVE_32BIT, "VDM Index id");
    instance_ID_temp =
       pvr_get_temps(&temp_usage, RESERVE_32BIT, "VDM Instance id");
+
+   if (input_program->flags & PVR_PDS_VERTEX_FLAGS_UVS_INDEX_REQUIRED) {
+      /* With a downstream geometry stage, VDM supplies the VS output slot
+       * in the low dword of the next 64-bit input pair. */
+      uvs_index_temp = pvr_get_temps(&temp_usage, RESERVE_32BIT, "VDM UVS index");
+      assert(uvs_index_temp == 2);
+   }
 
    /* Reserve the lowest 2 dwords for DOUTU.
     * [------XX]
@@ -624,6 +634,11 @@ void pvr_pds_generate_vertex_primary_program(
          literal_entry->const_offset = draw_index;
          literal_entry->literal_value = 0;
       }
+   }
+
+   if (input_program->flags & PVR_PDS_VERTEX_FLAGS_UVS_INDEX_REQUIRED) {
+      doutw_count++;
+      write_uvs_index_control = pvr_find_constant(const_usage, RESERVE_32BIT, "UVS index DOUTW Ctrl");
    }
 
    if (input_program->flags & PVR_PDS_VERTEX_FLAGS_VIEW_INDEX_REQUIRED) {
@@ -753,6 +768,17 @@ void pvr_pds_generate_vertex_primary_program(
    }
 
    if (input_program->dma_count && use_robust_vertex_fetch) {
+      if (input_program->robust_zero_address) {
+         assert(PVR_HAS_FEATURE(dev_info, pds_ddmadt));
+         robust_zero_address = pvr_find_constant(const_usage, RESERVE_64BIT, "robust zero address");
+         for (unsigned i = 0; i < 2; i++) {
+            struct pvr_const_map_entry_literal32 *entry =
+               pvr_prepare_next_pds_const_map_entry(&entry_write_state, sizeof(*entry));
+            entry->type = PVR_PDS_CONST_MAP_ENTRY_TYPE_LITERAL32;
+            entry->const_offset = robust_zero_address + i;
+            entry->literal_value = input_program->robust_zero_address >> (32 * i);
+         }
+      }
       PVR_PDS_MODE_TOGGLE(
          code,
          instruction,
@@ -1149,6 +1175,8 @@ void pvr_pds_generate_vertex_primary_program(
 
          if (use_robust_vertex_fetch) {
             /* If not out of bounds, skip next DDMAD instructions. */
+            uint32_t fallback_address = input_program->robust_zero_address ?
+               robust_zero_address : const_base + 4;
             PVR_PDS_MODE_TOGGLE(code,
                                 instruction,
                                 pvr_pds_inst_encode_ddmad(
@@ -1156,7 +1184,7 @@ void pvr_pds_generate_vertex_primary_program(
                                    0, /* END */
                                    R32_C(const_base + 3), /* SRC0 (REGS32) */
                                    R32_T(zero_temp), /* SRC1 (REGS32T) */
-                                   R64_C((const_base + 4) >> 1), /* SRC2
+                                   R64_C(fallback_address >> 1), /* SRC2
                                                                   * (REGS64)
                                                                   */
                                    R64_C((const_base + 6) >> 1) /* SRC3
@@ -1497,6 +1525,17 @@ void pvr_pds_generate_vertex_primary_program(
             input_program->view_index_register,
             PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_UNIFIED_STORE,
             dev_info));
+   }
+
+   if (input_program->flags & PVR_PDS_VERTEX_FLAGS_UVS_INDEX_REQUIRED) {
+      bool last_dma = ++running_dma_count == total_dma_count;
+      PVR_PDS_MODE_TOGGLE(
+         code, instruction,
+         pvr_encode_direct_write(&entry_write_state, last_dma, false,
+                                 R64_C(write_uvs_index_control), R64_T(uvs_index_temp >> 1), 0x1,
+                                 input_program->uvs_index_register,
+                                 PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_UNIFIED_STORE,
+                                 dev_info));
    }
 
    doutu_address_entry =

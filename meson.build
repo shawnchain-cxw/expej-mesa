@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Shawn Chain
 # Copyright © 2017-2020 Intel Corporation
 # SPDX-License-Identifier: MIT
 
@@ -228,6 +229,7 @@ with_gallium_i915 = gallium_drivers.contains('i915')
 with_gallium_svga = gallium_drivers.contains('svga')
 with_gallium_virgl = gallium_drivers.contains('virgl')
 with_gallium_lima = gallium_drivers.contains('lima')
+with_gallium_powervr = gallium_drivers.contains('powervr')
 with_gallium_zink = gallium_drivers.contains('zink')
 with_gallium_d3d12 = gallium_drivers.contains('d3d12')
 with_gallium_asahi = gallium_drivers.contains('asahi')
@@ -256,6 +258,7 @@ with_gallium_drm = system_has_kms_drm and [
   with_gallium_freedreno,
   with_gallium_lima,
   with_gallium_panfrost,
+  with_gallium_powervr,
   with_gallium_v3d,
   with_gallium_vc4,
 ].contains(true)
@@ -918,7 +921,7 @@ with_driver_using_cl = [
   with_gallium_iris, with_gallium_crocus, with_intel_vk, with_intel_hasvk,
   with_gallium_asahi, with_asahi_vk, with_tools.contains('asahi'),
   with_gallium_panfrost, with_panfrost_vk,
-  with_nouveau_vk, with_imagination_vk,
+  with_nouveau_vk, with_imagination_vk, with_gallium_powervr, with_tools.contains('imagination'),
   with_kosmickrisp_vk,
 ].contains(true)
 

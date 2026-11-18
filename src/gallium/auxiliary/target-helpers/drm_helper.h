@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Shawn Chain */
 #ifndef DRM_HELPER_H
 #define DRM_HELPER_H
 
@@ -53,6 +54,7 @@ const struct drm_driver_descriptor descriptor_name = {         \
 #undef GALLIUM_ASAHI
 #undef GALLIUM_ROCKET
 #undef GALLIUM_ETHOSU
+#undef GALLIUM_POWERVR
 #endif
 
 #ifdef GALLIUM_I915
@@ -412,6 +414,18 @@ DRM_DRIVER_DESCRIPTOR(lima, lima_driconf, ARRAY_SIZE(lima_driconf))
 
 #else
 DRM_DRIVER_DESCRIPTOR_STUB(lima)
+#endif
+
+#ifdef GALLIUM_POWERVR
+#include "imagination/gallium/pvr_native_screen.h"
+
+static struct pipe_screen *
+pipe_powervr_create_screen(int fd, const struct pipe_screen_config *config)
+{
+   struct pipe_screen *screen = pvr_native_create_screen(fd);
+   return screen ? debug_screen_wrap(screen) : NULL;
+}
+DRM_DRIVER_DESCRIPTOR(powervr, NULL, 0)
 #endif
 
 #ifdef GALLIUM_ZINK

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Shawn Chain */
 /*
     Copyright (c) Microsoft Corporation
 
@@ -90,6 +91,7 @@ struct INDEX_PATCH_CONTEXT2 {
 struct CHWTessellator {
    enum poly_tess_mode mode;
    uint index_bias;
+   uint reverse_winding;
 
    // array where we will store u/v's for the points we generate
    global struct poly_tess_point *Point;
@@ -102,8 +104,9 @@ struct CHWTessellator {
    // This also handles the leftover strip of points in the middle of an even
    // quad patch, when stitching the row of triangles up the left side (V major
    // quad) or bottom (U major quad) of the inner ring
-   bool bUsingPatchedIndices;
-   bool bUsingPatchedIndices2;
+   /* Keep flags accessed through private memory word-sized. */
+   uint32_t bUsingPatchedIndices;
+   uint32_t bUsingPatchedIndices2;
    struct INDEX_PATCH_CONTEXT IndexPatchCtx;
    struct INDEX_PATCH_CONTEXT2 IndexPatchCtx2;
 };
@@ -123,6 +126,12 @@ tess_factors(constant struct poly_tess_params *p, uint patch)
    return p->tcs_buffer + (patch * p->tcs_stride_el);
 }
 
+static inline uint
+poly_tess_index_offset(constant struct poly_tess_params *p, uint patch)
+{
+   return patch == 0 ? 0 : p->counts[patch - 1];
+}
+
 /*
  * Generate an indexed draw for a patch with the computed number of indices.
  * This allocates heap memory for the index buffer, returning the allocated
@@ -140,11 +149,7 @@ poly_draw(constant struct poly_tess_params *p, enum poly_tess_mode mode,
       /* The index buffer is already allocated, get a pointer inside it.
        * p->counts has had an inclusive prefix sum hence the subtraction.
        */
-      uint offset_el = p->counts[sub_sat(patch, 1u)];
-      if (patch == 0)
-         offset_el = 0;
-
-      return &p->index_buffer[offset_el];
+      return &p->index_buffer[poly_tess_index_offset(p, patch)];
    }
 
    return NULL;
@@ -181,8 +186,8 @@ poly_draw_empty(constant struct poly_tess_params *p, enum poly_tess_mode mode,
  * is recorded in the coord_allocs[] array, which is in elements.
  */
 static inline global struct poly_tess_point *
-poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
-                       uint count)
+poly_alloc_points(constant struct poly_tess_params *p, uint patch,
+                  uint count, bool use_index_offset_for_coords)
 {
    /* If we're recording statistics, increment now. The statistic is for
     * tessellation evaluation shader invocations, which is equal to the number
@@ -190,6 +195,15 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
     */
    if (p->statistic) {
       atomic_fetch_add((volatile atomic_uint *)(p->statistic), count);
+   }
+
+   if (use_index_offset_for_coords) {
+      /* Every point occurs in the emitted index list. Its prefix sum
+       * therefore also partitions a coordinate buffer sized by index count.
+       */
+      uint offset = poly_tess_index_offset(p, patch);
+      p->coord_allocs[patch] = offset;
+      return &p->patch_coord_buffer[offset];
    }
 
    uint32_t elsize_B = sizeof(struct poly_tess_point);
@@ -319,7 +333,9 @@ DefineTriangle(private struct CHWTessellator *ctx, int index0, int index1,
    index1 = PatchIndexValue(ctx, index1);
    index2 = PatchIndexValue(ctx, index2);
 
-   vstore3(ctx->index_bias + (uint3)(index0, index1, index2), 0,
+   uint second = ctx->reverse_winding ? index2 : index1;
+   uint third = ctx->reverse_winding ? index1 : index2;
+   vstore3(ctx->index_bias + (uint3)(index0, second, third), 0,
            (global uint *)ctx->Index + indexStorageBaseOffset);
 }
 
@@ -721,7 +737,7 @@ StitchTransition(private struct CHWTessellator *ctx, int baseIndexOffset,
 
 static inline void
 poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
-                          enum poly_tess_mode mode)
+                          enum poly_tess_mode mode, bool use_index_offset_for_coords)
 {
    enum poly_tess_partitioning partitioning = p->partitioning;
 
@@ -776,7 +792,7 @@ poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
    uint num_points = numPointsPerLine * numLines;
    if (mode != POLY_TESS_MODE_COUNT) {
       global struct poly_tess_point *points =
-         poly_heap_alloc_points(p, patch, num_points);
+         poly_alloc_points(p, patch, num_points, use_index_offset_for_coords);
 
       for (int line = 0, pointOffset = 0; line < numLines; line++) {
          FXP fxpV =
@@ -794,6 +810,7 @@ poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
    struct CHWTessellator ctx = {
       .mode = mode,
       .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+      .reverse_winding = use_index_offset_for_coords && p->ccw,
    };
 
    /* Connectivity */
@@ -821,7 +838,7 @@ poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
 
 static inline void
 poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
-                      enum poly_tess_mode mode)
+                      enum poly_tess_mode mode, bool use_index_offset_for_coords)
 {
    enum poly_tess_partitioning partitioning = p->partitioning;
 
@@ -834,6 +851,7 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
    struct CHWTessellator ctx = {
       .mode = mode,
       .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+      .reverse_winding = use_index_offset_for_coords && p->ccw,
    };
 
    // Is the patch culled? NaN will pass.
@@ -847,8 +865,8 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
 
    FXP outsideTessFactor[TRI_EDGES];
    FXP insideTessFactor;
-   bool outsideTessFactorOdd[TRI_EDGES];
-   bool insideTessFactorOdd;
+   uint32_t outsideTessFactorOdd[TRI_EDGES];
+   uint32_t insideTessFactorOdd;
    TESS_FACTOR_CONTEXT outsideTessFactorCtx[TRI_EDGES];
    TESS_FACTOR_CONTEXT insideTessFactorCtx;
    // Stuff below is just specific to the traversal order
@@ -904,7 +922,7 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
          }
 
          global struct poly_tess_point *points =
-            poly_heap_alloc_points(p, patch, 3);
+            poly_alloc_points(p, patch, 3, use_index_offset_for_coords);
 
          DefinePoint(&points[0], 0,
                      FXP_ONE);          // V=1 (beginning of Ueq0 edge VW)
@@ -965,7 +983,7 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
 
    /* GENERATE POINTS */
    if (mode != POLY_TESS_MODE_COUNT) {
-      ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
+      ctx.Point = poly_alloc_points(p, patch, NumPoints, use_index_offset_for_coords);
 
       // Generate exterior ring edge points, clockwise starting from point V
       // (VW, the U==0 edge)
@@ -1147,7 +1165,7 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
 
 static inline void
 poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
-                       enum poly_tess_mode mode)
+                       enum poly_tess_mode mode, bool use_index_offset_for_coords)
 {
    enum poly_tess_partitioning partitioning = p->partitioning;
    global float *factors = tess_factors(p, patch);
@@ -1163,6 +1181,7 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
    struct CHWTessellator ctx = {
       .mode = mode,
       .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+      .reverse_winding = use_index_offset_for_coords && p->ccw,
    };
 
    // Is the patch culled?
@@ -1175,8 +1194,8 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
 
    FXP outsideTessFactor[QUAD_EDGES];
    FXP insideTessFactor[QUAD_AXES];
-   bool outsideTessFactorOdd[QUAD_EDGES];
-   bool insideTessFactorOdd[QUAD_AXES];
+   uint32_t outsideTessFactorOdd[QUAD_EDGES];
+   uint32_t insideTessFactorOdd[QUAD_AXES];
    TESS_FACTOR_CONTEXT outsideTessFactorCtx[QUAD_EDGES];
    TESS_FACTOR_CONTEXT insideTessFactorCtx[QUAD_AXES];
    // Stuff below is just specific to the traversal order
@@ -1253,7 +1272,7 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
          }
 
          global struct poly_tess_point *points =
-            poly_heap_alloc_points(p, patch, 4);
+            poly_alloc_points(p, patch, 4, use_index_offset_for_coords);
 
          DefinePoint(&points[0], 0, 0);
          DefinePoint(&points[1], FXP_ONE, 0);
@@ -1302,7 +1321,7 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
    NumPoints += numInteriorPoints;
 
    if (mode != POLY_TESS_MODE_COUNT) {
-      ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
+      ctx.Point = poly_alloc_points(p, patch, NumPoints, use_index_offset_for_coords);
 
       // Generate exterior ring edge points, clockwise from top-left
       int pointOffset = 0;

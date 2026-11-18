@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Shawn Chain
 # Copyright © 2017 Dylan Baker
 # Copyright © 2017-2018 Intel Corporation
 # SPDX-License-Identifier: MIT
@@ -28,6 +29,9 @@ inc_gallium_winsys_sw = include_directories('winsys/sw')
 
 subdir('auxiliary')
 subdir('auxiliary/pipe-loader')
+if not with_gallium_powervr
+  driver_powervr = declare_dependency()
+endif
 subdir('winsys/sw/null')
 if with_dri
   subdir('winsys/sw/dri')

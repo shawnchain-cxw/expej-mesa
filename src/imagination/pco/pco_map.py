@@ -1307,7 +1307,17 @@ encode_map(O_UVSW_WRITE,
    op_ref_maps=[('backend', [], ['w0', 'imm'])]
 )
 
-encode_map(O_UVSW_EMIT, encodings=[(I_UVSW_EMIT, [])], op_ref_maps=[('backend', [], [])])
+for op, implicit, explicit in [
+   (O_UVSW_EMIT, I_UVSW_EMIT, I_UVSW_EMIT_STREAM),
+   (O_UVSW_CUT, I_UVSW_CUT, I_UVSW_CUT_STREAM),
+]:
+   encode_map(op,
+      encodings=[
+         (implicit, []),
+         (explicit, [('stream_id', OM_UVSW_STREAM)], [(OM_UVSW_STREAM, '!= 0')]),
+      ],
+      op_ref_maps=[('backend', [], [])]
+   )
 encode_map(O_UVSW_ENDTASK, encodings=[(I_UVSW_ENDTASK, [])], op_ref_maps=[('backend', [], [])])
 encode_map(O_UVSW_EMIT_ENDTASK, encodings=[(I_UVSW_EMIT_ENDTASK, [])], op_ref_maps=[('backend', [], [])])
 
@@ -3377,19 +3387,20 @@ group_map(O_UVSW_WRITE,
    ]
 )
 
-group_map(O_UVSW_EMIT,
-   hdr=(I_IGRP_HDR_MAIN, [
-      ('oporg', 'be'),
-      ('olchk', False),
-      ('w1p', False),
-      ('w0p', False),
-      ('cc', OM_EXEC_CND),
-      ('end', False),
-      ('atom', False),
-      ('rpt', 1)
-   ]),
-   enc_ops=[('backend', O_UVSW_EMIT)]
-)
+for op in [O_UVSW_EMIT, O_UVSW_CUT]:
+   group_map(op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'be'),
+         ('olchk', False),
+         ('w1p', False),
+         ('w0p', False),
+         ('cc', OM_EXEC_CND),
+         ('end', False),
+         ('atom', False),
+         ('rpt', 1)
+      ]),
+      enc_ops=[('backend', op)]
+   )
 
 group_map(O_UVSW_ENDTASK,
    hdr=(I_IGRP_HDR_MAIN, [

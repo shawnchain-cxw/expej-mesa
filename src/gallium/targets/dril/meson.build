@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Shawn Chain
 # Copyright © 2017 Dylan Baker
 # Copyright © 2018 Intel Corporation
 
@@ -109,6 +110,7 @@ foreach d : [[with_gallium_kmsro, [
              [with_gallium_v3d, 'v3d_dri.so'],
              [with_gallium_vc4, 'vc4_dri.so'],
              [with_gallium_panfrost, ['panfrost_dri.so', 'panthor_dri.so']],
+             [with_gallium_powervr, ['powervr_dri.so', 'sunxi-drm_dri.so']],
              [with_gallium_etnaviv, 'etnaviv_dri.so'],
              [with_gallium_tegra, 'tegra_dri.so'],
              [with_gallium_crocus, 'crocus_dri.so'],

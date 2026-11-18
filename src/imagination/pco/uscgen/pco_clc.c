@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Shawn Chain */
 /*
  * Copyright © 2025 Imagination Technologies Ltd.
  * Copyright 2023 Alyssa Rosenzweig
@@ -275,6 +276,100 @@ static nir_def *load_kernel_input(nir_builder *b,
    return nir_load_preamble(b, num_components, bit_size, .base = base);
 }
 
+static nir_mem_access_size_align
+precompiled_scratch_access_size(UNUSED nir_intrinsic_op op,
+                                UNUSED uint8_t bytes,
+                                UNUSED uint8_t bit_size,
+                                UNUSED uint32_t align_mul,
+                                UNUSED uint32_t align_offset,
+                                UNUSED bool offset_is_const,
+                                UNUSED enum gl_access_qualifier access,
+                                UNUSED const void *data)
+{
+   return (nir_mem_access_size_align){
+      .num_components = 1,
+      .bit_size = 32,
+      .align = 4,
+      .shift = nir_mem_access_shift_method_scalar,
+   };
+}
+
+static bool
+lower_precompiled_pointer_io(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value = NULL;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_preamble:
+      if (intr->def.bit_size != 64)
+         return false;
+      assert(intr->def.num_components == 1);
+      value = nir_pack_64_2x32(b, nir_load_preamble(b, 2, 32, .base = nir_intrinsic_base(intr)));
+      break;
+
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant: {
+      nir_def *addr = nir_unpack_64_2x32(b, intr->src[0].ssa);
+      const bool wide = intr->def.bit_size == 64;
+      assert(intr->def.bit_size == 32 || (wide && intr->def.num_components == 1));
+      value = nir_load_global_2x32(b, wide ? 2 : intr->def.num_components, 32, addr,
+                                    .access = nir_intrinsic_access(intr),
+                                    .align_mul = nir_intrinsic_align_mul(intr),
+                                    .align_offset = nir_intrinsic_align_offset(intr));
+      if (wide)
+         value = nir_pack_64_2x32(b, value);
+      break;
+   }
+
+   case nir_intrinsic_store_global: {
+      nir_def *addr = nir_unpack_64_2x32(b, intr->src[1].ssa);
+      nir_def *store = intr->src[0].ssa;
+      const bool wide = store->bit_size == 64;
+      assert(store->bit_size == 32 || (wide && store->num_components == 1));
+      nir_store_global_2x32(b, wide ? nir_unpack_64_2x32(b, store) : store, addr,
+                             .write_mask = wide ? 3 : nir_intrinsic_write_mask(intr),
+                             .access = nir_intrinsic_access(intr),
+                             .align_mul = nir_intrinsic_align_mul(intr),
+                             .align_offset = nir_intrinsic_align_offset(intr));
+      break;
+   }
+
+   case nir_intrinsic_global_atomic: {
+      nir_def *addr = nir_unpack_64_2x32(b, intr->src[0].ssa);
+      value = nir_global_atomic_2x32(b, intr->def.bit_size, addr, intr->src[1].ssa,
+                                     .atomic_op = nir_intrinsic_atomic_op(intr));
+      break;
+   }
+
+   default:
+      return false;
+   }
+
+   if (value)
+      nir_def_replace(&intr->def, value);
+   else
+      nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_precompiled_abort(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_printf_abort)
+      return false;
+
+   /* All calls are inlined. Exit the kernel invocation without performing
+    * the out-of-bounds access that the device-side check guards.
+    */
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_push_if(b, nir_imm_true(b));
+   nir_jump(b, nir_jump_return);
+   nir_pop_if(b, NULL);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 /**
  * Common function to build a NIR shader and export the binary.
  *
@@ -285,9 +380,30 @@ static nir_def *load_kernel_input(nir_builder *b,
  */
 static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
+   if (nir->info.stage == MESA_SHADER_COMPUTE) {
+      const nir_lower_mem_access_bit_sizes_options scratch_opts = {
+         .callback = precompiled_scratch_access_size,
+         .modes = nir_var_function_temp | nir_var_shader_temp,
+      };
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_precompiled_abort,
+               nir_metadata_none, NULL);
+      NIR_PASS(_, nir, nir_lower_returns);
+      NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &scratch_opts);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_precompiled_pointer_io,
+               nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_lower_64bit_phis);
+   }
    pco_preprocess_nir(ctx, nir);
    pco_lower_nir(ctx, nir, data);
    pco_postprocess_nir(ctx, nir, data);
+
+   if (data->common.scratch) {
+      data->common.scratch_info = (pco_range){
+         .start = data->common.shareds,
+         .count = 3,
+      };
+      data->common.shareds += data->common.scratch_info.count;
+   }
 
    pco_shader *shader = pco_trans_nir(ctx, nir, data, NULL);
    pco_process_ir(ctx, shader);
@@ -480,6 +596,22 @@ int main(int argc, char *argv[argc])
             nir_shader *clone = nir_shader_clone(NULL, s);
 
             pco_data data = { 0 };
+            if (stage == MESA_SHADER_COMPUTE) {
+               /* The precompiled ABI uses the shared store for kernel
+                * arguments. Scratch descriptors must follow this range.
+                */
+               nir_foreach_block(block, nir_shader_get_entrypoint(clone)) {
+                  nir_foreach_instr(instr, block) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (intr->intrinsic == nir_intrinsic_load_preamble) {
+                        unsigned words = intr->def.num_components * DIV_ROUND_UP(intr->def.bit_size, 32);
+                        data.common.shareds = MAX2(data.common.shareds, nir_intrinsic_base(intr) + words);
+                     }
+                  }
+               }
+            }
             pco_shader *shader = build_shader(ctx, clone, &data);
             pco_precomp_data precomp_data = pco_get_precomp_data(shader);
 

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Shawn Chain
 # Copyright © 2025 Imagination Technologies Ltd.
 # SPDX-License-Identifier: MIT
 
@@ -5,6 +6,7 @@ pco_usclib_shader_files = files(
   'common.cl',
   'sync.cl',
   'tex.cl',
+  'tessellation.cl',
 )
 
 pco_usclib_spv = custom_target(

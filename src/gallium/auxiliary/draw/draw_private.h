@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Shawn Chain */
 /**************************************************************************
  *
  * Copyright 2007 VMware, Inc.
@@ -384,6 +385,7 @@ struct draw_context
    unsigned num_sampler_views[DRAW_MAX_SHADER_STAGE];
    const struct pipe_sampler_state *samplers[DRAW_MAX_SHADER_STAGE][PIPE_MAX_SAMPLERS];
    unsigned num_samplers[DRAW_MAX_SHADER_STAGE];
+   bool honor_nonseamless_cube_wrap;
 
    struct pipe_image_view *images[DRAW_MAX_SHADER_STAGE][PIPE_MAX_SHADER_IMAGES];
    unsigned num_images[DRAW_MAX_SHADER_STAGE];

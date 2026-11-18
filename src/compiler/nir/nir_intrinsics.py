@@ -3027,6 +3027,9 @@ intrinsic("alphatst_pco", src_comp=[1, 1, 1], dest_comp=1, flags=[CAN_ELIMINATE,
 # Load the current instance's number/id within its slot.
 intrinsic("load_instance_num_pco", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
 
+intrinsic("load_slot_num_pco", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
+intrinsic("load_cluster_num_pco", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
+
 index("unsigned", "mutex_id_pco")
 index("unsigned", "mutex_op_pco")
 
@@ -3066,6 +3069,13 @@ intrinsic("uvsw_write_pco", src_comp=[1, 0], bit_sizes=[32])
 
 # load_vtxin_pco(offset)
 intrinsic("load_vtxin_pco", src_comp=[1], dest_comp=0, bit_sizes=[32])
+
+# load_uvs_pco(vertex word address, base=component word offset)
+intrinsic("load_uvs_pco", src_comp=[1], dest_comp=0, bit_sizes=[32],
+          indices=[BASE], flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# store_uvs_pco(vertex word address, data, base=component word offset)
+intrinsic("store_uvs_pco", src_comp=[1, 0], bit_sizes=[32], indices=[BASE])
 
 # load_coeff_pco(offset)
 intrinsic("load_coeff_pco", src_comp=[1], dest_comp=0, bit_sizes=[32])

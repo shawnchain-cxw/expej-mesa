@@ -399,7 +399,9 @@ O_MOVS1 = hw_op('movs1', OM_ALU, 1, 1)
 
 ## Backend.
 O_UVSW_WRITE = hw_op('uvsw.write', [OM_EXEC_CND, OM_RPT], 0, 2)
-O_UVSW_EMIT = hw_op('uvsw.emit', [OM_EXEC_CND])
+OM_UVSW_STREAM = op_mod('uvsw_stream', BaseType.uint)
+O_UVSW_EMIT = hw_op('uvsw.emit', [OM_EXEC_CND, OM_UVSW_STREAM])
+O_UVSW_CUT = hw_op('uvsw.cut', [OM_EXEC_CND, OM_UVSW_STREAM])
 O_UVSW_ENDTASK = hw_op('uvsw.endtask', [OM_END])
 O_UVSW_EMIT_ENDTASK = hw_op('uvsw.emit.endtask', [OM_END])
 O_UVSW_WRITE_EMIT_ENDTASK = hw_op('uvsw.write.emit.endtask', [OM_END], 0, 2)

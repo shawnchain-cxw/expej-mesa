@@ -442,6 +442,9 @@ pco_precomp_data pco_get_precomp_data(pco_shader *shader)
 
    unsigned size_dwords = pco_shader_binary_size(shader) / sizeof(uint32_t);
    assert(size_dwords <= UINT16_MAX);
+   assert(DIV_ROUND_UP(shader->data.common.scratch, 4) <= UINT16_MAX);
+
+   assert(!shader->data.common.spilled_temps);
 
    return (pco_precomp_data){
       .temps = shader->data.common.temps,
@@ -449,6 +452,8 @@ pco_precomp_data pco_get_precomp_data(pco_shader *shader)
       .coeffs = shader->data.common.coeffs,
       .shareds = shader->data.common.shareds,
       .size_dwords = size_dwords,
+      .scratch_dwords = DIV_ROUND_UP(shader->data.common.scratch, 4),
+      .scratch_base = shader->data.common.scratch_info.start,
    };
 }
 

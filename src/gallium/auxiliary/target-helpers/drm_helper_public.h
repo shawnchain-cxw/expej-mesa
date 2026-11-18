@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Shawn Chain */
 #ifndef _DRM_HELPER_PUBLIC_H
 #define _DRM_HELPER_PUBLIC_H
 
@@ -26,6 +27,9 @@ extern const struct drm_driver_descriptor rocket_driver_descriptor;
 extern const struct drm_driver_descriptor ethosu_driver_descriptor;
 extern const struct drm_driver_descriptor tegra_driver_descriptor;
 extern const struct drm_driver_descriptor lima_driver_descriptor;
+#ifdef GALLIUM_POWERVR
+extern const struct drm_driver_descriptor powervr_driver_descriptor;
+#endif
 extern const struct drm_driver_descriptor zink_driver_descriptor;
 extern const struct drm_driver_descriptor kmsro_driver_descriptor;
 

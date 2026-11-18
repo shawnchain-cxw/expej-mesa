@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Shawn Chain */
 /*
  * Copyright © 2025 Imagination Technologies Ltd.
  *
@@ -10,6 +11,7 @@
  * \brief PCO NIR I/O lowering pass.
  */
 
+#include "hwdef/rogue_hw_defs.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include "pco.h"
@@ -102,4 +104,88 @@ bool pco_nir_lower_io(nir_shader *shader)
       nir_shader_lower_instructions(shader, is_lowerable_io, lower_io, NULL);
 
    return progress;
+}
+
+/* The CDM isolates multi-slot workgroups on a cluster when spilling. A
+ * workgroup that fits in one slot can use a separate allocation per slot.
+ */
+nir_def *pco_shared_spill_offset(nir_builder *b, unsigned stride, unsigned usc_slots)
+{
+   const uint16_t *size = b->shader->info.workgroup_size;
+   nir_def *index = nir_load_cluster_num_pco(b);
+   if (size[0] * size[1] * size[2] <= ROGUE_MAX_INSTANCES_PER_TASK) {
+      index = nir_imul_imm(b, index, usc_slots);
+      index = nir_iadd(b, index, nir_load_slot_num_pco(b));
+   }
+   return nir_imul_imm(b, index, stride);
+}
+
+struct shared_spill {
+   unsigned base;
+   unsigned usc_slots;
+};
+
+static bool lower_shared_io_to_global(nir_builder *b, nir_intrinsic_instr *intr,
+                                      void *cb_data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_shared:
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
+      break;
+   default:
+      return false;
+   }
+
+   const struct shared_spill *spill = cb_data;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *offset = nir_get_io_offset_src(intr)->ssa;
+   offset = nir_iadd_imm(b, offset, nir_intrinsic_base(intr));
+   nir_def *slot = pco_shared_spill_offset(b, b->shader->info.shared_size,
+                                          spill->usc_slots);
+   nir_def *base = nir_load_preamble(b, 2, 32, .base = spill->base);
+   nir_def *addr = nir_uadd64_32(b, nir_channel(b, base, 0), nir_channel(b, base, 1),
+                                 nir_iadd(b, slot, offset));
+   nir_def *result = NULL;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_shared:
+      result = nir_load_global_2x32(b, intr->def.num_components, intr->def.bit_size,
+                                     addr, .access = nir_intrinsic_access(intr),
+                                     .align_mul = nir_intrinsic_align_mul(intr),
+                                     .align_offset = nir_intrinsic_align_offset(intr));
+      break;
+   case nir_intrinsic_store_shared:
+      nir_store_global_2x32(b, intr->src[0].ssa, addr,
+                             .write_mask = nir_intrinsic_write_mask(intr),
+                             .access = nir_intrinsic_access(intr),
+                             .align_mul = nir_intrinsic_align_mul(intr),
+                             .align_offset = nir_intrinsic_align_offset(intr));
+      break;
+   case nir_intrinsic_shared_atomic:
+      result = nir_global_atomic_2x32(b, intr->def.bit_size, addr, intr->src[1].ssa,
+                                      .atomic_op = nir_intrinsic_atomic_op(intr));
+      break;
+   case nir_intrinsic_shared_atomic_swap:
+      result = nir_global_atomic_swap_2x32(b, intr->def.bit_size, addr,
+                                           intr->src[1].ssa, intr->src[2].ssa,
+                                           .atomic_op = nir_intrinsic_atomic_op(intr));
+      break;
+   default:
+      UNREACHABLE("Invalid shared memory instruction");
+   }
+
+   if (result)
+      nir_def_replace(&intr->def, result);
+   else
+      nir_instr_remove(&intr->instr);
+   return true;
+}
+
+bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned base,
+                                      unsigned usc_slots)
+{
+   struct shared_spill spill = {.base = base, .usc_slots = usc_slots};
+   return nir_shader_intrinsics_pass(shader, lower_shared_io_to_global,
+                                     nir_metadata_control_flow, &spill);
 }

@@ -1295,6 +1295,7 @@ static nir_def *lower_front_face(nir_builder *b, nir_intrinsic_instr *intr)
       [PCO_FRONT_FACE_OP_NOP] = front_face,
       [PCO_FRONT_FACE_OP_SWAP] = nir_inot(b, front_face),
       [PCO_FRONT_FACE_OP_TRUE] = nir_imm_true(b),
+      [PCO_FRONT_FACE_OP_FALSE] = nir_imm_false(b),
    };
 
    return nir_select_from_ssa_def_array(b,
@@ -1599,20 +1600,30 @@ lower_sample_pos(nir_builder *b, nir_intrinsic_instr *intr, pco_fs_data *fs)
 {
    b->cursor = nir_before_instr(&intr->instr);
 
-   nir_def *msaa_samples = nir_bit_count(
-      b,
-      nir_u2u32(b, nir_alpha_to_coverage(b, nir_imm_float(b, 1.0f))));
+   if (fs->native_iterated_sampling && fs->rasterization_samples == 1) {
+      nir_def_replace(&intr->def, nir_imm_vec2(b, 0.5f, 0.5f));
+      nir_instr_free(&intr->instr);
+      return true;
+   }
 
    nir_def *sample_id = intr->intrinsic == nir_intrinsic_load_sample_pos
                            ? nir_load_sample_id(b)
                            : intr->src[0].ssa;
-
-   nir_def *dword_index =
-      nir_ishr_imm(b, nir_iadd(b, msaa_samples, sample_id), 2);
-
-   nir_def *packed_sample_location =
-      nir_load_packed_sample_location_pco(b, dword_index);
-   fs->uses.sample_locations = true;
+   nir_def *msaa_samples = NULL;
+   nir_def *packed_sample_location;
+   if (fs->native_iterated_sampling) {
+      packed_sample_location =
+         nir_imm_int(b, pco_native_packed_sample_positions(fs->rasterization_samples));
+   } else {
+      msaa_samples = nir_bit_count(
+         b,
+         nir_u2u32(b, nir_alpha_to_coverage(b, nir_imm_float(b, 1.0f))));
+      nir_def *dword_index =
+         nir_ishr_imm(b, nir_iadd(b, msaa_samples, sample_id), 2);
+      packed_sample_location =
+         nir_load_packed_sample_location_pco(b, dword_index);
+      fs->uses.sample_locations = true;
+   }
 
    nir_def *byte_index = nir_iand_imm(b, sample_id, 0b11);
 
@@ -1626,10 +1637,12 @@ lower_sample_pos(nir_builder *b, nir_intrinsic_instr *intr, pco_fs_data *fs)
 
    sample_location = nir_u2f32(b, sample_location);
    sample_location = nir_fdiv_imm(b, sample_location, 16.0f);
-   sample_location = nir_bcsel(b,
-                               nir_ieq_imm(b, msaa_samples, 1),
-                               nir_imm_vec2(b, 0.5f, 0.5f),
-                               sample_location);
+   if (msaa_samples) {
+      sample_location = nir_bcsel(b,
+                                  nir_ieq_imm(b, msaa_samples, 1),
+                                  nir_imm_vec2(b, 0.5f, 0.5f),
+                                  sample_location);
+   }
 
    nir_def_replace(&intr->def, sample_location);
    nir_instr_free(&intr->instr);

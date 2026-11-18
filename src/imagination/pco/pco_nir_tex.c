@@ -30,6 +30,10 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+#define __pvr_address_type pvr_dev_addr_t
+#include "csbgen/rogue/texstate.h"
+#undef __pvr_address_type
+
 struct state {
    pco_data *data;
    pco_ctx *ctx;
@@ -531,10 +535,9 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
    pco_unpack_desc(tex->sampler_index, &smp_desc_set, &smp_binding);
 
    bool hw_array_support = false;
-   bool hw_int_support =
-      PCO_DEBUG(INT_SMP)
-         ? PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)
-         : false;
+   bool native_fetch = data->common.native_texture_fetch && tex->op == nir_texop_txf;
+   bool hw_int_support = (native_fetch || PCO_DEBUG(INT_SMP)) &&
+                         PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup);
 
    b->cursor = nir_before_instr(instr);
 
@@ -593,6 +596,20 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
                              .desc_set = smp_desc_set,
                              .binding = smp_binding,
                              .flags = tex->op == nir_texop_tg4);
+
+   if (native_fetch) {
+      /* GL texel fetch ignores sampler bias, LOD clamps and filtering.
+       * Keep the address mode and border descriptor for ordinary samples. */
+      const uint64_t mask = BITFIELD64_MASK(33) | BITFIELD64_RANGE(36, 5);
+      const uint64_t point = 4095 | (UINT64_C(959) << 23);
+      for (unsigned i = 0; i < 2; i++) {
+         nir_def *word = nir_channel(b, smp_state, i);
+         unsigned shift = i * 32;
+         word = nir_ior_imm(b, nir_iand_imm(b, word, ~(uint32_t)(mask >> shift)),
+                            (uint32_t)(point >> shift));
+         smp_state = nir_vector_insert_imm(b, smp_state, word, i);
+      }
+   }
 
    params.tex_state = tex_state;
    params.smp_state = smp_state;
@@ -681,7 +698,7 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
    /* Disable integer coordinate support if LOD is present due to lack of
     * clamping in this scenario.
     */
-   if (lod_set)
+   if (lod_set && !native_fetch)
       hw_int_support = false;
 
    nir_def *float_coords;
@@ -700,7 +717,9 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
    bool use_int_coords = !tex_src_is_float(tex, nir_tex_src_coord) &&
                          hw_int_support;
 
-   params.int_mode = use_int_coords,
+   params.int_mode = use_int_coords;
+   if (native_fetch && use_int_coords)
+      params.lod_replace = tex_srcs[nir_tex_src_lod];
 
    assert(BITSET_TEST(tex_src_set, nir_tex_src_coord));
    if (BITSET_TEST(tex_src_set, nir_tex_src_coord)) {
@@ -937,6 +956,32 @@ static enum pipe_format nir_type_to_pipe_format(nir_alu_type nir_type,
                                 pure_integer);
 }
 
+static nir_def *native_image_bound(nir_builder *b, nir_def *meta)
+{
+   nir_def *info = nir_channel(b, meta, PCO_IMAGE_META_PCK_INFO);
+   return nir_ine_imm(b, nir_iand_imm(b, info, PCO_IMAGE_META_NATIVE_BOUND), 0);
+}
+
+static nir_def *native_image_coord_in_bounds(nir_builder *b,
+                                            enum glsl_sampler_dim dim, bool is_array,
+                                            nir_def *coords, nir_def *tex_state, nir_def *tex_meta)
+{
+   if (dim == GLSL_SAMPLER_DIM_BUF)
+      return nir_ult(b, coords, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
+
+   unsigned components = coords->num_components;
+   unsigned size_components = dim == GLSL_SAMPLER_DIM_CUBE && !is_array ? 2 : components;
+   nir_def *size = usclib_tex_state_size(b, tex_state, nir_imm_int(b, size_components),
+                                         nir_imm_int(b, dim), nir_imm_bool(b, is_array),
+                                         nir_imm_true(b), nir_imm_int(b, 0));
+   if (dim == GLSL_SAMPLER_DIM_CUBE) {
+      nir_def *faces = is_array ? nir_imul_imm(b, nir_channel(b, size, 2), 6) : nir_imm_int(b, 6);
+      size = nir_vector_insert_imm(b, size, faces, 2);
+   }
+   nir_def *in_bounds = nir_ball(b, nir_ult(b, coords, nir_trim_vector(b, size, components)));
+   return nir_iand(b, in_bounds, native_image_bound(b, tex_meta));
+}
+
 static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
 {
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -1015,7 +1060,14 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
 
       data->common.uses.usclib = true;
 
-      return nir_trim_vector(b, size_comps, intr->def.num_components);
+      size_comps = nir_trim_vector(b, size_comps, intr->def.num_components);
+      if (data->common.native_texture_fetch) {
+         nir_def *meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
+                                              .desc_set = desc_set, .binding = binding);
+         size_comps = nir_bcsel(b, native_image_bound(b, meta), size_comps,
+                               nir_imm_zero(b, intr->def.num_components, 32));
+      }
+      return size_comps;
    }
 
    nir_alu_type type = nir_type_invalid;
@@ -1215,6 +1267,17 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
       assert(util_format_get_blockdepth(format) == 1);
       assert(util_format_get_blocksize(format) == sizeof(uint32_t));
 
+      bool native = data->common.native_texture_fetch;
+      if (native) {
+         /* Atomics use raw memory addresses. Validate the coordinates in
+          * image space before calculating a tiled offset. */
+         nir_def *meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
+                                              .desc_set = desc_set, .binding = binding);
+         nir_def *valid = native_image_coord_in_bounds(b, image_dim, is_array,
+                                                       coords, tex_state, meta);
+         nir_push_if(b, valid);
+      }
+
       if (image_dim == GLSL_SAMPLER_DIM_CUBE) {
          image_dim = GLSL_SAMPLER_DIM_2D;
          is_array = true;
@@ -1308,27 +1371,30 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
       nir_def *addr_lo = nir_channel(b, addr, 0);
       nir_def *addr_hi = nir_channel(b, addr, 1);
 
+      nir_def *result;
       if (intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
          nir_def *compare = intr->src[3].ssa;
          nir_def *dma_data = intr->src[4].ssa;
 
          nir_def *addr_data = nir_vec4(b, addr_lo, addr_hi, compare, dma_data);
 
-         return nir_global_atomic_swap_pco(b,
-                                           addr_data,
-                                           .atomic_op =
-                                              nir_intrinsic_atomic_op(intr));
+         result = nir_global_atomic_swap_pco(b, addr_data,
+                                             .atomic_op = nir_intrinsic_atomic_op(intr));
+      } else {
+         nir_def *dma_data = intr->src[3].ssa;
+         nir_def *addr_data = nir_vec3(b, addr_lo, addr_hi, dma_data);
+         result = nir_global_atomic_pco(b, addr_data,
+                                        .atomic_op = nir_intrinsic_atomic_op(intr));
       }
 
-      nir_def *dma_data = intr->src[3].ssa;
-
-      nir_def *addr_data = nir_vec3(b, addr_lo, addr_hi, dma_data);
-
       data->common.uses.usclib = true;
-
-      return nir_global_atomic_pco(b,
-                                   addr_data,
-                                   .atomic_op = nir_intrinsic_atomic_op(intr));
+      if (!native)
+         return result;
+      nir_push_else(b, NULL);
+      nir_def *zero = nir_imm_zero(b, result->num_components, result->bit_size);
+      nir_pop_if(b, NULL);
+      nir_progress(true, b->impl, nir_metadata_none);
+      return nir_if_phi(b, result, zero);
    }
 
    unsigned smp_desc = ia ? PCO_IA_SAMPLER : PCO_POINT_SAMPLER;
@@ -1337,6 +1403,18 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
                                                nir_imm_int(b, 0),
                                                .desc_set = smp_desc,
                                                .binding = smp_desc);
+
+   bool native = data->common.native_texture_fetch;
+   nir_def *meta = NULL;
+   if (native) {
+      /* Check API coordinates before translating buffer and cube images. */
+      meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
+                                  .desc_set = desc_set, .binding = binding);
+      nir_def *valid = native_image_coord_in_bounds(b, image_dim, is_array,
+                                                    coords, tex_state, meta);
+      data->common.uses.usclib = true;
+      nir_push_if(b, valid);
+   }
 
    /* Special case, override buffers to be 2D. */
    if (image_dim == GLSL_SAMPLER_DIM_BUF) {

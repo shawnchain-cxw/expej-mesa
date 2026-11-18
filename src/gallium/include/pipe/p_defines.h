@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Shawn Chain */
 /**************************************************************************
  *
  * Copyright 2007 VMware, Inc.
@@ -910,6 +911,7 @@ struct pipe_caps {
    bool fake_sw_msaa;
    bool texture_query_lod;
    bool sample_shading;
+   bool shader_sample_variables;
    bool texture_gather_offsets;
    bool vs_window_space_position;
    bool draw_indirect;

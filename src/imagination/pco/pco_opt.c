@@ -399,8 +399,12 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
     * feature/arch-agnostic.
     */
 
-   if (pco_ref_is_reg(*from) &&
-       pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT) {
+   if (pco_ref_is_idx_reg(*from) ||
+       (pco_ref_is_reg(*from) &&
+        pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT)) {
+      /* Indexed sources depend on the value of an index register at the
+       * original read. Propagation can cross writes to that register.
+       */
       return false;
    }
 

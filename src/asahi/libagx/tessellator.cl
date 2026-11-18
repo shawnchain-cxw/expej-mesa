@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Shawn Chain */
 /*
     Copyright (c) Microsoft Corporation
 
@@ -26,19 +27,19 @@ libagx_tess_isoline(constant struct poly_tess_params *p,
                     enum poly_tess_mode mode__2)
 {
    uint patch = cl_global_id.x;
-   poly_tess_isoline_process(p, patch, mode__2);
+   poly_tess_isoline_process(p, patch, mode__2, false);
 }
 
 KERNEL(64)
 libagx_tess_tri(constant struct poly_tess_params *p, enum poly_tess_mode mode__2)
 {
    uint patch = cl_global_id.x;
-   poly_tess_tri_process(p, patch, mode__2);
+   poly_tess_tri_process(p, patch, mode__2, false);
 }
 
 KERNEL(64)
 libagx_tess_quad(constant struct poly_tess_params *p, enum poly_tess_mode mode__2)
 {
    uint patch = cl_global_id.x;
-   poly_tess_quad_process(p, patch, mode__2);
+   poly_tess_quad_process(p, patch, mode__2, false);
 }

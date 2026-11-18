@@ -31,6 +31,20 @@
 #define PCO_POINT_SAMPLER 0xffff
 #define PCO_IA_SAMPLER 0xfffe
 
+/* Standard raster sample locations, with x in the low nibble and y in the
+ * high nibble of each sample byte. Coordinates are in sixteenths of a pixel.
+ */
+static inline uint32_t
+pco_native_packed_sample_positions(unsigned samples)
+{
+   switch (samples) {
+   case 1: return 0x88;
+   case 2: return 0x44cc;
+   case 4: return 0xeaa26e26;
+   default: UNREACHABLE("Unsupported native sample count");
+   }
+}
+
 /* Compiler-specific forward-declarations. */
 typedef struct _pco_shader pco_shader;
 
@@ -47,6 +61,7 @@ typedef struct _pco_range {
 /** PCO vertex shader-specific data. */
 typedef struct _pco_vs_data {
    bool omit_default_point_size;
+   bool writes_uvs_inputs;
 
    /** Attributes/input mappings. */
    pco_range attribs[VERT_ATTRIB_MAX];
@@ -76,6 +91,7 @@ enum pco_front_face_op {
    PCO_FRONT_FACE_OP_NOP,
    PCO_FRONT_FACE_OP_SWAP,
    PCO_FRONT_FACE_OP_TRUE,
+   PCO_FRONT_FACE_OP_FALSE,
 };
 
 /** PCO fragment shader-specific data. */
@@ -117,6 +133,10 @@ typedef struct _pco_fs_data {
 
    uint16_t rasterization_samples;
    bool frag_coord_pixel_center;
+   bool native_iterated_sampling;
+   bool native_packed_color_blend;
+   bool native_pixel_merge_safe;
+   bool native_checked_rgba_blend;
    unsigned uniform_preamble_offset; /** Zero when no fragment preamble. */
 
    /* Unspecified state remains dynamic, including non-Vulkan callers. */
@@ -160,7 +180,11 @@ typedef struct _pco_cs_data {
    unsigned workgroup_size[3]; /** Workgroup size. */
 
    pco_range shmem;
+   unsigned local_mem_dwords;
+   unsigned global_shmem_bytes;
+   unsigned global_shmem_base;
    bool zero_shmem;
+   bool zero_global_shmem;
 } pco_cs_data;
 
 /** PCO image descriptor metadata. */
@@ -172,6 +196,9 @@ enum pco_image_meta {
 
    PCO_IMAGE_META_COUNT,
 };
+
+/* High bit of PCO_IMAGE_META_PCK_INFO for native Gallium storage images. */
+#define PCO_IMAGE_META_NATIVE_BOUND (1U << 31)
 
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {
@@ -265,7 +292,7 @@ typedef struct _pco_common_data {
    /* Exact immutable bits, uploaded once per pipeline and read through PDS.
     * Capacity is approved by the driver before any SHARED access is emitted.
     */
-   pco_range fs_literals;
+   pco_range fs_literals; /* Also used for native vertex uploads. */
    unsigned fs_literal_capacity;
    uint32_t fs_literal_values[PCO_MAX_FS_LITERAL_DWORDS];
 
@@ -281,12 +308,14 @@ typedef struct _pco_common_data {
       bool usclib; /** Does the shader use usclib functions? */
    } uses;
 
+   bool robust_buffer_access;
    bool robust_uniform_buffer_access;
    bool robust_storage_buffer_access;
    bool variable_storage_buffer_pointers;
    bool robust_image_access;
    bool null_descriptor;
    bool image_2d_view_of_3d;
+   bool native_texture_fetch;
    bool multiview;
 } pco_common_data;
 
@@ -313,9 +342,12 @@ typedef struct PACKED _pco_precomp_data {
 
    uint8_t pad[1];
 
+   uint16_t scratch_dwords;
+   uint16_t scratch_base;
+
    uint32_t binary[];
 } pco_precomp_data;
-static_assert(sizeof(pco_precomp_data) == 8, "sizeof(pco_precomp_data) != 8");
+static_assert(sizeof(pco_precomp_data) == 12, "pco_precomp_data must be dword aligned");
 
 pco_precomp_data pco_get_precomp_data(pco_shader *shader);
 

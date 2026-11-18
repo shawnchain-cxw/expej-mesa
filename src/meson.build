@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Shawn Chain
 # Copyright © 2017 Intel Corporation
 # SPDX-License-Identifier: MIT
 
@@ -86,7 +87,7 @@ endif
 if with_gallium_freedreno or with_freedreno_vk or with_tools.contains('freedreno')
   subdir('freedreno')
 endif
-if with_imagination_vk or with_tools.contains('imagination')
+if with_imagination_vk or with_gallium_powervr or with_tools.contains('imagination')
   subdir('imagination')
 endif
 if with_any_intel
