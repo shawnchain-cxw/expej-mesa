@@ -1196,7 +1196,14 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       goto err_pvr_winsys_destroy;
 
    if (!pvr_device_is_conformant(&pdevice->dev_info)) {
-      if (!os_get_option("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+      /* The Expej release enables this BXM variant on the kernel interface
+       * used by its Vulkan 1.4 support. Keep the certification warning.
+       */
+      const bool expej_supported =
+         pvr_get_packed_bvnc(&pdevice->dev_info) == PVR_BVNC_PACK(36, 56, 104, 183) &&
+         pvr_physical_device_supports_vulkan14(pdevice);
+      if (!expej_supported &&
+          !os_get_option("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
          result = vk_errorf(instance,
                             VK_ERROR_INCOMPATIBLE_DRIVER,
                             "WARNING: powervr is not a conformant Vulkan "
