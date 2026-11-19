@@ -1537,10 +1537,16 @@ update_buffers(struct dri2_egl_surface *dri2_surf,
     * That means we can free any unlocked buffer now. To avoid toggling between
     * going back to double buffering and needing to allocate another buffer too
     * fast we let the unneeded buffer sit around for a short while. */
+   /* Let a spare buffer survive a short presentation stall when an
+    * interval-zero producer can swap many times per display refresh. */
+   const bool unthrottled = !dri2_dpy->swrast_not_kms &&
+                            dri2_surf->base.SwapInterval == 0;
+   const int trim_age = unthrottled ? 4 * BUFFER_TRIM_AGE_HYSTERESIS
+                                    : BUFFER_TRIM_AGE_HYSTERESIS;
    for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
       if (!dri2_surf->color_buffers[i].locked &&
           dri2_surf->color_buffers[i].wayland_buffer.buffer &&
-          dri2_surf->color_buffers[i].age > BUFFER_TRIM_AGE_HYSTERESIS) {
+          dri2_surf->color_buffers[i].age > trim_age) {
          loader_wayland_buffer_destroy(&dri2_surf->color_buffers[i].wayland_buffer);
          dri2_destroy_image(dri2_surf->color_buffers[i].dri_image);
          if (dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu)
