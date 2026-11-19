@@ -837,6 +837,25 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
          nir_intrinsic_set_smp_flags_pco(smp, flags._);
       }
       result = &smp->def;
+      if (native_fetch && use_int_coords &&
+          nir_alu_type_get_base_type(tex->dest_type) == nir_type_float) {
+         /* The integer-coordinate TPU lookup returns the integer bit
+          * pattern for SRC_ONE with the packed D24 image format. Restore
+          * float one for those descriptor channels on native GL fetches.
+          */
+         nir_def *word = nir_channel(b, tex_state, 0);
+         nir_def *format = nir_ior(b, nir_ushr_imm(b, word, 27),
+                                    nir_ishl_imm(b, nir_iand_imm(b, nir_channel(b, tex_state, 1), 3), 5));
+         nir_def *packed_depth = nir_ieq_imm(b, format, ROGUE_TEXSTATE_FORMAT_X8U24);
+         nir_def *channels[4];
+         for (unsigned i = 0; i < result->num_components; i++) {
+            nir_def *swizzle = nir_ubitfield_extract_imm(b, word, 14 - 3 * i, 3);
+            nir_def *one = nir_ieq_imm(b, swizzle, ROGUE_TEXSTATE_SWIZ_SRC_ONE);
+            channels[i] = nir_bcsel(b, nir_iand(b, packed_depth, one),
+                                    nir_imm_float(b, 1.0f), nir_channel(b, result, i));
+         }
+         result = nir_vec(b, channels, result->num_components);
+      }
       break;
    }
 
