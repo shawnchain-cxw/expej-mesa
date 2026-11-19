@@ -405,20 +405,26 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
       return false;
 
    if (pco_ref_is_reg(*from) && pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT) {
-      /* Move a mutable pixel read only into the immediately following
-       * scalar unpack, with the same execution mask and no side effects.
+      /* A normalized RGBA8 unpack also reads one packed word when it
+       * produces four channels. Forward only to the adjacent unpack and
+       * carry the pixel-read ordering check along with the operand.
        */
       const pco_shader *shader = move->parent_func->parent_shader;
       u_foreach_bit64 (mod, pco_op_info[move->op].mods) {
-         if (pco_instr_mod_is_set(move, mod))
+         if (mod != PCO_OP_MOD_OLCHK && pco_instr_mod_is_set(move, mod))
             return false;
       }
-      return shader->stage == MESA_SHADER_FRAGMENT && shader->data.fs.native_iterated_sampling &&
-             to_instr->op == PCO_OP_UNPCK && pco_next_instr(move) == to_instr &&
-             move->parent_block == to_instr->parent_block &&
-             pco_instr_has_default_exec(to_instr) && pco_instr_get_rpt(to_instr) == 1 &&
-             pco_ref_get_bits(*from) == 32 && pco_ref_is_scalar(*from) &&
-             !pco_ref_has_mods_set(*from) && !pco_ref_has_mods_set(*to);
+      if (shader->stage != MESA_SHADER_FRAGMENT || !shader->data.fs.native_iterated_sampling ||
+          to_instr->op != PCO_OP_UNPCK || pco_next_instr(move) != to_instr ||
+          move->parent_block != to_instr->parent_block ||
+          !pco_instr_has_default_exec(to_instr) || pco_instr_get_atom(to_instr) ||
+          pco_ref_get_bits(*from) != 32 || !pco_ref_is_scalar(*from) ||
+          pco_ref_has_mods_set(*from) || pco_ref_has_mods_set(*to))
+         return false;
+
+      unsigned repeat = pco_instr_get_rpt(to_instr);
+      return repeat == 1 || (repeat == 4 && pco_instr_get_pck_fmt(to_instr) == PCO_PCK_FMT_U8888 &&
+                             pco_instr_get_scale(to_instr));
    }
 
    return true;
