@@ -1,5 +1,6 @@
 /*
  * Copyright 1998-1999 Precision Insight, Inc., Cedar Park, Texas.
+ * Copyright (c) 2026 Shawn Chain
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -45,6 +46,7 @@
 #include <stdbool.h>
 
 struct pipe_screen;
+struct pipe_resource;
 struct dri_screen;
 struct mesa_glinterop_device_info;
 struct mesa_glinterop_export_in;
@@ -192,6 +194,9 @@ dri_flush(struct dri_context *cPriv,
           struct dri_drawable *dPriv,
           unsigned flags,
           enum __DRI2throttleReason reason);
+PUBLIC void
+dri_flush_for_implicit_present(struct dri_context *ctx, struct dri_drawable *drawable,
+                               struct pipe_resource *(*get_target)(void *), void *data);
 PUBLIC void
 dri_invalidate_drawable(struct dri_drawable *drawable);
 

@@ -1,6 +1,7 @@
 /*
  * Copyright © 2011-2012 Intel Corporation
  * Copyright © 2012 Collabora, Ltd.
+ * Copyright (c) 2026 Shawn Chain
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -1819,6 +1820,18 @@ throttle(struct dri2_egl_display *dri2_dpy,
    return 0;
 }
 
+static struct pipe_resource *
+dri2_wl_implicit_present_target(void *data)
+{
+   const struct dri2_egl_surface *surf = data;
+   const struct dri2_egl_buffer *back = surf->back;
+
+   /* First exports still use the regular flush before creating a wl_buffer. */
+   if (back && back->wayland_buffer.buffer && back->dri_image && !back->linear_copy)
+      return back->dri_image->texture;
+   return NULL;
+}
+
 /**
  * Called via eglSwapBuffers(), drv->SwapBuffers().
  */
@@ -1848,7 +1861,13 @@ dri2_wl_swap_buffers_with_damage(_EGLDisplay *disp, _EGLSurface *draw,
     *   - using any wl_* function because accessing them from this thread
     *     and glthread causes troubles (see #7624 and #8136)
     */
-   dri2_flush_drawable_for_swapbuffers(disp, draw);
+   if (!dri2_dpy->swrast_not_kms && dri2_dpy->fd_render_gpu == dri2_dpy->fd_display_gpu) {
+      struct dri2_egl_context *ctx = dri2_egl_context(_eglGetCurrentContext());
+      dri_flush_for_implicit_present(ctx->dri_context, dri2_surf->dri_drawable,
+                                      dri2_wl_implicit_present_target, dri2_surf);
+   } else {
+      dri2_flush_drawable_for_swapbuffers(disp, draw);
+   }
    dri_invalidate_drawable(dri2_surf->dri_drawable);
 
    if (dri2_surf->throttle_callback && throttle(dri2_dpy, dri2_surf) == -1)

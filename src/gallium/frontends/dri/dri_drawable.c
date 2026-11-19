@@ -30,6 +30,8 @@
  * Author: Jakob Bornecrantz <wallbraker@gmail.com>
  */
 
+#include <unistd.h>
+
 #include "dri_screen.h"
 #include "dri_context.h"
 #include "dri_drawable.h"
@@ -604,6 +606,25 @@ dri_flush_for_present(struct dri_context *ctx, struct dri_drawable *drawable,
    if (fd >= 0)
       drawable->fenced_back = target;
    return fd;
+}
+
+void
+dri_flush_for_implicit_present(struct dri_context *ctx, struct dri_drawable *drawable,
+                               struct pipe_resource *(*get_target)(void *), void *data)
+{
+   const unsigned flags = __DRI2_FLUSH_DRAWABLE | __DRI2_FLUSH_INVALIDATE_ANCILLARY;
+   if (dri_can_flush_for_present(ctx) && drawable->stvis.samples <= 1) {
+      /* The loader's back buffer can be reallocated by glthread. */
+      _mesa_glthread_finish(ctx->st->ctx);
+      struct pipe_resource *target = get_target(data);
+      if (target) {
+         int fd = dri_flush_for_present(ctx, drawable, flags, target, true);
+         if (fd >= 0)
+            close(fd);
+         return;
+      }
+   }
+   dri_flush(ctx, drawable, flags, __DRI2_THROTTLE_SWAPBUFFER);
 }
 
 /**

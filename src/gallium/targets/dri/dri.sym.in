@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Shawn Chain
 {
 	global:
                 # shared-glapi exported from libgallium:
@@ -28,6 +29,7 @@
 		dri_query_renderer_integer;
 		dri_flush_drawable;
 		dri_flush;
+		dri_flush_for_implicit_present;
 		dri_invalidate_drawable;
 		dri2GalliumConfigQuery*;
 		dri_throttle;
