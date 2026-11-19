@@ -870,7 +870,8 @@ bool pco_schedule(pco_shader *shader)
          /* The enhanced interpolation instruction waits for its own DRC when
           * SCHEDWDF is set; an additional explicit WDF would be redundant.
           */
-         if ((instr->op == PCO_OP_DITR || instr->op == PCO_OP_DITRP) &&
+         if ((instr->op == PCO_OP_DITR || instr->op == PCO_OP_DITRP ||
+              instr->op == PCO_OP_ITRSMP) &&
              pco_instr_get_sched(instr) == PCO_SCHED_WDF)
             continue;
 

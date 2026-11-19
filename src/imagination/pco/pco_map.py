@@ -46,6 +46,7 @@ REF_MAP = enum_type('ref_map', [
    ('drc', 'drc'),
    ('temp', 'temp'),
    ('coeff', 'coeff'),
+   ('shared', 'shared'),
 ])
 
 # Enum mappings.
@@ -1753,6 +1754,30 @@ encode_map(O_DITRP,
       ])
    ],
    op_ref_maps=[('ctrl', ['temp'], ['drc', 'coeff', 'coeff', 'imm'])]
+)
+
+encode_map(O_ITRSMP,
+   encodings=[
+      (I_ITRSMP, [
+         ('dest', ('pco_ref_get_temp', DEST(0))),
+         ('coff', ('pco_ref_get_coeff', SRC(1))),
+         ('p', 'iter_mul'),
+         ('texoff', ('pco_ref_get_reg_index', SRC(3))),
+         ('drc', ('pco_ref_get_drc', SRC(0))),
+         ('mode', 'pixel'),
+         ('smpoff', ('pco_ref_get_reg_index', SRC(4))),
+         ('dmn', '2d'),
+         ('woff', ('pco_ref_get_coeff', SRC(2))),
+         ('proj', False),
+         ('sat', False),
+         ('f16', False),
+         ('sched_ctrl', OM_SCHED),
+         ('chan', ('pco_ref_get_imm', SRC(5))),
+         ('nncoords', False),
+         ('fcnorm', True)
+      ])
+   ],
+   op_ref_maps=[('ctrl', ['temp'], ['drc', 'coeff', 'coeff', 'shared', 'shared', 'imm'])]
 )
 
 encode_map(O_CNDST,
@@ -3939,6 +3964,18 @@ group_map(O_DITRP,
       ('ctrlop', 'ditr')
    ]),
    enc_ops=[('ctrl', O_DITRP)]
+)
+
+group_map(O_ITRSMP,
+   hdr=(I_IGRP_HDR_CONTROL, [
+      ('olchk', False),
+      ('w1p', False),
+      ('w0p', False),
+      ('cc', OM_EXEC_CND),
+      ('miscctl', False),
+      ('ctrlop', 'itrsmp')
+   ]),
+   enc_ops=[('ctrl', O_ITRSMP)]
 )
 
 group_map(O_CNDST,

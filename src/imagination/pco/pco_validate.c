@@ -1,5 +1,6 @@
 /*
  * Copyright © 2024 Imagination Technologies Ltd.
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
  *
  * SPDX-License-Identifier: MIT
  */
@@ -341,6 +342,11 @@ static inline bool ref_is_in_map(pco_ref ref, enum pco_ref_map ref_maps)
       case PCO_REF_MAP_COEFF:
          if ((pco_ref_is_reg(ref) || pco_ref_is_idx_reg(ref)) &&
              pco_ref_get_reg_class(ref) == PCO_REG_CLASS_COEFF)
+            return true;
+         break;
+
+      case PCO_REF_MAP_SHARED:
+         if (pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SHARED)
             return true;
          break;
 

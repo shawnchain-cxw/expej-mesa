@@ -23,6 +23,127 @@
 #include <stdio.h>
 #include <string.h>
 
+static bool direct_sample_state(pco_ref ref)
+{
+   return pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SHARED &&
+          pco_ref_get_bits(ref) == 32 && pco_ref_get_chans(ref) == 4 &&
+          !pco_ref_has_mods_set(ref) && pco_ref_get_reg_index(ref) <= 252 &&
+          !(pco_ref_get_reg_index(ref) % 4);
+}
+
+static bool direct_coefficients(pco_ref ref)
+{
+   return pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_COEFF &&
+          pco_ref_get_bits(ref) == 32 && !pco_ref_has_mods_set(ref);
+}
+
+static const pco_instr *interpolated_component(pco_instr **defs, pco_ref ref,
+                                               unsigned *component)
+{
+   while (pco_ref_is_ssa(ref) && !pco_ref_has_mods_set(ref) &&
+          pco_ref_get_bits(ref) == 32 && *component < pco_ref_get_chans(ref)) {
+      const pco_instr *def = defs[ref.val];
+      if (!def || (pco_instr_has_exec_cnd(def) && pco_instr_mod_is_set(def, PCO_OP_MOD_EXEC_CND)))
+         return NULL;
+      switch (def->op) {
+      case PCO_OP_DITRP:
+         return def;
+      case PCO_OP_COMP:
+         if (!pco_ref_is_imm(def->src[1]))
+            return NULL;
+         *component += pco_ref_get_imm(def->src[1]);
+         ref = def->src[0];
+         break;
+      case PCO_OP_VEC: {
+         unsigned index = 0;
+         for (; index < def->num_srcs; index++) {
+            unsigned channels = pco_ref_get_chans(def->src[index]);
+            if (*component < channels)
+               break;
+            *component -= channels;
+         }
+         if (index == def->num_srcs)
+            return NULL;
+         ref = def->src[index];
+         break;
+      }
+      case PCO_OP_MOV:
+         ref = def->src[0];
+         break;
+      default:
+         return NULL;
+      }
+   }
+   return NULL;
+}
+
+static pco_func *native_interpolation_func(pco_shader *shader)
+{
+   if (shader->stage != MESA_SHADER_FRAGMENT || !shader->data.fs.native_iterated_sampling ||
+       shader->data.fs.rasterization_samples != 1 ||
+       !list_is_singular(&shader->funcs))
+      return NULL;
+   pco_func *func = pco_entrypoint(shader);
+   if (!list_is_singular(&func->body) ||
+       pco_cf_node_head(&func->body)->type != PCO_CF_NODE_TYPE_BLOCK)
+      return NULL;
+   return func;
+}
+
+/* Fuse a direct, perspective-correct 2D varying with an implicit-LOD read. */
+static bool pco_fuse_iterated_sampling(pco_shader *shader)
+{
+   pco_func *func = native_interpolation_func(shader);
+   if (!func)
+      return false;
+
+   pco_instr **defs = rzalloc_array(NULL, pco_instr *, func->next_ssa);
+   bool progress = false;
+   pco_foreach_instr_in_func_safe (sample, func) {
+      pco_foreach_instr_dest_ssa (dest, sample)
+         defs[dest->val] = sample;
+      if (sample->op != PCO_OP_SMP ||
+          pco_instr_mod_is_set(sample, PCO_OP_MOD_EXEC_CND) ||
+          pco_instr_get_atom(sample) || pco_instr_get_olchk(sample) || pco_instr_get_end(sample) ||
+          pco_instr_get_dim(sample) != PCO_DIM_2D ||
+          !pco_instr_get_fcnorm(sample) || pco_instr_get_proj(sample) ||
+          pco_instr_get_nncoords(sample) || pco_instr_get_lod_mode(sample) != PCO_LOD_MODE_NORMAL ||
+          pco_instr_get_pplod(sample) || pco_instr_get_tao(sample) || pco_instr_get_soo(sample) ||
+          pco_instr_get_sno(sample) || pco_instr_get_wrt(sample) ||
+          pco_instr_get_array(sample) || pco_instr_get_integer(sample) || pco_instr_get_f16(sample) ||
+          pco_instr_get_sb_mode(sample) != PCO_SB_MODE_NONE ||
+          pco_instr_get_mcu_cache_mode_ld(sample) != PCO_MCU_CACHE_MODE_LD_NORMAL ||
+          pco_instr_get_schedswap(sample) != PCO_SCHEDSWAP_NONE || !pco_ref_is_null(sample->src[4]) ||
+          !direct_sample_state(sample->src[1]) || !direct_sample_state(sample->src[3]) ||
+          pco_ref_get_bits(sample->dest[0]) != 32 || pco_ref_has_mods_set(sample->dest[0]) ||
+          pco_ref_get_chans(sample->src[2]) != 2)
+         continue;
+
+      unsigned x = 0, y = 1;
+      const pco_instr *iter = interpolated_component(defs, sample->src[2], &x);
+      if (!iter || interpolated_component(defs, sample->src[2], &y) != iter || y != x + 1 ||
+          pco_instr_get_itr_mode(iter) != PCO_ITR_MODE_PIXEL ||
+          pco_instr_get_f16(iter) || pco_instr_get_sat(iter) ||
+          !direct_coefficients(iter->src[1]) || !direct_coefficients(iter->src[2]))
+         continue;
+      if (pco_ref_get_coeff(iter->src[1]) + x * 4 > 248 ||
+          pco_ref_get_coeff(iter->src[2]) > 252)
+         continue;
+      pco_ref coeff = pco_ref_chans(pco_ref_offset(iter->src[1], x * 4), 8);
+
+      pco_builder b = pco_builder_create(func, pco_cursor_before_instr(sample));
+      pco_instr *fused = pco_itrsmp(&b, sample->dest[0], sample->src[0], coeff, iter->src[2],
+                                   sample->src[1], sample->src[3], sample->src[5],
+                                   .sched = PCO_SCHED_WDF);
+      if (pco_ref_is_ssa(sample->dest[0]))
+         defs[sample->dest[0].val] = fused;
+      pco_instr_delete(sample);
+      progress = true;
+   }
+   ralloc_free(defs);
+   return progress;
+}
+
 /* Accept only scalar UBO and literal reads initialized by the draw's PDS. */
 static bool pco_is_draw_uniform_word(const pco_common_data *data, pco_ref ref)
 {
@@ -567,6 +688,7 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_const_imms);
    PCO_PASS(_, shader, pco_opt_comp_only_vecs);
    PCO_PASS(_, shader, pco_opt);
+   PCO_PASS(_, shader, pco_fuse_iterated_sampling);
 
    do {
       progress = false;

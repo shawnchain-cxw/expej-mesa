@@ -551,14 +551,14 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
 }
 
 /**
- * \brief Check whether a DITR/DITRP instruction requires a pre-fence.
+ * \brief Check whether an iterator instruction requires a pre-fence.
  *
  * Reverse-iterates from the DITR/DITRP back to the previous fence pseudo-op
  * (or the start of the function) and returns true if any instruction in that
- * range uses a register that is also used by the DITR/DITRP destination.
+ * range uses a register that is also used by the iterator destination.
  *
- * \param[in] instr DITR or DITRP PCO instr.
- * \return True if a pre-fence must be inserted before the DITR/DITRP.
+ * \param[in] instr Iterator PCO instruction.
+ * \return True if a pre-fence must be inserted before the instruction.
  */
 static bool ditr_needs_pre_fence(pco_instr *instr)
 {
@@ -588,10 +588,10 @@ static bool ditr_needs_pre_fence(pco_instr *instr)
 }
 
 /**
- * \brief Insert pseudo fences around DITR and DITRP instructions.
+ * \brief Insert pseudo fences around iterator instructions.
  *
  * The pre-fence is only inserted when necessary and
- * ensures no registers are shared with the DITR/DITRP destination.
+ * ensures no registers are shared with the iterator destination.
  * A post-fence is inserted unless the instruction already carries SCHEDWDF.
  *
  * \param[in,out] instr PCO instr.
@@ -599,7 +599,8 @@ static bool ditr_needs_pre_fence(pco_instr *instr)
  */
 static bool try_legalize_ditr_fence(pco_instr *instr)
 {
-   if (instr->op != PCO_OP_DITR && instr->op != PCO_OP_DITRP)
+   if (instr->op != PCO_OP_DITR && instr->op != PCO_OP_DITRP &&
+       instr->op != PCO_OP_ITRSMP)
       return false;
 
    bool progress = false;
