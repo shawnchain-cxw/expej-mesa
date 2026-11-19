@@ -6724,8 +6724,12 @@ static void move_lighting_phase1(pco_igrp *into, pco_igrp *from)
    ralloc_steal(into, op);
    ralloc_free(into->instrs[PCO_OP_PHASE_1]);
    into->instrs[PCO_OP_PHASE_1] = op;
-   into->variant.instr[PCO_OP_PHASE_1].main =
-      op->op == PCO_OP_FMUL ? pco_fmul_variant(op) : pco_fmad_variant(op);
+   switch (op->op) {
+   case PCO_OP_MBYP: into->variant.instr[PCO_OP_PHASE_1].main = pco_mbyp_variant(op); break;
+   case PCO_OP_FMUL: into->variant.instr[PCO_OP_PHASE_1].main = pco_fmul_variant(op); break;
+   case PCO_OP_FMAD: into->variant.instr[PCO_OP_PHASE_1].main = pco_fmad_variant(op); break;
+   default: UNREACHABLE("Cannot move this opcode to phase 1");
+   }
 
    pco_instr *test = into->instrs[PCO_OP_PHASE_2_TST];
    if (test) {
@@ -6755,6 +6759,75 @@ static void move_lighting_phase1(pco_igrp *into, pco_igrp *from)
 
    list_del(&from->link);
    ralloc_free(from);
+}
+
+/* The first FMA's destination is dead until that FMA. Reuse it for the
+ * first shared input so both copies, and then both FMAs, can co-issue.
+ */
+static bool pair_fmas_with_shared_inputs(pco_block *block, unsigned temps)
+{
+   if (!temps || temps > 64)
+      return false;
+
+   pco_foreach_igrp_in_block (copy, block) {
+      const pco_instr *bypass = copy->instrs[PCO_OP_PHASE_0];
+      if (!bypass || bypass->op != PCO_OP_MBYP)
+         continue;
+
+      pco_igrp *first = pco_next_igrp(copy);
+      pco_igrp *other_copy = pco_next_igrp(first);
+      pco_igrp *second = pco_next_igrp(other_copy);
+      if (!second || second->parent_block != block)
+         continue;
+
+      pco_igrp *window[] = { copy, first, other_copy, second };
+      bool valid = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(window); ++i) {
+         pco_igrp *group = window[i];
+         valid &= group->hdr.oporg == PCO_OPORG_P0 && group->hdr.w0p && !group->hdr.w1p &&
+                  mask_prefix_group(group, temps) && output_sat_temp(group->dests.w[0], 1) &&
+                  group_io_is(group->iss.is[4], PCO_IO_FT0) &&
+                  pco_ref_is_null(group->iss.is[5]) && pco_ref_is_null(group->srcs.s[3]) &&
+                  pco_ref_is_null(group->srcs.s[4]) && pco_ref_is_null(group->srcs.s[5]);
+      }
+      const pco_instr *other_bypass = other_copy->instrs[PCO_OP_PHASE_0];
+      if (!valid || !other_bypass || other_bypass->op != PCO_OP_MBYP ||
+          !group_io_is(bypass->src[0], PCO_IO_S0) || !group_io_is(bypass->dest[0], PCO_IO_FT0) ||
+          !group_io_is(other_bypass->src[0], PCO_IO_S0) ||
+          !group_io_is(other_bypass->dest[0], PCO_IO_FT0) ||
+          pco_ref_has_mods_set(bypass->src[0]) || pco_ref_has_mods_set(other_bypass->src[0]) ||
+          !pco_ref_is_reg(copy->srcs.s[0]) || !pco_ref_is_reg(other_copy->srcs.s[0]) ||
+          pco_ref_get_reg_class(copy->srcs.s[0]) != PCO_REG_CLASS_SHARED ||
+          pco_ref_get_reg_class(other_copy->srcs.s[0]) != PCO_REG_CLASS_SHARED ||
+          !plain_phase_fma(first->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+          !plain_phase_fma(second->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+          !lighting_phase1_inputs(other_copy, 1) || !lighting_phase1_inputs(second, 3) ||
+          !lighting_groups_commute(first, second))
+         continue;
+
+      pco_ref input = copy->dests.w[0];
+      pco_ref scratch = first->dests.w[0];
+      if (!pco_refs_are_equal(input, other_copy->dests.w[0], true) ||
+          !pco_refs_are_equal(input, first->srcs.s[1], true) ||
+          !pco_refs_are_equal(input, second->srcs.s[1], true) ||
+          overlaps_temp(scratch, input) ||
+          overlaps_temp(first->srcs.s[0], input) || overlaps_temp(first->srcs.s[2], input) ||
+          overlaps_temp(first->srcs.s[0], scratch) || overlaps_temp(first->srcs.s[2], scratch) ||
+          !ref_src_map_valid(scratch, PCO_IO_S1, NULL))
+         continue;
+
+      copy->dests.w[0] = scratch;
+      first->srcs.s[1] = scratch;
+      move_lighting_phase1(copy, other_copy);
+      move_lighting_phase1(first, second);
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (group, block)
+         group->index = index++;
+      return true;
+   }
+   return false;
 }
 
 /* Keep both F32 dot products in their original accumulation order:
@@ -10209,8 +10282,10 @@ bool pco_group_instrs(pco_shader *shader)
             bool changed = shader->uniform_preamble &&
                            pair_lighting_accumulators(block, func->temps);
             changed |= pair_shared_copy(block, func->temps, false);
-            if (shader->data.fs.native_iterated_sampling)
+            if (shader->data.fs.native_iterated_sampling) {
                changed |= pair_shared_copy(block, func->temps, true);
+               changed |= pair_fmas_with_shared_inputs(block, func->temps);
+            }
             changed |= fold_clamp_into_paired_fma(block, func->temps);
             changed |= pair_terminal_alpha_copy(block, func->temps);
             if (shader->uniform_preamble)
