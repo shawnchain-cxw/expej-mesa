@@ -6436,25 +6436,43 @@ static void advance_ready_rsq(pco_block *block, unsigned temps)
    }
 }
 
-/* Copy a plain shared word in the unused P1 slot of the preceding FMA.
- * The copy and the FMA write separate TEMP words, and neither reads the
- * other's result.
+/* Pair a shared word copy with a preceding FMA or independent copy.
+ * When moving across a paired multiply, its reads and writes must be
+ * independent of the later copy's result.
  */
-static bool pair_shared_copy(pco_block *block, unsigned temps)
+static bool pair_shared_copy(pco_block *block, unsigned temps, bool across_dual_mul)
 {
    if (!temps || temps > 64)
       return false;
 
-   pco_foreach_igrp_in_block (fma, block) {
-      if (fma->hdr.oporg != PCO_OPORG_P0 || fma->hdr.w1p ||
-          !mask_prefix_group(fma, temps) ||
-          !plain_phase_fma(fma->instrs[PCO_OP_PHASE_0],
-                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
-          !group_io_is(fma->iss.is[4], PCO_IO_FT0) ||
-          !pco_ref_is_null(fma->iss.is[5]))
+   pco_foreach_igrp_in_block (first, block) {
+      if (first->hdr.oporg != PCO_OPORG_P0 || !first->hdr.w0p || first->hdr.w1p ||
+          !mask_prefix_group(first, temps) ||
+          !pco_ref_is_null(first->srcs.s[3]) ||
+          !group_io_is(first->iss.is[4], PCO_IO_FT0) ||
+          !pco_ref_is_null(first->iss.is[5]))
          continue;
 
-      pco_igrp *copy = pco_next_igrp(fma);
+      pco_igrp *copy = pco_next_igrp(first);
+      pco_igrp *crossed = NULL;
+      if (across_dual_mul) {
+         const pco_instr *anchor = first->instrs[PCO_OP_PHASE_0];
+         if (!anchor || anchor->op != PCO_OP_MBYP ||
+             !group_io_is(anchor->src[0], PCO_IO_S0) ||
+             !group_io_is(anchor->dest[0], PCO_IO_FT0) ||
+             !copy || copy->parent_block != block ||
+             copy->hdr.oporg != PCO_OPORG_P0_P1 || !mask_prefix_group(copy, temps) ||
+             !plain_phase_mul(copy->instrs[PCO_OP_PHASE_0],
+                              PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+             !plain_phase_mul(copy->instrs[PCO_OP_PHASE_1],
+                              PCO_IO_S3, PCO_IO_S4, PCO_IO_FT1))
+            continue;
+         crossed = copy;
+         copy = pco_next_igrp(crossed);
+      } else if (!plain_phase_fma(first->instrs[PCO_OP_PHASE_0],
+                                  PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0)) {
+         continue;
+      }
       if (!copy || copy->parent_block != block || copy->hdr.oporg != PCO_OPORG_P0 ||
           !copy->hdr.w0p || copy->hdr.w1p || !mask_prefix_group(copy, temps))
          continue;
@@ -6470,24 +6488,29 @@ static bool pair_shared_copy(pco_block *block, unsigned temps)
           !pco_ref_is_scalar(src) || pco_ref_get_bits(src) != 32 ||
           !ref_src_map_valid(src, PCO_IO_S3, NULL) ||
           !output_sat_temp(dest, 1) ||
-          !output_sat_temp(fma->dests.w[0], 1) ||
-          overlaps_temp(fma->dests.w[0], dest) ||
-          (group_temp_mask(fma->srcs.s, ARRAY_SIZE(fma->srcs.s)) & BITFIELD64_BIT(dest.val)))
+          !output_sat_temp(first->dests.w[0], 1) ||
+          overlaps_temp(first->dests.w[0], dest) ||
+          (group_temp_mask(first->srcs.s, ARRAY_SIZE(first->srcs.s)) & BITFIELD64_BIT(dest.val)))
+         continue;
+      if (crossed &&
+          ((group_temp_mask(crossed->srcs.s, ARRAY_SIZE(crossed->srcs.s)) |
+            group_temp_mask(crossed->dests.w, ARRAY_SIZE(crossed->dests.w))) &
+           BITFIELD64_BIT(dest.val)))
          continue;
 
-      pco_instr *bypass = pco_mbyp_(fma->parent_func, pco_ref_io(PCO_IO_FT1),
+      pco_instr *bypass = pco_mbyp_(first->parent_func, pco_ref_io(PCO_IO_FT1),
                                   pco_ref_io(PCO_IO_S3));
       bypass->phase = PCO_OP_PHASE_1;
-      bypass->parent_igrp = fma;
-      ralloc_steal(fma, bypass);
-      fma->instrs[PCO_OP_PHASE_1] = bypass;
-      fma->variant.instr[PCO_OP_PHASE_1].main = pco_mbyp_variant(bypass);
-      fma->srcs.s[3] = src;
-      fma->dests.w[1] = dest;
-      fma->hdr.oporg = PCO_OPORG_P0_P1;
-      fma->hdr.w1p = true;
-      fma->iss.is[5] = pco_ref_io(PCO_IO_FT1);
-      fma->variant.iss = pco_igrp_iss_variant(fma);
+      bypass->parent_igrp = first;
+      ralloc_steal(first, bypass);
+      first->instrs[PCO_OP_PHASE_1] = bypass;
+      first->variant.instr[PCO_OP_PHASE_1].main = pco_mbyp_variant(bypass);
+      first->srcs.s[3] = src;
+      first->dests.w[1] = dest;
+      first->hdr.oporg = PCO_OPORG_P0_P1;
+      first->hdr.w1p = true;
+      first->iss.is[5] = pco_ref_io(PCO_IO_FT1);
+      first->variant.iss = pco_igrp_iss_variant(first);
       list_del(&copy->link);
       ralloc_free(copy);
       unsigned index = 0;
@@ -10185,7 +10208,9 @@ bool pco_group_instrs(pco_shader *shader)
             pco_block *block = igrp->parent_block;
             bool changed = shader->uniform_preamble &&
                            pair_lighting_accumulators(block, func->temps);
-            changed |= pair_shared_copy(block, func->temps);
+            changed |= pair_shared_copy(block, func->temps, false);
+            if (shader->data.fs.native_iterated_sampling)
+               changed |= pair_shared_copy(block, func->temps, true);
             changed |= fold_clamp_into_paired_fma(block, func->temps);
             changed |= pair_terminal_alpha_copy(block, func->temps);
             if (shader->uniform_preamble)
