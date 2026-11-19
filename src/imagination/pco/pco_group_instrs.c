@@ -4250,6 +4250,32 @@ static void reuse_native_perspective(pco_block *block)
    }
 }
 
+/* Co-issue two copies across an independent add, keeping the sample order. */
+static void pair_native_coordinate_copies(pco_block *block)
+{
+   for (pco_instr *first = pco_first_instr(block); first && first->parent_block == block;) {
+      pco_instr *add = pco_next_instr(first);
+      pco_instr *second = pco_next_instr(add);
+      if (!second || second->parent_block != block)
+         break;
+
+      if (is_plain_alu_gap_copy(first) && is_plain_alu_gap_copy(second) &&
+          pco_ref_is_temp(first->src[0]) && pco_ref_is_temp(second->src[0]) &&
+          (add->op == PCO_OP_FADD || add->op == PCO_OP_FADD_PAIR) &&
+          free_counter_pure(add) && ready_issue_commutes(add, second)) {
+         pco_ref dest[] = { first->dest[0], second->dest[0] };
+         pco_ref src[] = { first->src[0], second->src[0] };
+         if (can_bypass_copy_refs(dest, src)) {
+            pco_builder b = pco_builder_create(block->parent_func, pco_cursor_before_instr(first));
+            pco_mbyp2(&b, dest[0], dest[1], src[0], src[1]);
+            pco_instr_delete(first);
+            pco_instr_delete(second);
+         }
+      }
+      first = add;
+   }
+}
+
 static bool iterated_prefix_alu(pco_instr *instr)
 {
    if (free_counter_pure(instr))
@@ -10562,10 +10588,12 @@ bool pco_group_instrs(pco_shader *shader)
             pair_output_copies(block);
          merge_initial_pixel_ditrp(block);
          reuse_native_perspective(block);
-         if (shader->stage == MESA_SHADER_FRAGMENT && shader->data.fs.native_iterated_sampling &&
-             block == sample_waits_block) {
-            overlap_native_iterated_sample(block);
-            hoist_native_iterated_sample(block);
+         if (shader->stage == MESA_SHADER_FRAGMENT && shader->data.fs.native_iterated_sampling) {
+            pair_native_coordinate_copies(block);
+            if (block == sample_waits_block) {
+               overlap_native_iterated_sample(block);
+               hoist_native_iterated_sample(block);
+            }
          }
 
          b = pco_builder_create(func, pco_cursor_before_block(block));
