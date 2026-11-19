@@ -5074,7 +5074,7 @@ static void attach_phase1_mul(pco_igrp *group, pco_ref dest,
    group->variant.iss = pco_igrp_iss_variant(group);
 }
 
-static bool plain_phase_mul(pco_instr *mul, enum pco_io a, enum pco_io b,
+static bool plain_phase_mul(const pco_instr *mul, enum pco_io a, enum pco_io b,
                             enum pco_io result)
 {
    return mul && mul->op == PCO_OP_FMUL && !pco_instr_get_sat(mul) &&
