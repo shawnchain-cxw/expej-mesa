@@ -387,6 +387,22 @@ static bool has_known_reuse_spans(pco_instr *instr)
       return true;
    }
 
+   case PCO_OP_ITRSMP: {
+      if (instr->num_dests != 1 || instr->num_srcs != 6 ||
+          !pco_ref_is_temp(instr->dest[0]) || !pco_ref_is_drc(instr->src[0]) ||
+          !pco_ref_is_imm(instr->src[5]) ||
+          pco_ref_get_chans(instr->dest[0]) != pco_ref_get_imm(instr->src[5]) ||
+          pco_instr_get_sched(instr) != PCO_SCHED_WDF)
+         return false;
+      for (unsigned s = 1; s < 5; s++) {
+         pco_ref src = instr->src[s];
+         if (!pco_ref_is_reg(src) || pco_ref_has_mods_set(src) ||
+             pco_ref_get_reg_class(src) != (s < 3 ? PCO_REG_CLASS_COEFF : PCO_REG_CLASS_SHARED))
+            return false;
+      }
+      return true;
+   }
+
    case PCO_OP_SMP: {
       if (instr->num_dests != 1 || instr->num_srcs != 6 ||
           pco_instr_get_f16(instr) || pco_instr_get_wrt(instr) ||
@@ -655,7 +671,8 @@ static void reuse_scalar_temps(pco_shader *shader)
 
             unsigned bit = 1U << psrc->val;
             if (instr->op == PCO_OP_WDF ||
-                ((instr->op == PCO_OP_DITR || instr->op == PCO_OP_DITRP) &&
+                ((instr->op == PCO_OP_DITR || instr->op == PCO_OP_DITRP ||
+                  instr->op == PCO_OP_ITRSMP) &&
                  pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_E1_ZX &&
                  pco_instr_get_sched(instr) == PCO_SCHED_WDF))
                pending_drcs &= ~bit;
@@ -868,7 +885,8 @@ static pco_block *checked_sample_wait_block(pco_shader *shader, bool alpha_proof
       } else if (pending) {
          /* Require an immediate matching WDF in the input to this pass. */
          return NULL;
-      } else if (instr->op == PCO_OP_DITR || instr->op == PCO_OP_DITRP) {
+      } else if (instr->op == PCO_OP_DITR || instr->op == PCO_OP_DITRP ||
+                 instr->op == PCO_OP_ITRSMP) {
          if (drcs != 1 || pco_instr_get_sched(instr) != PCO_SCHED_WDF)
             return NULL;
       } else if (instr->op == PCO_OP_SMP) {
@@ -4208,7 +4226,8 @@ static void reuse_native_perspective(pco_block *block)
 
    pco_instr *first = NULL;
    pco_foreach_instr_in_block (instr, block) {
-      if (instr->op == PCO_OP_FENCE)
+      if (instr->op == PCO_OP_FENCE || instr->op == PCO_OP_WDF ||
+          instr->op == PCO_OP_SMP || free_counter_pure(instr))
          continue;
 
       const bool pixel_iterator = instr->op == PCO_OP_ITRSMP ||
@@ -4229,6 +4248,120 @@ static void reuse_native_perspective(pco_block *block)
       pco_instr_set_persp(first, PCO_PERSP_ITER_MUL_STORE);
       pco_instr_set_persp(instr, PCO_PERSP_MUL_STORED);
    }
+}
+
+static bool iterated_prefix_alu(pco_instr *instr)
+{
+   if (free_counter_pure(instr))
+      return true;
+   if (instr->op != PCO_OP_FADD_MBYP || !output_sat_default_mods(instr, false, false))
+      return false;
+   pco_foreach_instr_dest (dest, instr)
+      if (!output_sat_temp(*dest, 1))
+         return false;
+   pco_foreach_instr_src (src, instr)
+      if (!pco_ref_is_reg(*src) || pco_ref_is_idx_reg(*src))
+         return false;
+   return true;
+}
+
+static void overlap_native_iterated_sample(pco_block *block)
+{
+   pco_shader *shader = block->parent_func->parent_shader;
+   if (pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183))
+      return;
+
+   unsigned pending[_PCO_DRC_COUNT] = {0};
+   pco_foreach_instr_in_block (iterated, block) {
+      if (iterated->op == PCO_OP_WDF) {
+         pending[pco_ref_get_drc(iterated->src[0])] = 0;
+         continue;
+      }
+      if (iterated->op == PCO_OP_SMP ||
+          (iterated->op == PCO_OP_ITRSMP &&
+           pco_instr_get_sched(iterated) == PCO_SCHED_NONE)) {
+         if (++pending[pco_ref_get_drc(iterated->src[0])] > 1)
+            return;
+         continue;
+      }
+      if (iterated->op != PCO_OP_ITRSMP || !has_known_reuse_spans(iterated) ||
+          !pco_instr_has_default_exec(iterated) ||
+          pco_instr_get_persp(iterated) != PCO_PERSP_MUL_STORED ||
+          pending[pco_ref_get_drc(iterated->src[0])])
+         continue;
+
+      pco_ref counter = iterated->src[0];
+      bool drained = false;
+      pco_instr *i = pco_prev_instr(iterated);
+      for (unsigned n = 0; i && i->parent_block == block && n < 16; ++n, i = pco_prev_instr(i)) {
+         if (i->op == PCO_OP_WDF && has_known_reuse_spans(i)) {
+            if (pco_refs_are_equal(i->src[0], counter, true)) {
+               if (drained)
+                  break;
+               drained = true;
+            }
+            continue;
+         }
+         if (i->op == PCO_OP_SMP && has_known_reuse_spans(i) &&
+             pco_instr_has_default_exec(i) && !pco_instr_get_olchk(i) &&
+             !pco_instr_get_atom(i) && !pco_instr_get_end(i) &&
+             independent_sample_pair(i, iterated)) {
+            if (!pco_refs_are_equal(i->src[0], counter, true))
+               continue;
+            if (drained && free_counter_sample(i)) {
+               pco_instr_set_sched(iterated, PCO_SCHED_NONE);
+               list_del(&iterated->link);
+               list_add(&iterated->link, i->link.prev);
+               return;
+            }
+            break;
+         }
+         if (!free_counter_pure(i) || !independent_of_sample(i, iterated))
+            break;
+      }
+   }
+}
+
+/* A native sample already protected by the final shared WDF can issue
+ * before unrelated interpolation and arithmetic. Recompute its perspective
+ * factor and keep the synchronous interpolators on the other DRC.
+ */
+static void hoist_native_iterated_sample(pco_block *block)
+{
+   pco_instr *first = pco_first_instr(block);
+   pco_instr *alu = first;
+   while (alu && alu->parent_block == block && alu->op == PCO_OP_DITRP)
+      alu = pco_next_instr(alu);
+   if (alu == first)
+      return;
+
+   pco_instr *iterated = alu;
+   for (unsigned gap = 0; gap < 4 && iterated && iterated->parent_block == block &&
+                          iterated_prefix_alu(iterated); gap++)
+      iterated = pco_next_instr(iterated);
+   if (!iterated || iterated->parent_block != block || iterated->op != PCO_OP_ITRSMP ||
+       pco_instr_get_sched(iterated) != PCO_SCHED_NONE ||
+       pco_instr_get_persp(iterated) != PCO_PERSP_MUL_STORED ||
+       pco_ref_get_drc(iterated->src[0]) != PCO_DRC_0)
+      return;
+
+   for (pco_instr *i = first; i != alu; i = pco_next_instr(i)) {
+      if (!pco_instr_has_default_exec(i) || pco_instr_get_f16(i) ||
+          pco_instr_get_itr_mode(i) != PCO_ITR_MODE_PIXEL ||
+          pco_instr_get_sched(i) != PCO_SCHED_WDF ||
+          !pco_refs_are_equal(i->src[2], iterated->src[2], false) ||
+          !independent_of_sample(i, iterated))
+         return;
+   }
+   for (pco_instr *i = alu; i != iterated; i = pco_next_instr(i)) {
+      if (!independent_of_sample(i, iterated))
+         return;
+   }
+   for (pco_instr *i = first; i != alu; i = pco_next_instr(i))
+      i->src[0] = pco_ref_drc(PCO_DRC_1);
+   pco_instr_set_persp(iterated, PCO_PERSP_ITER_MUL);
+   list_del(&iterated->link);
+   list_add(&iterated->link, first->link.prev);
 }
 
 static bool internal_temp_span(pco_ref ref, unsigned limit)
@@ -10429,6 +10562,11 @@ bool pco_group_instrs(pco_shader *shader)
             pair_output_copies(block);
          merge_initial_pixel_ditrp(block);
          reuse_native_perspective(block);
+         if (shader->stage == MESA_SHADER_FRAGMENT && shader->data.fs.native_iterated_sampling &&
+             block == sample_waits_block) {
+            overlap_native_iterated_sample(block);
+            hoist_native_iterated_sample(block);
+         }
 
          b = pco_builder_create(func, pco_cursor_before_block(block));
          pco_foreach_instr_in_block_safe (instr, block) {
