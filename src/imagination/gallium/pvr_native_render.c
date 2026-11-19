@@ -1012,6 +1012,8 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
        info->texture_slots > PVR_NATIVE_SAMPLERS || (!!info->texture_slots != !!info->texture) ||
        info->fragment_constant_dwords > PVR_NATIVE_FRAGMENT_STATE_DWORDS ||
        info->fragment_literal_dwords > PVR_NATIVE_FRAGMENT_LITERAL_DWORDS ||
+       info->fragment_spill_dwords > PVR_NATIVE_SPILL_DWORDS ||
+       info->fragment_scratch_dwords > PVR_NATIVE_SPILL_DWORDS ||
        (info->depth_state && info->depth_state->compare > 7) ||
        (!!info->fragment_constant_dwords != !!info->fragment_constants) ||
        (!!info->fragment_literal_dwords != !!info->fragment_literals))
@@ -1020,7 +1022,8 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
    struct pvr_native_vertex_fetch fetch;
    unsigned constant_base = pvr_native_fragment_constant_base(info->texture_slots);
    unsigned literal_offset = info->texture || info->fragment_constant_dwords ?
-                                constant_base + info->fragment_constant_dwords : 1;
+                                constant_base + info->fragment_constant_dwords :
+                                (info->depth_range ? 3 : 1);
    unsigned front_face_offset = literal_offset;
    literal_offset += info->reads_front_face;
    unsigned blend_offset = literal_offset;
@@ -1028,7 +1031,10 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
       literal_offset += PVR_NATIVE_BLEND_CONSTANT_DWORDS;
    unsigned tile_dwords = 2 * info->color_layout->tile_count;
    unsigned tile_offset = tile_dwords ? ALIGN_POT(literal_offset, 2) : literal_offset;
-   literal_offset = tile_offset + tile_dwords;
+   /* Match the compiler's shared-register layout even when spill slots are reserved but unused. */
+   unsigned spill_offset = tile_offset + tile_dwords;
+   unsigned scratch_offset = spill_offset + info->fragment_spill_dwords;
+   literal_offset = scratch_offset + info->fragment_scratch_dwords;
    unsigned fragment_dwords = literal_offset + info->fragment_literal_dwords;
    bool extended_fetch = geometry || info->robust_vertex_fetch ||
                          info->vertex_id_register >= 0 || info->instance_id_register >= 0;
@@ -1052,6 +1058,9 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
    memcpy(pds->fetch_code, fetch.code, fetch.code_dwords * sizeof(uint32_t));
    memcpy(pds->fetch_data, fetch.data, align(fetch.data_dwords, 4) * sizeof(uint32_t));
    memset(mem->fragment_shared, 0, fragment_dwords * sizeof(uint32_t));
+   mem->fragment_shared[0] = info->framebuffer_layer;
+   if (info->depth_range)
+      memcpy(mem->fragment_shared + 1, info->depth_range, 2 * sizeof(float));
    if (info->texture)
       memcpy(mem->fragment_shared + PVR_NATIVE_TEXTURE_SHARED, info->texture,
              info->texture_slots * PVR_NATIVE_TEXTURE_STATE_DWORDS * sizeof(uint32_t));
@@ -1065,6 +1074,12 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
              PVR_NATIVE_BLEND_CONSTANT_DWORDS * sizeof(float));
    if (tile_dwords)
       memcpy(mem->fragment_shared + tile_offset, info->tile_addresses, tile_dwords * sizeof(uint32_t));
+   if (info->fragment_spill_dwords)
+      memcpy(mem->fragment_shared + spill_offset, info->fragment_spill,
+             info->fragment_spill_dwords * sizeof(uint32_t));
+   if (info->fragment_scratch_dwords)
+      memcpy(mem->fragment_shared + scratch_offset, info->fragment_scratch,
+             info->fragment_scratch_dwords * sizeof(uint32_t));
    if (info->fragment_literal_dwords)
       memcpy(mem->fragment_shared + literal_offset, info->fragment_literals,
              info->fragment_literal_dwords * sizeof(uint32_t));
