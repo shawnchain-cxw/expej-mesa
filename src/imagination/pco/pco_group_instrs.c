@@ -8796,6 +8796,184 @@ static bool pair_diffuse_clamp_with_exponent(pco_block *block, unsigned temps)
    return false;
 }
 
+/* Fill the spare P1 slot of an independent clamped FMA with the power
+ * multiply. Preserve the P0/P2 data path and write the product on both
+ * paths of the existing select.
+ */
+static bool pair_fma_clamp_with_exponent(pco_block *block, unsigned temps)
+{
+   if (!temps || temps > 64)
+      return false;
+
+   pco_foreach_igrp_in_block (log, block) {
+      const pco_instr *log_op = log->instrs[PCO_OP_PHASE_0];
+      if (!log_op || log_op->op != PCO_OP_FLOG)
+         continue;
+
+      pco_igrp *clamp = pco_prev_igrp(log);
+      pco_igrp *scale = pco_next_igrp(log);
+      pco_igrp *exp = pco_next_igrp(scale);
+      /* Layout recalculation starts at the original first group's offset. */
+      if (!clamp || clamp == pco_first_igrp(block) || !exp)
+         continue;
+
+      pco_igrp *window[] = { clamp, log, scale, exp };
+      bool valid = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(window); ++i) {
+         pco_igrp *g = window[i];
+         if (g->parent_block != block || !g->hdr.w0p || g->hdr.w1p ||
+             !mask_prefix_group(g, temps) ||
+             !output_sat_temp(g->dests.w[0], 1) || !pco_ref_is_null(g->dests.w[1]))
+            valid = false;
+      }
+
+      const pco_instr *exp_op = exp->instrs[PCO_OP_PHASE_0];
+      const pco_instr *test = clamp->instrs[PCO_OP_PHASE_2_TST];
+      pco_instr *select = clamp->instrs[PCO_OP_PHASE_2_MOV];
+      if (!valid || clamp->hdr.oporg != PCO_OPORG_P0_P2 ||
+          clamp->instrs[PCO_OP_PHASE_1] ||
+          !pco_ref_is_null(clamp->srcs.s[3]) || !pco_ref_is_null(clamp->srcs.s[4]) ||
+          !pco_ref_is_null(clamp->iss.is[5]) ||
+          !plain_phase_fma(clamp->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+          !test || test->op != PCO_OP_TST || !pco_ref_is_null(test->dest[1]) ||
+          pco_instr_get_tst_type_main(test) != PCO_TST_TYPE_MAIN_F32 ||
+          pco_instr_get_tst_op_main(test) != PCO_TST_OP_MAIN_GZERO ||
+          !group_io_is(test->dest[0], PCO_IO_FTT) ||
+          !group_io_is(test->src[0], PCO_IO_IS1) || !pco_ref_is_null(test->src[1]) ||
+          !group_io_is(clamp->iss.is[1], PCO_IO_FT0) ||
+          !packed_mask_writeback(clamp, PCO_IO_FT0) ||
+          !group_io_is(select->dest[0], PCO_IO_W0) || !pco_ref_is_null(select->dest[1]) ||
+          !group_io_is(select->src[0], PCO_IO_FTT) ||
+          !pco_ref_is_null(select->src[3]) || !pco_ref_is_null(select->src[4]) ||
+          log->hdr.oporg != PCO_OPORG_P0 || scale->hdr.oporg != PCO_OPORG_P0 ||
+          exp->hdr.oporg != PCO_OPORG_P0 || !exp_op || exp_op->op != PCO_OP_FEXP ||
+          !group_io_is(log_op->dest[0], PCO_IO_W0) ||
+          !group_io_is(exp_op->src[0], PCO_IO_S0) ||
+          !pco_refs_are_equal(log->dests.w[0], scale->srcs.s[1], true) ||
+          !pco_refs_are_equal(scale->dests.w[0], exp->srcs.s[0], true) ||
+          !plain_phase_mul(scale->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+          !group_io_is(scale->iss.is[4], PCO_IO_FT0) ||
+          !lighting_phase1_inputs(scale, 2) ||
+          !lighting_groups_commute(clamp, log) ||
+          !lighting_groups_commute(clamp, scale))
+         continue;
+
+      clamp->hdr.oporg = PCO_OPORG_P0_P1_P2;
+      const pco_ref exponent = scale->dests.w[0];
+      attach_phase1_mul(clamp, exponent, scale->srcs.s[0], scale->srcs.s[1]);
+      add_movc_writeback(clamp, select, exponent,
+                         pco_ref_io(PCO_IO_FT1), pco_ref_io(PCO_IO_FT1));
+      clamp->variant.instr[PCO_OP_PHASE_2_MOV].main = pco_movc_variant(select);
+      list_del(&clamp->link);
+      list_add(&clamp->link, &log->link);
+      list_del(&scale->link);
+      ralloc_free(scale);
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (g, block)
+         g->index = index++;
+      return true;
+   }
+   return false;
+}
+
+/* A later unconditional full-word overwrite proves that the earlier
+ * value is dead if no intervening group reads the word.
+ */
+static pco_ref find_overwritten_temp(pco_igrp *use, unsigned temps, uint64_t available)
+{
+   for (pco_igrp *g = pco_next_igrp(use); g && available; g = pco_next_igrp(g)) {
+      if (g->parent_block != use->parent_block || !mask_prefix_group(g, temps))
+         break;
+
+      available &= ~group_temp_mask(g->srcs.s, ARRAY_SIZE(g->srcs.s));
+      uint64_t writes = group_temp_mask(g->dests.w, ARRAY_SIZE(g->dests.w));
+      if (g->hdr.oporg == PCO_OPORG_P0 || g->hdr.oporg == PCO_OPORG_P0_P1) {
+         u_foreach_bit64 (slot, writes & available) {
+            pco_ref scratch = pco_ref_hwreg(slot, PCO_REG_CLASS_TEMP);
+            if (ref_src_map_valid(scratch, PCO_IO_S2, NULL))
+               return scratch;
+         }
+      }
+      available &= ~writes;
+   }
+   return pco_ref_null();
+}
+
+/* Co-issue adjacent multiplies that otherwise have a physical WAR hazard.
+ * The clamped FMA consumes the renamed result and replaces the old
+ * destination in the next group, so no other group needs to change.
+ */
+static bool pair_multiplies_before_clamp(pco_block *block, unsigned temps)
+{
+   if (!temps || temps > 64)
+      return false;
+
+   pco_foreach_igrp_in_block (first, block) {
+      pco_igrp *second = pco_next_igrp(first);
+      pco_igrp *use = pco_next_igrp(second);
+      if (!use || use->parent_block != block ||
+          first->hdr.oporg != PCO_OPORG_P0 || second->hdr.oporg != PCO_OPORG_P0 ||
+          use->hdr.oporg != PCO_OPORG_P0_P1_P2 ||
+          !mask_prefix_group(first, temps) || !mask_prefix_group(second, temps) ||
+          !mask_prefix_group(use, temps) ||
+          !first->hdr.w0p || first->hdr.w1p || !second->hdr.w0p || second->hdr.w1p ||
+          !use->hdr.w0p || !output_sat_temp(first->dests.w[0], 1) ||
+          !output_sat_temp(second->dests.w[0], 1) ||
+          !pco_ref_is_null(first->srcs.s[3]) || !pco_ref_is_null(first->srcs.s[4]) ||
+          !pco_ref_is_null(first->iss.is[5]) ||
+          !plain_phase_mul(first->instrs[PCO_OP_PHASE_0], PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+          !plain_phase_mul(second->instrs[PCO_OP_PHASE_0], PCO_IO_S0, PCO_IO_S1, PCO_IO_FT0) ||
+          !group_io_is(first->iss.is[4], PCO_IO_FT0) ||
+          !group_io_is(second->iss.is[4], PCO_IO_FT0) ||
+          !lighting_phase1_inputs(second, 2) ||
+          !plain_phase_fma(use->instrs[PCO_OP_PHASE_0],
+                           PCO_IO_S0, PCO_IO_S1, PCO_IO_S2, PCO_IO_FT0) ||
+          !packed_mask_writeback(use, PCO_IO_FT0) ||
+          !group_io_is(use->instrs[PCO_OP_PHASE_2_MOV]->dest[0], PCO_IO_W0))
+         continue;
+
+      const pco_ref intermediate = second->dests.w[0];
+      const pco_ref first_dest = first->dests.w[0];
+      if ((!overlaps_temp(first->srcs.s[0], intermediate) &&
+           !overlaps_temp(first->srcs.s[1], intermediate)) ||
+          overlaps_temp(first_dest, intermediate) ||
+          overlaps_temp(second->srcs.s[0], first_dest) ||
+          overlaps_temp(second->srcs.s[1], first_dest) ||
+          !pco_refs_are_equal(use->dests.w[0], intermediate, true) ||
+          !pco_refs_are_equal(use->srcs.s[2], intermediate, true) ||
+          overlaps_temp(use->dests.w[1], intermediate))
+         continue;
+
+      uint64_t available = BITFIELD64_MASK(temps);
+      pco_igrp *window[] = { first, second, use };
+      for (unsigned i = 0; i < ARRAY_SIZE(window); ++i) {
+         pco_igrp *g = window[i];
+         available &= ~group_temp_mask(g->srcs.s, ARRAY_SIZE(g->srcs.s));
+         available &= ~group_temp_mask(g->dests.w, ARRAY_SIZE(g->dests.w));
+      }
+      for (unsigned s = 0; s < ARRAY_SIZE(use->srcs.s); ++s)
+         if (s != 2 && overlaps_temp(use->srcs.s[s], intermediate))
+            available = 0;
+
+      pco_ref scratch = find_overwritten_temp(use, temps, available);
+      if (pco_ref_is_null(scratch))
+         continue;
+
+      first->hdr.oporg = PCO_OPORG_P0_P1;
+      attach_phase1_mul(first, scratch, second->srcs.s[0], second->srcs.s[1]);
+      use->srcs.s[2] = scratch;
+      list_del(&second->link);
+      ralloc_free(second);
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (g, block)
+         g->index = index++;
+      return true;
+   }
+   return false;
+}
+
 /* Skip a power whose contribution rounds away at both the RGB bias and
  * the separate alpha addition. Keep unordered values on the original SFU
  * path by using the inverse of an ordered <= comparison as the lane mask.
@@ -10297,6 +10475,10 @@ bool pco_group_instrs(pco_shader *shader)
             changed |= power != NULL;
             if (!power) {
                changed |= pair_diffuse_clamp_with_exponent(block, func->temps);
+               if (shader->data.fs.native_iterated_sampling) {
+                  changed |= pair_fma_clamp_with_exponent(block, func->temps);
+                  changed |= pair_multiplies_before_clamp(block, func->temps);
+               }
                if (shader->uniform_preamble)
                   changed |= mask_subulp_power_with_alpha(block, func->temps);
             }
