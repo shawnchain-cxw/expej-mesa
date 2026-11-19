@@ -3832,9 +3832,7 @@ static pco_instr *trans_const(trans_ctx *tctx, nir_load_const_instr *nconst)
 
    pco_ref dest = pco_ref_nir_def_t(&nconst->def, tctx);
 
-   if (num_bits == 1) {
-      assert(chans == 1);
-
+   if (num_bits == 1 && chans == 1) {
       bool val = nir_const_value_as_bool(nconst->value[0], 1);
       pco_ref imm_reg = pco_ref_bits(val ? pco_true : pco_zero, 1);
 
@@ -3861,6 +3859,13 @@ static pco_instr *trans_const(trans_ctx *tctx, nir_load_const_instr *nconst)
    pco_ref comps[NIR_MAX_VEC_COMPONENTS] = { 0 };
    for (unsigned c = 0; c < chans; ++c) {
       comps[c] = pco_ref_new_ssa(tctx->func, pco_ref_get_bits(dest), 1);
+
+      if (num_bits == 1) {
+         bool val = nir_const_value_as_bool(nconst->value[c], 1);
+         pco_ref imm_reg = pco_ref_bits(val ? pco_true : pco_zero, 1);
+         pco_mov(&tctx->b, comps[c], imm_reg);
+         continue;
+      }
 
       uint64_t val = nir_const_value_as_uint(nconst->value[c], num_bits);
       pco_ref imm =
