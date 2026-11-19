@@ -4142,6 +4142,41 @@ static void merge_initial_pixel_ditrp(pco_block *block)
    pco_instr_delete(second);
 }
 
+/* Consecutive synchronous pixel iterators can share the same 1/W. Keep the
+ * dependency local to one block, after instruction scheduling and merging.
+ */
+static void reuse_native_perspective(pco_block *block)
+{
+   const pco_shader *shader = block->parent_func->parent_shader;
+   if (shader->stage != MESA_SHADER_FRAGMENT || !shader->data.fs.native_iterated_sampling ||
+       shader->data.fs.rasterization_samples != 1 || !list_is_singular(&block->parent_func->body))
+      return;
+
+   pco_instr *first = NULL;
+   pco_foreach_instr_in_block (instr, block) {
+      if (instr->op == PCO_OP_FENCE)
+         continue;
+
+      const bool pixel_iterator = instr->op == PCO_OP_ITRSMP ||
+         (instr->op == PCO_OP_DITRP && pco_instr_get_itr_mode(instr) == PCO_ITR_MODE_PIXEL &&
+          !pco_instr_get_f16(instr) && !pco_instr_get_sat(instr));
+      if (!pixel_iterator || !pco_instr_has_default_exec(instr) ||
+          pco_instr_get_sched(instr) != PCO_SCHED_WDF ||
+          !pco_ref_is_reg(instr->src[2]) || pco_ref_has_mods_set(instr->src[2])) {
+         first = NULL;
+         continue;
+      }
+
+      if (!first || !pco_refs_are_equal(first->src[2], instr->src[2], true)) {
+         first = instr;
+         continue;
+      }
+
+      pco_instr_set_persp(first, PCO_PERSP_ITER_MUL_STORE);
+      pco_instr_set_persp(instr, PCO_PERSP_MUL_STORED);
+   }
+}
+
 static bool internal_temp_span(pco_ref ref, unsigned limit)
 {
    return pco_ref_is_temp(ref) &&
@@ -10064,6 +10099,7 @@ bool pco_group_instrs(pco_shader *shader)
          if (shader->stage == MESA_SHADER_FRAGMENT && !shader->is_internal)
             pair_output_copies(block);
          merge_initial_pixel_ditrp(block);
+         reuse_native_perspective(block);
 
          b = pco_builder_create(func, pco_cursor_before_block(block));
          pco_foreach_instr_in_block_safe (instr, block) {

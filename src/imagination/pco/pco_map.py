@@ -174,6 +174,12 @@ enum_map(OM_ITR_MODE.t, F_ITER_MODE, [
    ('centroid', 'centroid'),
 ])
 
+enum_map(OM_PERSP.t, F_PERSP_CTL, [
+   ('iter_mul', 'iter_mul'),
+   ('iter_mul_store', 'iter_mul_store'),
+   ('mul_stored', 'mul_stored'),
+])
+
 enum_map(OM_PCK_FMT.t, F_PCK_FORMAT, [
    ('u8888', 'u8888'),
    ('s8888', 's8888'),
@@ -1738,7 +1744,7 @@ encode_map(O_DITRP,
          ('dest', ('pco_ref_get_temp', DEST(0))),
 
          ('coff', ('pco_ref_get_coeff', SRC(1))),
-         ('p', 'iter_mul'),
+         ('p', OM_PERSP),
 
          ('woff', ('pco_ref_get_coeff', SRC(2))),
          ('mode', OM_ITR_MODE),
@@ -1761,7 +1767,7 @@ encode_map(O_ITRSMP,
       (I_ITRSMP, [
          ('dest', ('pco_ref_get_temp', DEST(0))),
          ('coff', ('pco_ref_get_coeff', SRC(1))),
-         ('p', 'iter_mul'),
+         ('p', OM_PERSP),
          ('texoff', ('pco_ref_get_reg_index', SRC(3))),
          ('drc', ('pco_ref_get_drc', SRC(0))),
          ('mode', 'pixel'),
