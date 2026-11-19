@@ -4,7 +4,6 @@
  */
 
 /* Scoped EGL interposer for the Plasma Wayland desktop shell. */
-#define _GNU_SOURCE
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl31.h>
@@ -361,8 +360,9 @@ EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay display, EGLSurface surface)
         return swap(display, surface);
     }
 
-    /* The first two draws describe the desktop background. A changed
-     * prefix, an incomplete frame, or different geometry uses full damage.
+    /* The first two draws describe the desktop background. This scoped
+     * heuristic compares sampler bindings, without tracking texture writes.
+     * A changed prefix or an incomplete frame uses full damage.
      */
     bool similar = draw_number == 3 && previous.has_bounds && current.has_bounds;
     for (unsigned i = 0; i < 2 && similar; i++) {
