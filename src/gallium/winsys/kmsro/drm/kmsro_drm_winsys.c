@@ -34,6 +34,7 @@
 #include "lima/drm/lima_drm_public.h"
 #include "asahi/drm/asahi_drm_public.h"
 #include "zink/drm/zink_drm_public.h"
+#include "imagination/gallium/pvr_native_screen.h"
 #include "xf86drm.h"
 
 #include "pipe/p_screen.h"
@@ -117,6 +118,11 @@ struct pipe_screen *kmsro_drm_screen_create(int kms_fd,
 #if defined(GALLIUM_V3D)
          ro->create_for_resource = renderonly_create_kms_dumb_buffer_for_resource;
          screen = v3d_drm_screen_create_renderonly(ro->gpu_fd, ro, config);
+#endif
+      } else if (strcmp(render_dev_name, "powervr") == 0) {
+#if defined(GALLIUM_POWERVR)
+         ro->create_for_resource = renderonly_create_gpu_import_for_resource;
+         screen = pvr_native_create_screen_renderonly(ro->gpu_fd, ro);
 #endif
       } else if (strcmp(render_dev_name, "vc4") == 0) {
 #if defined(GALLIUM_VC4)
