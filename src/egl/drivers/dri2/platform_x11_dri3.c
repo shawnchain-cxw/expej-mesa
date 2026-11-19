@@ -1,5 +1,6 @@
 /*
  * Copyright © 2015 Boyan Ding
+ * Copyright (c) 2026 Shawn Chain
  *
  * Permission to use, copy, modify, distribute, and sell this software and its
  * documentation for any purpose is hereby granted without fee, provided that
@@ -436,7 +437,8 @@ dri3_swap_buffers_with_damage(_EGLDisplay *disp, _EGLSurface *draw,
    struct dri3_egl_surface *dri3_surf = dri3_egl_surface(draw);
 
    return loader_dri3_swap_buffers_msc(
-             &dri3_surf->loader_drawable, 0, 0, 0, 0, rects, n_rects,
+             &dri3_surf->loader_drawable, 0, 0, 0,
+             __DRI2_FLUSH_DRAWABLE | __DRI2_FLUSH_INVALIDATE_ANCILLARY, rects, n_rects,
              draw->SwapBehavior == EGL_BUFFER_PRESERVED) != -1;
 }
 
