@@ -357,13 +357,14 @@ static inline bool pco_opt_back_prop(pco_shader *shader)
  *
  * \param[in] to_instr Instruction being forward-propagated to.
  * \param[in] to Source being forward-propagated to.
- * \param[in] from Source being forward-propagated from.
+ * \param[in] move Instruction defining the source.
  * \return True if from can be forward-propagated.
  */
 static inline bool can_fwd_prop_src(const pco_instr *to_instr,
                                     const pco_ref *to,
-                                    const pco_ref *from)
+                                    pco_instr *move)
 {
+   const pco_ref *from = &move->src[0];
    /* Check sizes. */
    if (pco_ref_get_bits(*from) != pco_ref_get_bits(*to))
       return false;
@@ -399,13 +400,25 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
     * feature/arch-agnostic.
     */
 
-   if (pco_ref_is_idx_reg(*from) ||
-       (pco_ref_is_reg(*from) &&
-        pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT)) {
-      /* Indexed sources depend on the value of an index register at the
-       * original read. Propagation can cross writes to that register.
-       */
+   /* The original index value may be overwritten before the use. */
+   if (pco_ref_is_idx_reg(*from))
       return false;
+
+   if (pco_ref_is_reg(*from) && pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT) {
+      /* Move a mutable pixel read only into the immediately following
+       * scalar unpack, with the same execution mask and no side effects.
+       */
+      const pco_shader *shader = move->parent_func->parent_shader;
+      u_foreach_bit64 (mod, pco_op_info[move->op].mods) {
+         if (pco_instr_mod_is_set(move, mod))
+            return false;
+      }
+      return shader->stage == MESA_SHADER_FRAGMENT && shader->data.fs.native_iterated_sampling &&
+             to_instr->op == PCO_OP_UNPCK && pco_next_instr(move) == to_instr &&
+             move->parent_block == to_instr->parent_block &&
+             pco_instr_has_default_exec(to_instr) && pco_instr_get_rpt(to_instr) == 1 &&
+             pco_ref_get_bits(*from) == 32 && pco_ref_is_scalar(*from) &&
+             !pco_ref_has_mods_set(*from) && !pco_ref_has_mods_set(*to);
    }
 
    return true;
@@ -467,7 +480,7 @@ static inline bool try_fwd_prop_instr(pco_instr **writes, pco_instr *instr)
       if (!parent_instr || parent_instr->op != PCO_OP_MOV)
          continue;
 
-      if (!can_fwd_prop_src(instr, psrc, &parent_instr->src[0]))
+      if (!can_fwd_prop_src(instr, psrc, parent_instr))
          continue;
 
       /* Propagate the source. */
