@@ -58,6 +58,7 @@ dri_st_framebuffer_validate(struct st_context *st,
    struct dri_screen *screen = drawable->screen;
    unsigned statt_mask, new_mask;
    bool new_stamp;
+   bool validated = false;
    int i;
    unsigned int lastStamp;
    struct pipe_resource **textures =
@@ -80,6 +81,7 @@ dri_st_framebuffer_validate(struct st_context *st,
             drawable->update_drawable_info(drawable);
 
          drawable->allocate_textures(ctx, drawable, statts, count);
+         validated = true;
 
          /* add existing textures */
          for (i = 0; i < ST_ATTACHMENT_COUNT; i++) {
@@ -92,11 +94,11 @@ dri_st_framebuffer_validate(struct st_context *st,
       }
    } while (lastStamp != drawable->lastStamp);
 
-   /* Flush the pending set_damage_region request. */
+   /* Reapply damage when the back buffer may have changed, including
+    * the reset on a recycled buffer that had damage in its previous frame. */
    struct pipe_screen *pscreen = screen->base.screen;
 
-   if (new_mask & (1 << ST_ATTACHMENT_BACK_LEFT) &&
-       pscreen->set_damage_region) {
+   if (validated && pscreen->set_damage_region) {
       struct pipe_resource *resource = textures[ST_ATTACHMENT_BACK_LEFT];
 
       if (resource) {
