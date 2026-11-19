@@ -3392,6 +3392,60 @@ static void share_sample_wait(pco_block *block)
    }
 }
 
+/* Independent adjacent requests can use one counter and one wait. */
+static void merge_adjacent_sample_waits(pco_block *block)
+{
+   const pco_shader *shader = block->parent_func->parent_shader;
+   if (shader->stage != MESA_SHADER_FRAGMENT || !shader->data.fs.native_iterated_sampling ||
+       pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183))
+      return;
+
+   unsigned requests = 0;
+   pco_foreach_instr_in_block (instr, block)
+      requests += instr->op == PCO_OP_SMP;
+   if (requests < 8)
+      return;
+
+   unsigned pending = 0;
+   pco_foreach_instr_in_block (first, block) {
+      if (!first->num_srcs || !pco_ref_is_drc(first->src[0]))
+         continue;
+
+      unsigned bit = BITFIELD_BIT(pco_ref_get_drc(first->src[0]));
+      if (first->op == PCO_OP_WDF ||
+          ((first->op == PCO_OP_DITR || first->op == PCO_OP_DITRP ||
+            first->op == PCO_OP_ITRSMP) && pco_instr_get_sched(first) == PCO_SCHED_WDF)) {
+         pending &= ~bit;
+         continue;
+      }
+
+      bool drained = !pending;
+      pending |= bit;
+      if (!drained || !free_counter_sample(first) || !is_sample_schedswap_mode(first))
+         continue;
+
+      pco_instr *second = pco_next_instr(first);
+      if (!second || second->parent_block != block || second->op != PCO_OP_SMP ||
+          !has_known_reuse_spans(second) || !is_sample_schedswap_mode(second) ||
+          !pco_instr_has_default_exec(second) || pco_instr_get_atom(second) ||
+          pco_instr_get_olchk(second) || pco_instr_get_end(second) ||
+          pco_refs_are_equal(first->src[0], second->src[0], false) ||
+          !independent_sample_pair(first, second))
+         continue;
+
+      pco_instr *first_wait = pco_next_instr(second);
+      if (!is_matching_sample_wait(first_wait, first))
+         continue;
+      pco_instr *second_wait = pco_next_instr(first_wait);
+      if (!is_matching_sample_wait(second_wait, second))
+         continue;
+
+      second->src[0] = second_wait->src[0] = first->src[0];
+      pco_instr_set_schedswap(second, PCO_SCHEDSWAP_NONE);
+      pco_instr_delete(first_wait);
+   }
+}
+
 /* Preserve both original waits. Only the second issue of a drained-to-drained
  * sample pair gets the hint, after all other physical rewrites are complete.
  */
@@ -10086,6 +10140,7 @@ bool pco_group_instrs(pco_shader *shader)
             pair_final_sample_coordinate_adds(block);
             reuse_sample_coordinate_values(block);
             batch_first_sample_quartet(block);
+            merge_adjacent_sample_waits(block);
          }
 
          pack_alu_zero_selects(block);
