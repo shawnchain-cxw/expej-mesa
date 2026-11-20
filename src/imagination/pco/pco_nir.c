@@ -1135,7 +1135,8 @@ static bool robustness_filter(const nir_intrinsic_instr *intr,
  */
 static bool can_group_sample_loads(nir_shader *nir)
 {
-   if (nir->info.stage != MESA_SHADER_FRAGMENT || nir->info.internal)
+   const bool vertex = nir->info.stage == MESA_SHADER_VERTEX;
+   if ((!vertex && nir->info.stage != MESA_SHADER_FRAGMENT) || nir->info.internal)
       return false;
 
    unsigned functions = 0;
@@ -1154,7 +1155,7 @@ static bool can_group_sample_loads(nir_shader *nir)
       nir_foreach_instr (instr, block) {
          if (instr->type == nir_instr_type_tex) {
             nir_tex_instr *tex = nir_instr_as_tex(instr);
-            if (tex->op != nir_texop_tex ||
+            if ((tex->op != nir_texop_tex && !(vertex && tex->op == nir_texop_txl)) ||
                 tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
                 tex->is_sparse || tex->is_shadow || tex->texture_non_uniform ||
                 tex->sampler_non_uniform || tex->coord_components != 2 ||
@@ -1168,6 +1169,10 @@ static bool can_group_sample_loads(nir_shader *nir)
                case nir_tex_src_sampler_deref:
                case nir_tex_src_texture_handle:
                case nir_tex_src_sampler_handle:
+                  break;
+               case nir_tex_src_lod:
+                  if (!vertex || tex->op != nir_texop_txl)
+                     return false;
                   break;
                default:
                   return false;
@@ -1187,6 +1192,10 @@ static bool can_group_sample_loads(nir_shader *nir)
             case nir_intrinsic_load_deref:
                if (!nir_deref_mode_is_one_of(nir_src_as_deref(intr->src[0]),
                                              nir_var_shader_in | nir_var_uniform))
+                  return false;
+               break;
+            case nir_intrinsic_load_preamble:
+               if (!vertex)
                   return false;
                break;
             case nir_intrinsic_load_ubo:
@@ -1532,8 +1541,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                pco_nir_lower_null_descriptor_all);
    }
 
-   if (can_group_sample_loads(nir))
-      NIR_PASS(_, nir, nir_opt_group_loads, nir_group_same_resource_only, 8);
+   if (can_group_sample_loads(nir)) {
+      const bool vertex = nir->info.stage == MESA_SHADER_VERTEX;
+      NIR_PASS(_, nir, nir_opt_group_loads,
+               vertex ? nir_group_all : nir_group_same_resource_only, vertex ? 64 : 8);
+   }
 
    const nir_lower_mem_access_bit_sizes_options access_sizes = {
       .callback = pco_mem_access_size,

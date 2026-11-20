@@ -348,7 +348,7 @@ static bool is_reuse_tail_instr(pco_instr *instr)
  * full-width. Reject modes with additional/packed/implicit result registers,
  * rather than shrinking the allocation based on an incomplete span model.
  */
-static bool has_known_reuse_spans(pco_instr *instr)
+static bool known_register_spans(pco_instr *instr, bool vertex_sample)
 {
    if (is_reuse_tail_instr(instr))
       return true;
@@ -408,8 +408,8 @@ static bool has_known_reuse_spans(pco_instr *instr)
           pco_instr_get_f16(instr) || pco_instr_get_wrt(instr) ||
           pco_instr_get_sb_mode(instr) != PCO_SB_MODE_NONE ||
           pco_instr_get_proj(instr) || pco_instr_get_array(instr) ||
-          pco_instr_get_lod_mode(instr) != PCO_LOD_MODE_NORMAL ||
-          pco_instr_get_pplod(instr) || pco_instr_get_tao(instr) ||
+          pco_instr_get_lod_mode(instr) != (vertex_sample ? PCO_LOD_MODE_REPLACE : PCO_LOD_MODE_NORMAL) ||
+          pco_instr_get_pplod(instr) != vertex_sample || pco_instr_get_tao(instr) ||
           pco_instr_get_soo(instr) || pco_instr_get_sno(instr) ||
           !pco_ref_is_temp(instr->dest[0]) ||
           !pco_ref_is_drc(instr->src[0]) ||
@@ -433,12 +433,17 @@ static bool has_known_reuse_spans(pco_instr *instr)
       default: return false;
       }
       return pco_ref_is_temp(instr->src[2]) &&
-             pco_ref_get_chans(instr->src[2]) == coords;
+             pco_ref_get_chans(instr->src[2]) == coords + vertex_sample;
    }
 
    default:
       return false;
    }
+}
+
+static bool has_known_reuse_spans(pco_instr *instr)
+{
+   return known_register_spans(instr, false);
 }
 
 static bool overlaps_temp(pco_ref ref, pco_ref temp)
@@ -818,7 +823,9 @@ static bool ordinary_tagged_sample(pco_instr *instr)
  */
 static pco_block *checked_sample_wait_block(pco_shader *shader, bool alpha_proof)
 {
-   if (shader->is_internal || shader->stage != MESA_SHADER_FRAGMENT ||
+   const bool vertex = shader->stage == MESA_SHADER_VERTEX && !alpha_proof &&
+                       shader->data.common.native_texture_fetch;
+   if (shader->is_internal || (!vertex && shader->stage != MESA_SHADER_FRAGMENT) ||
        shader->data.common.spilled_temps || !list_is_singular(&shader->funcs))
       return NULL;
 
@@ -836,7 +843,18 @@ static pco_block *checked_sample_wait_block(pco_shader *shader, bool alpha_proof
       return NULL;
 
    pco_foreach_instr_in_block (instr, block) {
-      if ((!has_known_reuse_spans(instr) &&
+      if (vertex && instr->op != PCO_OP_SMP && instr->op != PCO_OP_WDF) {
+         /* Other instructions are boundaries unless sample_wait_scalar()
+          * proves them safe. No implicit or outstanding DRC may cross one. */
+         if (pending || pco_op_info[instr->op].has_target_cf_node)
+            return NULL;
+         pco_foreach_instr_src (src, instr) {
+            if (pco_ref_is_drc(*src))
+               return NULL;
+         }
+         continue;
+      }
+      if ((!known_register_spans(instr, vertex) &&
            !(alpha_proof && sample_alpha_span_known(instr))) ||
           (pco_instr_has_exec_cnd(instr) && !pco_instr_has_default_exec(instr)))
          return NULL;
@@ -1096,7 +1114,8 @@ static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired)
       sample = pco_next_instr(sample);
    }
 
-   return block;
+   /* The later packing and SCHEDSWAP passes use fragment-specific state. */
+   return shader->stage == MESA_SHADER_VERTEX ? NULL : block;
 }
 
 static bool can_pair_scalar_alu(pco_instr *first, pco_instr *second)
