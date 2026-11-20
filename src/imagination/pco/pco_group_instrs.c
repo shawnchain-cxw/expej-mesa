@@ -1067,6 +1067,8 @@ static bool independent_sample_pair(const pco_instr *first, const pco_instr *sec
    return true;
 }
 
+static void pack_sample_coord_copies(pco_block *block, bool forward_only);
+
 static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired)
 {
    *paired = false;
@@ -1077,6 +1079,13 @@ static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired)
       block = checked_sample_wait_block(shader, CHECK_LOCAL_WAITS);
    if (!block)
       return NULL;
+
+   /* The local proof covers every request and its immediate matching wait.
+    * Forward before moving waits, so all subsequent dependency checks see
+    * the actual coordinate registers. Keep residual scalar copies available
+    * for independent scheduling. */
+   if (local)
+      pack_sample_coord_copies(block, true);
 
    pco_instr *sample = pco_first_instr(block);
    while (sample && sample->parent_block == block) {
@@ -2209,7 +2218,8 @@ static bool try_forward_sample_coords(pco_instr *sample, pco_instr *first,
    coords.val = pco_ref_get_temp(low->src[0]);
    if (pco_ref_get_temp(high->src[0]) != coords.val + 1 ||
        !ref_src_map_valid(coords, PCO_IO_S1, NULL) ||
-       pco_map_reg_index_bits(coords) > pco_map_reg_index_bits(old_coords) ||
+       /* All three-source lower mappings have at least seven S1 bits. */
+       pco_map_reg_index_bits(coords) > MAX2(7, pco_map_reg_index_bits(old_coords)) ||
        pco_refs_are_overlapping_regs(coords, result) ||
        !sample_coord_forward_window(sample, coords, other_pending))
       return false;
@@ -2225,7 +2235,7 @@ static bool try_forward_sample_coords(pco_instr *sample, pco_instr *first,
  * same pending requests. Forward a complete coordinate when possible and
  * otherwise form the original copy pair. Neither changes the sample schedule.
  */
-static void pack_sample_coord_copies(pco_block *block)
+static void pack_sample_coord_copies(pco_block *block, bool forward_only)
 {
    const pco_instr *pending[_PCO_DRC_COUNT] = {0};
    pco_foreach_instr_in_block (sample, block) {
@@ -2247,6 +2257,8 @@ static void pack_sample_coord_copies(pco_block *block)
          continue;
 
       if (!counter_free || !try_forward_sample_coords(sample, first, second, pending[other])) {
+         if (forward_only)
+            continue;
          pco_builder b =
             pco_builder_create(sample->parent_func, pco_cursor_before_instr(first));
          pco_mbyp2(&b, first->dest[0], second->dest[0], first->src[0], second->src[0]);
@@ -10630,7 +10642,7 @@ bool pco_group_instrs(pco_shader *shader)
 
          PCO_PASS(_, shader, fold_output_sat_in_block, block);
          if (block == sample_waits_block) {
-            pack_sample_coord_copies(block);
+            pack_sample_coord_copies(block, false);
             if (paired_sample_waits)
                schedule_late_sample_waits(block);
             set_paired_sample_schedswap(block);
