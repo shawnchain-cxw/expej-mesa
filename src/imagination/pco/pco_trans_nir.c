@@ -3387,6 +3387,10 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       instr = pco_fflr(&tctx->b, dest, src[0]);
       break;
 
+   case nir_op_ffract:
+      instr = pco_fadd(&tctx->b, dest, pco_ref_neg(pco_ref_flr(src[0])), src[0]);
+      break;
+
    case nir_op_fceil:
       instr = pco_fceil(&tctx->b, dest, src[0]);
       break;
