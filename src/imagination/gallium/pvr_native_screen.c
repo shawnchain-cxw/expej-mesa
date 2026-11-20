@@ -3421,6 +3421,49 @@ static unsigned native_mipmap_coordinate(unsigned pixel, unsigned source, unsign
    return ((uint64_t)(2 * pixel + 1) * source * 128 + target / 2) / target - 128;
 }
 
+static void native_filter_rgba8(uint8_t *dst, const uint8_t *tl, const uint8_t *tr,
+                                const uint8_t *bl, const uint8_t *br, unsigned fx, unsigned fy)
+{
+   for (unsigned c = 0; c < 4; c++) {
+      unsigned lo = tl[c] * (256 - fx) + tr[c] * fx;
+      unsigned hi = bl[c] * (256 - fx) + br[c] * fx;
+      dst[c] = (lo * (256 - fy) + hi * fy + 32768) >> 16;
+   }
+}
+
+/* The last levels can be odd rectangles or one texel wide. Their sample
+ * centers and Morton strides follow the same rules as the larger levels.
+ */
+static void native_mipmap_mapped_tail(struct native_resource *res, unsigned level, unsigned layer)
+{
+   unsigned w = u_minify(res->base.width0, level - 1);
+   unsigned h = u_minify(res->base.height0, level - 1);
+   if (!((w | h) & 1)) {
+      native_mipmap_morton_rgba8(res, level, layer, w, h);
+      return;
+   }
+
+   unsigned src_side, dst_side;
+   uint8_t *image = (uint8_t *)res->bo.map + layer * res->image_layer_stride;
+   const uint8_t *src = image + native_mip_layout(&res->base, level - 1, &src_side);
+   uint8_t *dst = image + native_mip_layout(&res->base, level, &dst_side);
+   unsigned dw = u_minify(w, 1), dh = u_minify(h, 1);
+   for (unsigned y = 0; y < dh; y++) {
+      unsigned sy = native_mipmap_coordinate(y, h, dh);
+      unsigned top = sy >> 8, bottom = MIN2(top + 1, h - 1);
+      for (unsigned x = 0; x < dw; x++) {
+         unsigned sx = native_mipmap_coordinate(x, w, dw);
+         unsigned left = sx >> 8, right = MIN2(left + 1, w - 1);
+         native_filter_rgba8(dst + 4 * native_twiddled_index(x, y, dst_side),
+                             src + 4 * native_twiddled_index(left, top, src_side),
+                             src + 4 * native_twiddled_index(right, top, src_side),
+                             src + 4 * native_twiddled_index(left, bottom, src_side),
+                             src + 4 * native_twiddled_index(right, bottom, src_side),
+                             sx & 255, sy & 255);
+      }
+   }
+}
+
 static bool native_generate_layer_mipmap(struct pipe_context *ctx, struct pipe_resource *texture,
                                          unsigned base, unsigned last, unsigned layer)
 {
@@ -3481,11 +3524,7 @@ static bool native_generate_layer_mipmap(struct pipe_context *ctx, struct pipe_r
             unsigned left = (sx >> 8) * 4, right = MIN2((sx >> 8) + 1, width - 1) * 4;
             unsigned fx = sx & 255;
             uint8_t *texel = output + y * to->stride + x * 4;
-            for (unsigned c = 0; c < 4; c++) {
-               unsigned lo = top[left + c] * (256 - fx) + top[right + c] * fx;
-               unsigned hi = bottom[left + c] * (256 - fx) + bottom[right + c] * fx;
-               texel[c] = (lo * (256 - fy) + hi * fy + 32768) >> 16;
-            }
+            native_filter_rgba8(texel, top + left, top + right, bottom + left, bottom + right, fx, fy);
          }
       }
       native_texture_unmap(ctx, to);
@@ -3512,8 +3551,7 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
       unsigned gpu_last = base;
       unsigned transfer_last = last;
       /* A transfer descriptor costs more than the final few RGBA8 quads.
-       * Reuse the mapped Morton-order box filter where both axes halve
-       * exactly; keep odd or one-dimensional tails on the existing path.
+       * Materialize small private mip levels under one synchronization.
        */
       bool mapped_private = res->bo.map && native_blit_rgba8(format) &&
          !(texture->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_SHADER_IMAGE)) &&
@@ -3524,7 +3562,7 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
       while (mapped_private && transfer_last > base) {
          unsigned w = u_minify(texture->width0, transfer_last - 1);
          unsigned h = u_minify(texture->height0, transfer_last - 1);
-         if (((w | h) & 1) || MAX2(w, h) > 32)
+         if (MAX2(w, h) > 32)
             break;
          transfer_last--;
       }
@@ -3546,9 +3584,7 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
          bool ready = native_finish_draws_locked(screen) && native_materialize_clear(screen, res);
          if (ready) {
             for (unsigned level = base + 1; level <= last; level++)
-               native_mipmap_morton_rgba8(res, level, first_layer,
-                                          u_minify(texture->width0, level - 1),
-                                          u_minify(texture->height0, level - 1));
+               native_mipmap_mapped_tail(res, level, first_layer);
             native_record_alpha_mips(screen, res, base, last, true);
             res->pristine_clear = false;
          }
