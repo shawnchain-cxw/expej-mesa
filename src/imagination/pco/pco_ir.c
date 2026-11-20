@@ -661,6 +661,103 @@ static bool pco_rematerialize_sample_coordinates(pco_shader *shader)
    return progress;
 }
 
+static bool pairable_texture_read(const pco_instr *i)
+{
+   return i->op == PCO_OP_SMP && pco_instr_has_default_exec(i) &&
+          pco_ref_is_ssa(i->dest[0]) && pco_instr_get_dim(i) == PCO_DIM_2D &&
+          pco_instr_get_fcnorm(i) && !pco_instr_get_atom(i) &&
+          !pco_instr_get_olchk(i) && !pco_instr_get_end(i) &&
+          !pco_instr_get_wrt(i) && !pco_instr_get_sno(i) &&
+          pco_instr_get_sb_mode(i) == PCO_SB_MODE_NONE &&
+          pco_instr_get_mcu_cache_mode_ld(i) == PCO_MCU_CACHE_MODE_LD_NORMAL;
+}
+
+static bool pure_sample_arithmetic(const pco_instr *i)
+{
+   switch (i->op) {
+   case PCO_OP_MOV: case PCO_OP_MOVI32: case PCO_OP_COMP: case PCO_OP_VEC:
+   case PCO_OP_FABS: case PCO_OP_FNEG: case PCO_OP_FADD:
+   case PCO_OP_FMUL: case PCO_OP_FMAD:
+      break;
+   default:
+      return false;
+   }
+   if (i->num_dests != 1 || !pco_ref_is_ssa(i->dest[0]) ||
+       !pco_instr_has_default_exec(i) || pco_instr_mod_is_set(i, PCO_OP_MOD_ATOM) ||
+       pco_instr_mod_is_set(i, PCO_OP_MOD_OLCHK) || pco_instr_mod_is_set(i, PCO_OP_MOD_END))
+      return false;
+   pco_foreach_instr_src (src, i) {
+      if (!pco_ref_is_ssa(*src) && !pco_ref_is_imm(*src) &&
+          !(pco_ref_is_reg(*src) && (pco_ref_get_reg_class(*src) == PCO_REG_CLASS_CONST ||
+                                     pco_ref_get_reg_class(*src) == PCO_REG_CLASS_SHARED)))
+         return false;
+   }
+   return true;
+}
+
+/* Expose two independent reads before RA assigns physical registers to their
+ * coordinates and results. Pull only the second read's SSA dependencies past
+ * the first result's consumers. The normal backend still allocates both DRCs
+ * and checks physical hazards before delaying either wait. */
+static bool pair_ssa_texture_reads(pco_shader *shader)
+{
+   enum { max_ssa = 4096, window = 32 };
+   pco_func *func = native_interpolation_func(shader);
+   if (!func || func->next_ssa > max_ssa)
+      return false;
+
+   pco_instr *first = NULL, *between[window];
+   unsigned count = 0;
+   bool progress = false;
+   pco_foreach_instr_in_func_safe (i, func) {
+      if (!pairable_texture_read(i)) {
+         if (first && count < window && pure_sample_arithmetic(i))
+            between[count++] = i;
+         else
+            first = NULL;
+         continue;
+      }
+      if (first) {
+         BITSET_DECLARE(needed, max_ssa);
+         BITSET_ZERO(needed);
+         pco_foreach_instr_src_ssa (src, i)
+            BITSET_SET(needed, src->val);
+         bool move[window];
+         bool consumes_first = false;
+         for (unsigned n = count; n-- > 0;) {
+            pco_instr *alu = between[n];
+            move[n] = BITSET_TEST(needed, alu->dest[0].val);
+            pco_foreach_instr_src_ssa (src, alu) {
+               if (move[n])
+                  BITSET_SET(needed, src->val);
+               else if (src->val == first->dest[0].val)
+                  consumes_first = true;
+            }
+         }
+         if (!BITSET_TEST(needed, first->dest[0].val)) {
+            if (consumes_first) {
+               pco_instr *after = first;
+               for (unsigned n = 0; n < count; ++n) {
+                  if (move[n]) {
+                     list_del(&between[n]->link);
+                     list_add(&between[n]->link, &after->link);
+                     after = between[n];
+                  }
+               }
+               list_del(&i->link);
+               list_add(&i->link, &after->link);
+               progress = true;
+            }
+            first = NULL;
+            continue;
+         }
+      }
+      first = i;
+      count = 0;
+   }
+   return progress;
+}
+
 struct uniform_value {
    pco_instr *instruction;
    pco_ref secondary;
@@ -853,6 +950,7 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
       PCO_PASS(_, shader, pco_rematerialize_sample_coordinates);
       PCO_PASS(_, shader, pco_dce);
    }
+   PCO_PASS(_, shader, pair_ssa_texture_reads);
    PCO_PASS(_, shader, pco_schedule);
    PCO_PASS(_, shader, pco_pre_ra_legalize);
    PCO_PASS(_, shader, pco_ra);
