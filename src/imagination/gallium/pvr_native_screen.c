@@ -3815,6 +3815,8 @@ static bool native_materialize_clear(struct native_screen *screen, struct native
    screen->lost = native_clear_locked(screen, target, (struct native_color_slice){0},
                                      target->clear_color, target->base.width0, target->base.height0) != 0;
    target->pending_clear = false;
+   if (target->base.last_level)
+      target->pristine_clear = false;
    return !screen->lost;
 }
 
@@ -8330,6 +8332,8 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
     * smaller effective extent must preserve its value outside the draw. */
    for (unsigned i = 0; i < ARRAY_SIZE(targets); i++) {
       if (targets[i] && (color_count > 1 || width != surfaces[i].width || height != surfaces[i].height ||
+                         (targets[i]->pending_clear && targets[i]->base.last_level &&
+                          (ctx->color_slice[i].level || surfaces[i].format != targets[i]->base.format)) ||
                          (samples > 1 && !native_blit_rgba8(surfaces[i].format))) &&
           !native_materialize_clear(screen, targets[i]))
          return false;
@@ -11166,6 +11170,26 @@ static void native_clear_zs_region(struct native_resource *zs, unsigned level, u
    slice->shadow_dirty = slice->shadow_offset != 0;
 }
 
+/* The recorded clear value describes level zero in the resource's native
+ * format. Other levels keep their own data when the base clear is consumed.
+ */
+static bool native_can_defer_mip_clear(const struct native_resource *res,
+                                       struct native_color_slice slice)
+{
+   if (res->base.target != PIPE_TEXTURE_2D || slice.level || slice.layer ||
+       slice.format != res->base.format || !native_blit_rgba8(slice.format) ||
+       res->base.nr_samples > 1 || res->compression_header || !res->twiddled ||
+       (res->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET |
+                          PIPE_BIND_SHADER_IMAGE)) ||
+       (res->base.flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)))
+      return false;
+#ifdef HAVE_POWERVR
+   if (res->shared || res->scanout)
+      return false;
+#endif
+   return true;
+}
+
 static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t mask, uint8_t stencil_mask,
                          const struct pipe_scissor_state *scissor, const union pipe_color_union *color,
                          double depth, unsigned stencil)
@@ -11271,9 +11295,11 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
              * A later attachment can use a linear view of the same bytes. */
             if (half || pvr_native_color_dwords(format) > 1 || clipped ||
                 util_format_is_srgb(target->base.format) || target->base.target == PIPE_TEXTURE_3D ||
-                target->base.last_level || target->base.array_size > 1) {
+                (target->base.last_level && !native_can_defer_mip_clear(target, slice)) ||
+                target->base.array_size > 1) {
                screen->lost = !native_finish_draws_locked(screen) ||
-                              (clipped && !native_materialize_clear(screen, target));
+                              ((clipped || (target->base.last_level && target->pending_clear)) &&
+                               !native_materialize_clear(screen, target));
                const unsigned last = slice.layer + MAX2(slice.layers, 1);
                for (; !screen->lost && slice.layer < last; ++slice.layer)
                   screen->lost = native_clear_locked(screen, target, slice, rgba, width, height) != 0;
