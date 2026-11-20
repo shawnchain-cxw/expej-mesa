@@ -3510,7 +3510,25 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
    if (texture->target == PIPE_TEXTURE_2D && (texture->bind & PIPE_BIND_RENDER_TARGET) &&
        texture->format != PIPE_FORMAT_Z24X8_UNORM && res->twiddled && !res->compression_header) {
       unsigned gpu_last = base;
-      for (unsigned level = base + 1; level <= last; level++) {
+      unsigned transfer_last = last;
+      /* A transfer descriptor costs more than the final few RGBA8 quads.
+       * Reuse the mapped Morton-order box filter where both axes halve
+       * exactly; keep odd or one-dimensional tails on the existing path.
+       */
+      bool mapped_private = res->bo.map && native_blit_rgba8(format) &&
+         !(texture->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_SHADER_IMAGE)) &&
+         !(texture->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT));
+#ifdef HAVE_POWERVR
+      mapped_private = mapped_private && !res->shared && !res->scanout;
+#endif
+      while (mapped_private && transfer_last > base) {
+         unsigned w = u_minify(texture->width0, transfer_last - 1);
+         unsigned h = u_minify(texture->height0, transfer_last - 1);
+         if (((w | h) & 1) || MAX2(w, h) > 32)
+            break;
+         transfer_last--;
+      }
+      for (unsigned level = base + 1; level <= transfer_last; level++) {
          if (native_mip_layout(texture, level, NULL) & 63)
             break;
          gpu_last = level;
@@ -3521,6 +3539,21 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
          if (gpu_last == last)
             return true;
          base = gpu_last;
+      }
+      if (base == transfer_last && base < last) {
+         struct native_screen *screen = (struct native_screen *)ctx->screen;
+         mtx_lock(&screen->mutex);
+         bool ready = native_finish_draws_locked(screen) && native_materialize_clear(screen, res);
+         if (ready) {
+            for (unsigned level = base + 1; level <= last; level++)
+               native_mipmap_morton_rgba8(res, level, first_layer,
+                                          u_minify(texture->width0, level - 1),
+                                          u_minify(texture->height0, level - 1));
+            native_record_alpha_mips(screen, res, base, last, true);
+            res->pristine_clear = false;
+         }
+         mtx_unlock(&screen->mutex);
+         return ready;
       }
    }
    for (unsigned layer = first_layer; layer <= last_layer; layer++) {
