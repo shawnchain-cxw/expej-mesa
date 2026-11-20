@@ -107,6 +107,7 @@ to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
       return PIPE_FORMAT_R8G8B8A8_UNORM;
 
    case PIPE_FORMAT_A4R4G4B4_UNORM:
+   case PIPE_FORMAT_B4G4R4A4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
       return PIPE_FORMAT_R8G8B8A8_UNORM;
