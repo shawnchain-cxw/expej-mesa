@@ -90,7 +90,43 @@ static pco_func *native_interpolation_func(pco_shader *shader)
    return func;
 }
 
-/* Fuse a direct, perspective-correct 2D varying with an implicit-LOD read. */
+/* A pair of immutable SSA words needs to be packed only once. Restrict
+ * reuse to the same basic block so its first definition dominates the read.
+ */
+static bool reuse_sample_xy(pco_instr **defs, pco_ref *coord,
+                            const pco_instr **previous)
+{
+   if (!pco_ref_is_ssa(*coord) || pco_ref_has_mods_set(*coord))
+      return false;
+
+   const pco_instr *vec = defs[coord->val];
+   if (!vec || vec->op != PCO_OP_VEC || vec->num_srcs != 2 ||
+       !pco_refs_are_equal(*coord, vec->dest[0], true) ||
+       pco_ref_get_bits(*coord) != 32 || pco_ref_get_chans(*coord) != 2 ||
+       pco_instr_mod_is_set(vec, PCO_OP_MOD_EXEC_CND))
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      pco_ref src = vec->src[i];
+      if (!pco_ref_is_ssa(src) || pco_ref_has_mods_set(src) ||
+          pco_ref_get_bits(src) != 32 || pco_ref_get_chans(src) != 1)
+         return false;
+   }
+
+   const pco_instr *first = *previous;
+   if (first && pco_refs_are_equal(first->src[0], vec->src[0], false) &&
+       pco_refs_are_equal(first->src[1], vec->src[1], false)) {
+      if (coord->val == first->dest[0].val)
+         return false;
+      coord->val = first->dest[0].val;
+      return true;
+   }
+
+   *previous = vec;
+   return false;
+}
+
+/* Reuse packed coordinates or fuse direct interpolation into the read. */
 static bool pco_fuse_iterated_sampling(pco_shader *shader)
 {
    pco_func *func = native_interpolation_func(shader);
@@ -98,6 +134,7 @@ static bool pco_fuse_iterated_sampling(pco_shader *shader)
       return false;
 
    pco_instr **defs = rzalloc_array(NULL, pco_instr *, func->next_ssa);
+   const pco_instr *previous_xy = NULL;
    bool progress = false;
    pco_foreach_instr_in_func_safe (sample, func) {
       pco_foreach_instr_dest_ssa (dest, sample)
@@ -119,6 +156,7 @@ static bool pco_fuse_iterated_sampling(pco_shader *shader)
           pco_ref_get_chans(sample->src[2]) != 2)
          continue;
 
+      progress |= reuse_sample_xy(defs, &sample->src[2], &previous_xy);
       unsigned x = 0, y = 1;
       const pco_instr *iter = interpolated_component(defs, sample->src[2], &x);
       if (!iter || interpolated_component(defs, sample->src[2], &y) != iter || y != x + 1 ||
