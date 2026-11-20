@@ -1002,12 +1002,9 @@ static void trim_unread_sample_alpha(pco_instr *instr, bool allow_scheduled)
  * intact. All memory, DRC, derivative, predicate, output and end/repeat/atomic
  * boundaries stop the window, including the next SMP even on a different DRC.
  */
-static bool sample_wait_scalar(pco_instr *instr)
+static bool sample_wait_unary(const pco_instr *instr)
 {
-   if (is_pairable_scalar_alu(instr, 0))
-      return true;
-   if ((instr->op != PCO_OP_MBYP && instr->op != PCO_OP_MOVI32) ||
-       !pco_instr_has_default_exec(instr) || pco_instr_get_rpt(instr) != 1 ||
+   if (!pco_instr_has_default_exec(instr) || pco_instr_get_rpt(instr) != 1 ||
        pco_instr_get_olchk(instr) || pco_instr_get_atom(instr) ||
        pco_instr_get_end(instr) || instr->num_dests != 1 || instr->num_srcs != 1)
       return false;
@@ -1024,6 +1021,27 @@ static bool sample_wait_scalar(pco_instr *instr)
    enum pco_reg_class cls = pco_ref_get_reg_class(src);
    return cls == PCO_REG_CLASS_TEMP || cls == PCO_REG_CLASS_CONST ||
           cls == PCO_REG_CLASS_SHARED || cls == PCO_REG_CLASS_VTXIN;
+}
+
+static bool sample_wait_scalar(pco_instr *instr)
+{
+   return is_pairable_scalar_alu(instr, 0) ||
+          ((instr->op == PCO_OP_MBYP || instr->op == PCO_OP_MOVI32) &&
+           sample_wait_unary(instr));
+}
+
+/* Unary arithmetic has explicit scalar registers and consumes no DRC.
+ * Keep these instructions in order while sinking the original wait. Later
+ * passes that move the arithmetic itself retain their own admissible set.
+ */
+static bool sample_wait_step(pco_instr *instr)
+{
+   switch (instr->op) {
+   case PCO_OP_FRCP: case PCO_OP_FRSQ: case PCO_OP_FLOG: case PCO_OP_FEXP:
+      return sample_wait_unary(instr);
+   default:
+      return sample_wait_scalar(instr);
+   }
 }
 
 static bool independent_of_sample(pco_instr *instr, const pco_instr *sample)
@@ -1100,7 +1118,7 @@ static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired)
       pco_instr *next = pco_next_instr(last);
       /* Bound the search for independent work before the original wait. */
       for (unsigned n = 0; n < 32 && next && next->parent_block == block; ++n) {
-         if (!sample_wait_scalar(next) || !independent_of_sample(next, sample))
+         if (!sample_wait_step(next) || !independent_of_sample(next, sample))
             break;
          last = next;
          next = pco_next_instr(next);
