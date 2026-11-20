@@ -3958,60 +3958,119 @@ static bool mixed_pair_window_step(pco_instr *instr)
    }
 }
 
-/* Complete at most one pair after the adjacent and compare/select passes.
- * Hoisting a direct scalar changes neither FP operations nor existing groups.
- * If its destination is busy, use only unused words in the last allocated
- * TEMP quantum and check the complete physical span of every crossed group.
+/* Hoist one independent scalar into the anchor's instruction group. An
+ * unmodified destination needs only the local physical dependency checks.
+ * Renaming additionally requires a complete, synchronous register census.
  */
-static void pair_across_scalar_window(pco_block *block, bool mixed)
+static void try_pair_across_scalar_window(pco_instr *anchor, bool mixed,
+                                          unsigned allocated)
 {
+   pco_block *block = anchor->parent_block;
    pco_func *func = block->parent_func;
    pco_shader *shader = func->parent_shader;
    unsigned temps = func->temps;
-   if (temps != shader->data.common.temps || !output_sat_fp_allowed(shader))
+   if (!is_pairable_scalar_alu(anchor, mixed ? 0 : 1) ||
+       !output_sat_default_mods(anchor, true, false))
       return;
-   unsigned allocated = MIN2(ALIGN_POT(temps, ROGUE_USRM_GRANULARITY_IN_REGISTERS),
-                             rogue_get_temps(shader->ctx->dev_info));
-
-   pco_foreach_instr_in_block (anchor, block) {
-      if (!is_pairable_scalar_alu(anchor, mixed ? 0 : 1))
+   pco_instr *later = pco_next_instr(anchor);
+   for (unsigned gap = 0; later && gap <= 8;
+        ++gap, later = pco_next_instr(later)) {
+      if (later->parent_block != block ||
+          !(mixed ? mixed_pair_window_step(later) : scalar_pair_window_step(later)))
+         break;
+      bool indirect = false;
+      pco_foreach_instr_src (src, later)
+         indirect |= pco_ref_is_idx_reg(*src);
+      pco_foreach_instr_dest (dest, later)
+         indirect |= pco_ref_is_idx_reg(*dest);
+      if (indirect)
+         break;
+      if (!gap || ((later->op != anchor->op) != mixed))
          continue;
-      pco_instr *later = pco_next_instr(anchor);
-      for (unsigned gap = 0; later && gap <= 8;
-           ++gap, later = pco_next_instr(later)) {
-         if (later->parent_block != block ||
-             !(mixed ? mixed_pair_window_step(later) : scalar_pair_window_step(later)))
-            break;
-         if (!gap || ((later->op != anchor->op) != mixed))
-            continue;
 
-         pco_ref dest = later->dest[0];
-         pco_instr projected = *later;
-         projected.dest = &dest;
-         for (unsigned slot = temps; ; ++slot) {
-            if (slot != temps)
-               dest.val = slot - 1;
-            bool later_first = can_pair_any_scalar_alu(&projected, anchor);
-            bool legal = later_first || (mixed && can_pair_mixed_scalar_alu(anchor, &projected));
-            for (pco_instr *cross = pco_next_instr(anchor); legal && cross != later;
-                 cross = pco_next_instr(cross))
-               legal = ready_issue_commutes(&projected, cross);
+      pco_ref dest = later->dest[0];
+      pco_instr projected = *later;
+      projected.dest = &dest;
+      for (unsigned slot = temps; ; ++slot) {
+         if (slot != temps)
+            dest.val = slot - 1;
+         bool later_first = can_pair_any_scalar_alu(&projected, anchor);
+         bool legal = later_first || (mixed && can_pair_mixed_scalar_alu(anchor, &projected));
+         for (pco_instr *cross = pco_next_instr(anchor); legal && cross != later;
+              cross = pco_next_instr(cross))
+            legal = ready_issue_commutes(&projected, cross);
 
-            if (legal && (slot == temps || can_reuse_scalar_temp(later, dest, true))) {
-               if (slot != temps) {
-                  reuse_scalar_temp(later, dest);
-                  func->temps = shader->data.common.temps = slot;
-               }
-               list_del(&later->link);
-               list_add(&later->link, anchor->link.prev);
-               pair_scalar_alu(later_first ? later : anchor,
-                               later_first ? anchor : later);
-               return;
+         if (legal && (slot == temps || can_reuse_scalar_temp(later, dest, true))) {
+            if (slot != temps) {
+               reuse_scalar_temp(later, dest);
+               func->temps = shader->data.common.temps = slot;
             }
-            if (slot >= allocated)
-               break;
+            list_del(&later->link);
+            list_add(&later->link, anchor->link.prev);
+            pair_scalar_alu(later_first ? later : anchor,
+                            later_first ? anchor : later);
+            return;
          }
+         if (slot >= allocated)
+            break;
       }
+   }
+}
+
+/* These compound operations are constructed by the preceding arithmetic
+ * passes. They have no async requests and do not alter the pending counters.
+ */
+static bool scalar_window_prefix_step(pco_instr *instr, unsigned *pending)
+{
+   switch (instr->op) {
+   case PCO_OP_ITRSMP:
+      if (!has_known_reuse_spans(instr) || !pco_instr_has_default_exec(instr) ||
+          instr->src[0].val >= _PCO_DRC_COUNT)
+         return false;
+      /* has_known_reuse_spans requires the synchronous SCHED_WDF form. */
+      *pending &= ~(1U << instr->src[0].val);
+      return true;
+   case PCO_OP_MOVI32:
+   case PCO_OP_FADD_MINMAX_LEFT: case PCO_OP_FADD_MINMAX_RIGHT:
+   case PCO_OP_FMUL_MINMAX_LEFT: case PCO_OP_FMUL_MINMAX_RIGHT:
+   case PCO_OP_FMAD_MINMAX_LEFT: case PCO_OP_FMAD_MINMAX_RIGHT:
+   case PCO_OP_FADD_MINMAX_LEFT_KEEP: case PCO_OP_FADD_MINMAX_RIGHT_KEEP:
+   case PCO_OP_FMUL_MINMAX_LEFT_KEEP: case PCO_OP_FMUL_MINMAX_RIGHT_KEEP:
+   case PCO_OP_FMAD_MINMAX_LEFT_KEEP: case PCO_OP_FMAD_MINMAX_RIGHT_KEEP:
+      return true;
+   default:
+      return alu_minmax_prefix_step(instr, pending);
+   }
+}
+
+static void pair_across_scalar_window(pco_block *block, bool mixed,
+                                      bool can_rename)
+{
+   pco_func *func = block->parent_func;
+   pco_shader *shader = func->parent_shader;
+   if (func->type != PCO_FUNC_TYPE_ENTRYPOINT || func->num_params ||
+       !list_is_singular(&func->body) || !list_is_singular(&shader->funcs) ||
+       !shader->nir || shader->nir->info.float_controls_execution_mode ||
+       shader->data.common.spilled_temps || func->temps != shader->data.common.temps)
+      return;
+
+   /* Direct pairs use the same phase encoding as adjacent independent ALU.
+    * They do not fuse, reassociate, change an input modifier or rename an
+    * output. Independent precise expressions keep each rounding point.
+    */
+   can_rename &= output_sat_fp_allowed(shader);
+   unsigned allocated = can_rename ?
+      MIN2(ALIGN_POT(func->temps, ROGUE_USRM_GRANULARITY_IN_REGISTERS),
+           rogue_get_temps(shader->ctx->dev_info)) : func->temps;
+   unsigned pending = 0;
+   pco_foreach_instr_in_block_safe (anchor, block) {
+      if (!can_rename && !scalar_window_prefix_step(anchor, &pending))
+         break;
+      /* A partner is always separated from anchor by at least one
+       * instruction, so the iterator's saved successor survives the pair.
+       */
+      if (!pending)
+         try_pair_across_scalar_window(anchor, mixed, allocated);
    }
 }
 
@@ -10611,10 +10670,11 @@ bool pco_group_instrs(pco_shader *shader)
 
          pack_alu_zero_selects(block);
          pack_alu_minmax(block);
-         if (scalar_pair_block) {
-            pair_across_scalar_window(block, false);
-            fold_dual_alu_compare(block);
-            pair_across_scalar_window(block, true);
+         if (dual_alu && shader->stage == MESA_SHADER_FRAGMENT && !shader->is_internal) {
+            pair_across_scalar_window(block, false, scalar_pair_block);
+            if (scalar_pair_block)
+               fold_dual_alu_compare(block);
+            pair_across_scalar_window(block, true, scalar_pair_block);
          }
          predicate_masked_sfu(block);
          if (shader->stage == MESA_SHADER_FRAGMENT && !shader->is_internal)
