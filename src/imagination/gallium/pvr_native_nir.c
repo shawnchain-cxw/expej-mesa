@@ -2072,8 +2072,19 @@ static void native_lower_depth_clamp(nir_shader *frag)
    nir_shader_intrinsics_pass(frag, clamp_fragment_depth_store, nir_metadata_control_flow, NULL);
 }
 
+struct native_varying_cache_entry {
+   unsigned evaluation;
+   uint32_t word;
+};
+
+struct native_varying_state {
+   struct pvr_native_varying_constants *constants;
+   struct native_varying_cache_entry (*cache)[4];
+   unsigned defs, evaluation;
+};
+
 struct native_varying_evaluation {
-   const struct pvr_native_varying_constants *constants;
+   struct native_varying_state *state;
    unsigned remaining;
    unsigned float_controls;
    BITSET_DECLARE(used, PVR_NATIVE_VERTEX_CONSTANT_DWORDS);
@@ -2085,7 +2096,18 @@ static bool native_varying_value(nir_scalar scalar, struct native_varying_evalua
                                  unsigned depth, nir_const_value *result)
 {
    scalar = nir_scalar_chase_movs(scalar);
-   if (scalar.def->bit_size != 32 || depth >= 32 || !eval->remaining)
+   if (scalar.def->bit_size != 32 || depth >= 32)
+      return false;
+   struct native_varying_state *state = eval->state;
+   struct native_varying_cache_entry *entry = NULL;
+   if (scalar.def->index < state->defs && scalar.comp < 4) {
+      entry = &state->cache[scalar.def->index][scalar.comp];
+      if (entry->evaluation == state->evaluation) {
+         result->u32 = entry->word;
+         return true;
+      }
+   }
+   if (!eval->remaining)
       return false;
    --eval->remaining;
    if (nir_scalar_is_const(scalar)) {
@@ -2093,11 +2115,11 @@ static bool native_varying_value(nir_scalar scalar, struct native_varying_evalua
    } else if (nir_scalar_is_intrinsic(scalar) &&
               nir_scalar_intrinsic_op(scalar) == nir_intrinsic_load_preamble) {
       unsigned base = nir_intrinsic_base(nir_def_as_intrinsic(scalar.def));
-      if (base >= eval->constants->count || scalar.comp >= eval->constants->count - base)
+      if (base >= state->constants->count || scalar.comp >= state->constants->count - base)
          return false;
       unsigned word = base + scalar.comp;
       BITSET_SET(eval->used, word);
-      result->u32 = eval->constants->words[word];
+      result->u32 = state->constants->words[word];
    } else if (nir_scalar_is_alu(scalar)) {
       nir_alu_instr *alu = nir_scalar_as_alu(scalar);
       if (alu->fp_math_ctrl || (alu->op != nir_op_fadd && alu->op != nir_op_fmul &&
@@ -2116,7 +2138,13 @@ static bool native_varying_value(nir_scalar scalar, struct native_varying_evalua
    } else {
       return false;
    }
-   return isnormal(result->f32) || result->f32 == 0.0f;
+   if (!isnormal(result->f32) && result->f32 != 0.0f)
+      return false;
+   if (entry) {
+      entry->evaluation = state->evaluation;
+      entry->word = result->u32;
+   }
+   return true;
 }
 
 static bool native_specialize_varying_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -2134,19 +2162,22 @@ static bool native_specialize_varying_store(nir_builder *b, nir_intrinsic_instr 
    nir_def *src = intr->src[1].ssa;
    if (src->bit_size != 32 || src->num_components > 4)
       return false;
-   struct pvr_native_varying_constants *constants = data;
+   struct native_varying_state *state = data;
    nir_def *components[4] = {0};
    unsigned replaced = 0;
    b->cursor = nir_before_instr(&intr->instr);
    u_foreach_bit(c, nir_intrinsic_write_mask(intr)) {
+      /* A lane owns its dependency mask. Every cached hit has already
+       * recorded the uniform words it read during this evaluation. */
+      state->evaluation++;
       struct native_varying_evaluation eval = {
-         .constants = constants, .remaining = 256,
+         .state = state, .remaining = 256,
          .float_controls = b->shader->info.float_controls_execution_mode,
       };
       nir_const_value value;
       if (native_varying_value(nir_get_scalar(src, c), &eval, 0, &value) && !BITSET_IS_EMPTY(eval.used)) {
          components[c] = nir_build_imm(b, 1, 32, &value);
-         BITSET_OR(constants->used, constants->used, eval.used);
+         BITSET_OR(state->constants->used, state->constants->used, eval.used);
          replaced++;
       }
    }
@@ -2430,9 +2461,17 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    }
    if (geom)
       pco_link_nir(ctx, vert, geom, &v, &g);
-   if (!geom && !vert->info.has_transform_feedback_varyings && specialization && specialization->varyings)
-      nir_shader_intrinsics_pass(vert, native_specialize_varying_store, nir_metadata_control_flow,
-                                 specialization->varyings);
+   if (!geom && !vert->info.has_transform_feedback_varyings && specialization && specialization->varyings) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(vert);
+      nir_index_ssa_defs(impl);
+      struct native_varying_state state = { .constants = specialization->varyings };
+      if (impl->ssa_alloc <= 32768) {
+         state.cache = rzalloc_size(scratch, impl->ssa_alloc * sizeof(*state.cache));
+         if (state.cache)
+            state.defs = impl->ssa_alloc;
+      }
+      nir_function_intrinsics_pass(impl, native_specialize_varying_store, nir_metadata_control_flow, &state);
+   }
    pco_link_nir(ctx, raster, frag, output, &f);
    const uint64_t legacy = VARYING_BITS_COLOR | VARYING_BIT_FOGC | VARYING_BITS_TEX_ANY;
    nir_shader_gather_info(raster, nir_shader_get_entrypoint(raster));
