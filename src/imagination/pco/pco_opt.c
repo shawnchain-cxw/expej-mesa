@@ -1008,6 +1008,12 @@ static bool compare_zero_motion_instr(pco_instr *instr)
    unsigned sources;
    switch (instr->op) {
    case PCO_OP_BCSEL: sources = 3; break;
+   case PCO_OP_SCMP:
+      if (!instr->parent_func->parent_shader->data.common.native_texture_fetch)
+         return false;
+      sources = 2;
+      allowed = UINT64_C(1) << PCO_OP_MOD_TST_OP_MAIN;
+      break;
    case PCO_OP_FADD:
    case PCO_OP_FMUL:
       sources = 2;
@@ -1063,6 +1069,39 @@ static bool compare_zero_preserve_alu_select(pco_instr *select, pco_ref other)
           previous->op == PCO_OP_FMAD;
 }
 
+/* Test the original comparison mask and exchange the two values. XNOR with
+ * zero complements all bits. This is logical negation only for full masks
+ * (BCMP yields exactly zero or all ones). Keep the comparison and its
+ * unordered FP behavior intact. Only the unused bitwise operation goes away.
+ */
+static bool bypass_complemented_compare(pco_instr *select, struct compare_zero_info *info)
+{
+   pco_ref inverted = select->src[0];
+   if (!pco_ref_is_ssa(inverted) || !compare_zero_value(inverted, false) || info[inverted.val].uses != 1)
+      return false;
+   pco_instr *invert = info[inverted.val].def;
+   if (!invert || invert->op != PCO_OP_LOGICAL || !compare_zero_motion_instr(invert) ||
+       pco_instr_get_logiop(invert) != PCO_LOGIOP_XNOR)
+      return false;
+
+   pco_ref mask = invert->src[1];
+   if (pco_refs_are_equal(mask, pco_zero, true))
+      mask = invert->src[3];
+   else if (!pco_refs_are_equal(invert->src[3], pco_zero, true))
+      return false;
+   if (!pco_ref_is_ssa(mask) || !compare_zero_value(mask, false) ||
+       !info[mask.val].def || !compare_zero_bcmp(info[mask.val].def))
+      return false;
+
+   select->src[0] = mask;
+   SWAP(select->src[1], select->src[2]);
+   /* The single use in invert moves to select, preserving the mask's census. */
+   info[inverted.val].def = NULL;
+   info[inverted.val].uses = 0;
+   pco_instr_delete(invert);
+   return true;
+}
+
 static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and)
 {
    pco_func *func = block->parent_func;
@@ -1112,6 +1151,8 @@ static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and
       pco_ref mask = pco_ref_null(), other = pco_ref_null();
       bool zero_true = false;
       if (user->op == PCO_OP_BCSEL) {
+         if (shader->data.common.native_texture_fetch)
+            progress |= bypass_complemented_compare(user, info);
          bool a = pco_refs_are_equal(user->src[1], pco_zero, true);
          bool b = pco_refs_are_equal(user->src[2], pco_zero, true);
          if (a == b)
