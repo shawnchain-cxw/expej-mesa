@@ -19,6 +19,7 @@
 
 #include "nir/nir_builder.h"
 #include "nir/nir_lower_blend.h"
+#include "nir/nir_schedule.h"
 #include "nir/nir_xfb_info.h"
 #include "pco.h"
 #include "pco_internal.h"
@@ -2070,6 +2071,50 @@ static bool preserve_uniform_coordinate_scale(UNUSED nir_builder *b,
    return false;
 }
 
+/* Try a pressure-aware order for long straight-line fragment expressions.
+ * Limit this to a single color store with read-only inputs. Backend operations
+ * with hidden state or side effects need their own scheduler dependencies.
+ */
+static bool can_schedule_fragment_expression(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!exec_list_is_singular(&impl->body))
+      return false;
+
+   unsigned arithmetic = 0, outputs = 0;
+   nir_foreach_instr(instr, nir_start_block(impl)) {
+      switch (instr->type) {
+      case nir_instr_type_alu:
+         ++arithmetic;
+         continue;
+      case nir_instr_type_undef:
+      case nir_instr_type_load_const:
+         continue;
+      case nir_instr_type_intrinsic:
+         break;
+      default:
+         return false;
+      }
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_store_output:
+         ++outputs;
+         break;
+      case nir_intrinsic_decl_reg:
+      case nir_intrinsic_load_reg:
+      case nir_intrinsic_store_reg:
+      case nir_intrinsic_load_barycentric_pixel:
+      case nir_intrinsic_load_interpolated_input:
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_pack_pco:
+      case nir_intrinsic_smp_pco:
+         break;
+      default:
+         return false;
+      }
+   }
+   return arithmetic >= 48 && outputs == 1;
+}
+
 /**
  * \brief Runs post-processing passes on a NIR shader.
  *
@@ -2141,6 +2186,12 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_dce);
 
    NIR_PASS(_, nir, nir_trivialize_registers);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
+       data->common.native_texture_fetch && can_schedule_fragment_expression(nir)) {
+      const nir_schedule_options schedule = { .threshold = 16 };
+      NIR_PASS(_, nir, nir_schedule, &schedule);
+   }
 
    if (!nir->info.internal || (nir->info.stage == MESA_SHADER_COMPUTE && nir->scratch_size)) {
       nir_shader_instructions_pass(nir,
