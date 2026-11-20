@@ -59,6 +59,12 @@ lower_b2b = [
 
 lower_algebraic.extend(lower_b2b)
 
+# Strict FP32 min/max classifies NaNs by their magnitude bits. If NIR
+# proves the source is numeric the test is false, including for infinities.
+lower_algebraic.extend([
+   (('ult', 0x7f800000, ('iand', 'a@32(is_a_number)', 0x7fffffff)), False),
+])
+
 # Keep a physical address increment as one unsigned two-register add.
 addr_lo = 'lo@32'
 addr_hi = 'hi@32'
