@@ -821,8 +821,12 @@ static bool ordinary_tagged_sample(pco_instr *instr)
  * This preflight happens before any list mutation. In particular, a matching
  * SMP/WDF pair must not conceal an older outstanding operation on either DRC.
  */
-static pco_block *checked_sample_wait_block(pco_shader *shader, bool alpha_proof)
+enum sample_block_check { CHECK_WAITS, CHECK_ALPHA, CHECK_LOCAL_WAITS };
+
+static pco_block *checked_sample_wait_block(pco_shader *shader, enum sample_block_check check)
 {
+   const bool alpha_proof = check == CHECK_ALPHA;
+   const bool local = check == CHECK_LOCAL_WAITS;
    const bool vertex = shader->stage == MESA_SHADER_VERTEX && !alpha_proof &&
                        shader->data.common.native_texture_fetch;
    if (shader->is_internal || (!vertex && shader->stage != MESA_SHADER_FRAGMENT) ||
@@ -843,7 +847,17 @@ static pco_block *checked_sample_wait_block(pco_shader *shader, bool alpha_proof
       return NULL;
 
    pco_foreach_instr_in_block (instr, block) {
-      if (vertex && instr->op != PCO_OP_SMP && instr->op != PCO_OP_WDF) {
+      if (local && (instr->op == PCO_OP_DITR || instr->op == PCO_OP_DITRP ||
+                    instr->op == PCO_OP_ITRSMP)) {
+         /* A self-waiting iterator is a boundary even if it interpolates
+          * more channels than the scalar register-span model represents.
+          */
+         if (pending || !pco_instr_has_default_exec(instr) ||
+             pco_instr_get_sched(instr) != PCO_SCHED_WDF)
+            return NULL;
+         continue;
+      }
+      if ((vertex || local) && instr->op != PCO_OP_SMP && instr->op != PCO_OP_WDF) {
          /* Other instructions are boundaries unless sample_wait_scalar()
           * proves them safe. No implicit or outstanding DRC may cross one. */
          if (pending || pco_op_info[instr->op].has_target_cf_node)
@@ -925,11 +939,6 @@ static pco_block *checked_sample_wait_block(pco_shader *shader, bool alpha_proof
    return pending || (alpha_proof && !tagged) ? NULL : block;
 }
 
-static pco_block *sample_wait_block(pco_shader *shader)
-{
-   return checked_sample_wait_block(shader, false);
-}
-
 /* The preflight establishes straight-line default execution, explicit
  * full-word TEMP spans and immediate matching waits. Inspect the live physical
  * version of the fourth word, not every later occurrence of its register
@@ -964,7 +973,7 @@ static void retain_unread_sample_alpha(pco_block *block)
 
 static pco_block *mark_unread_sample_alpha(pco_shader *shader)
 {
-   pco_block *block = checked_sample_wait_block(shader, true);
+   pco_block *block = checked_sample_wait_block(shader, CHECK_ALPHA);
    if (block)
       retain_unread_sample_alpha(block);
    return block;
@@ -1061,7 +1070,11 @@ static bool independent_sample_pair(const pco_instr *first, const pco_instr *sec
 static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired)
 {
    *paired = false;
-   pco_block *block = sample_wait_block(shader);
+   pco_block *block = checked_sample_wait_block(shader, CHECK_WAITS);
+   bool local = !block && shader->stage == MESA_SHADER_FRAGMENT &&
+                shader->data.common.native_texture_fetch;
+   if (local)
+      block = checked_sample_wait_block(shader, CHECK_LOCAL_WAITS);
    if (!block)
       return NULL;
 
@@ -1083,7 +1096,7 @@ static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired)
          last = next;
          next = pco_next_instr(next);
       }
-      if (next && next->parent_block == block && next->op == PCO_OP_SMP &&
+      if (!local && next && next->parent_block == block && next->op == PCO_OP_SMP &&
           independent_sample_pair(sample, next)) {
          pco_instr *second_wait = pco_next_instr(next);
          assert(second_wait && second_wait->op == PCO_OP_WDF);
@@ -1114,8 +1127,8 @@ static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired)
       sample = pco_next_instr(sample);
    }
 
-   /* The later packing and SCHEDSWAP passes use fragment-specific state. */
-   return shader->stage == MESA_SHADER_VERTEX ? NULL : block;
+   /* Later packing and SCHEDSWAP require the whole fragment span proof. */
+   return local || shader->stage == MESA_SHADER_VERTEX ? NULL : block;
 }
 
 static bool can_pair_scalar_alu(pco_instr *first, pco_instr *second)
