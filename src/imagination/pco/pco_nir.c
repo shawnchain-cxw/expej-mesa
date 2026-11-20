@@ -734,6 +734,23 @@ lower_float_minmax(nir_builder *b, nir_instr *instr, void *data)
    nir_alu_instr *alu = nir_instr_as_alu(instr);
    nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
    nir_def *c = nir_ssa_for_alu_src(b, alu, 1);
+   if (alu->def.num_components == 1 &&
+       !nir_is_denorm_flush_to_zero(b->shader->info.float_controls_execution_mode, 32)) {
+      for (unsigned i = 0; i < 2; i++) {
+         if (!nir_src_is_const(alu->src[i].src) ||
+             (nir_alu_src_as_uint(alu->src[i]) & 0x7fffffff))
+            continue;
+         nir_def *zero = i ? c : a;
+         nir_def *x = i ? a : c;
+         /* Unsigned FP32 encodings from +0 through +inf are contiguous.
+          * Signed integer order starts at -0 and reaches -inf before any
+          * negative NaN. Select x in the desired interval, or the literal
+          * zero otherwise, including its sign for unordered comparisons. */
+         nir_def *in_range = alu->op == nir_op_fmax ?
+            nir_ult_imm(b, x, 0x7f800001) : nir_ilt_imm(b, x, -0x007fffff);
+         return nir_bcsel(b, in_range, x, zero);
+      }
+   }
    nir_def *abs_a = nir_iand_imm(b, a, 0x7fffffff);
    nir_def *abs_c = nir_iand_imm(b, c, 0x7fffffff);
    nir_def *result = &alu->def;
