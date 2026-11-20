@@ -11,6 +11,15 @@
 struct pipe_blend_state;
 struct pipe_poly_stipple;
 
+struct pvr_native_vertex_constants {
+   uint32_t mask;
+   uint8_t components[PVR_NATIVE_VERTEX_STREAMS];
+   uint32_t value[PVR_NATIVE_VERTEX_STREAMS][4];
+};
+
+nir_shader *pvr_native_inline_vertex_inputs(const nir_shader *vertex,
+                                           const struct pvr_native_vertex_constants *constants);
+
 struct pvr_native_constant_stage {
    uint32_t words[PVR_NATIVE_VERTEX_CONSTANT_DWORDS];
    bool known[PVR_NATIVE_VERTEX_CONSTANT_DWORDS];
@@ -18,6 +27,7 @@ struct pvr_native_constant_stage {
 
 struct pvr_native_specialization {
    struct pvr_native_constant_stage vertex, fragment;
+   const struct pvr_native_vertex_constants *mesh_inputs;
 };
 
 pco_shader *pvr_native_compile_color_load(pco_ctx *ctx, enum pipe_format format, bool volume);

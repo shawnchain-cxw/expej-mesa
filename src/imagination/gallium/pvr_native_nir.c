@@ -825,6 +825,77 @@ static bool native_direct_color_blend(nir_shader *fragment, const nir_lower_blen
    return true;
 }
 
+static bool native_inline_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct pvr_native_vertex_constants *constants = data;
+   if (intr->intrinsic != nir_intrinsic_load_deref || intr->def.bit_size != 32 ||
+       intr->def.num_components > 4)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (deref->deref_type != nir_deref_type_var || !nir_deref_mode_is(deref, nir_var_shader_in))
+      return false;
+   const nir_variable *var = deref->var;
+   unsigned index = var->data.location - VERT_ATTRIB_GENERIC0;
+   if (index >= PVR_NATIVE_VERTEX_STREAMS || !(constants->mask & BITFIELD_BIT(index)) ||
+       var->data.location_frac || !glsl_type_is_vector_or_scalar(var->type) ||
+       glsl_get_base_type(var->type) != GLSL_TYPE_FLOAT)
+      return false;
+   if (constants->components[index] != 0xf)
+      return false;
+   const unsigned count = intr->def.num_components;
+   nir_const_value words[4];
+   for (unsigned i = 0; i < count; i++)
+      words[i].u32 = constants->value[index][i];
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_build_imm(b, count, 32, words));
+   return true;
+}
+
+/* Changing a single component early can regroup surrounding floating-point
+ * operations. Substitute the physical fetch after NIR has chosen its FMAs. */
+static bool native_replace_fixed_fetch(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct pvr_native_vertex_constants *constants = data;
+   if (intr->intrinsic != nir_intrinsic_load_input || intr->def.bit_size != 32 ||
+       !nir_src_is_const(intr->src[0]) || nir_src_as_uint(intr->src[0]) != 0)
+      return false;
+   unsigned index = nir_intrinsic_io_semantics(intr).location - VERT_ATTRIB_GENERIC0;
+   unsigned count = intr->def.num_components, first = nir_intrinsic_component(intr);
+   if (index >= PVR_NATIVE_VERTEX_STREAMS || first + count > 4 ||
+       !(constants->mask & BITFIELD_BIT(index)) || constants->components[index] == 0xf)
+      return false;
+   unsigned fixed = (constants->components[index] >> first) & BITFIELD_MASK(count);
+   if (!fixed)
+      return false;
+   if (fixed == BITFIELD_MASK(count)) {
+      nir_const_value words[4];
+      for (unsigned i = 0; i < count; i++)
+         words[i].u32 = constants->value[index][first + i];
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def, nir_build_imm(b, count, 32, words));
+   } else {
+      /* Keep the original load for the components that depend on the vertex.
+       * Its new channel reads precede the replacement vector. */
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *channels[4];
+      for (unsigned i = 0; i < count; i++)
+         channels[i] = fixed & BITFIELD_BIT(i) ? nir_imm_int(b, constants->value[index][first + i])
+                                               : nir_channel(b, &intr->def, i);
+      nir_def_rewrite_uses_after(&intr->def, nir_vec(b, channels, count));
+   }
+   return true;
+}
+
+nir_shader *pvr_native_inline_vertex_inputs(const nir_shader *vertex,
+                                           const struct pvr_native_vertex_constants *constants)
+{
+   nir_shader *clone = nir_shader_clone(NULL, vertex);
+   if (clone)
+      nir_shader_intrinsics_pass(clone, native_inline_vertex_input,
+                                 nir_metadata_control_flow, (void *)constants);
+   return clone;
+}
+
 static bool lower_unwritten_legacy_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_deref)
@@ -2480,6 +2551,12 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       nir_opt_dce(frag);
    }
    pco_postprocess_nir(ctx, vert, &v);
+   if (specialization && specialization->mesh_inputs &&
+       nir_shader_intrinsics_pass(vert, native_replace_fixed_fetch, nir_metadata_control_flow,
+                                  (void *)specialization->mesh_inputs)) {
+      nir_opt_copy_prop(vert);
+      nir_opt_dce(vert);
+   }
    nir_shader *alternative = NULL;
    pco_postprocess_nir_with_alternative(ctx, frag, &f,
                                         specialization && usage.fragment ? &alternative : NULL);

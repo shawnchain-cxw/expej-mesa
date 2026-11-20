@@ -249,6 +249,8 @@ struct native_render {
 
 struct native_vertex_cache {
    struct pvr_native_bo bo;
+   uint64_t invariant_words;
+   uint32_t first_vertex[PVR_NATIVE_VERTEX_INPUT_DWORDS];
    struct pvr_native_vertex_stream streams[PVR_NATIVE_VERTEX_STREAMS];
    struct pvr_native_vertex_stream output[4];
    uint64_t revisions[PVR_NATIVE_VERTEX_STREAMS];
@@ -486,7 +488,9 @@ struct native_shader_variant {
    bool halfz, points, flip_point_coord, stippled, normalized_samples, geometry_query, ordered_xfb, layered, depth_clamp;
    float fixed_point_size;
    struct pvr_native_filter_draw_key filter;
-   struct native_shader_pair compiled, specialized, refined;
+   struct native_shader_pair compiled, specialized, refined, mesh_pair;
+   const struct native_shader_pair *mesh_parent;
+   struct pvr_native_vertex_constants mesh_inputs;
    struct pvr_native_specialization specialization;
    BITSET_DECLARE(refined_fragment_words, PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS);
    unsigned uniform_observations, specialization_attempts;
@@ -4359,6 +4363,8 @@ static void native_discard_shader_variants(struct native_context *ctx, const voi
       if (!state || state == variant->vs || state == variant->gs || state == variant->fs ||
           state == variant->elements || state == variant->blend) {
          native_free_shader_pair(&variant->compiled);
+         native_free_shader_pair(&variant->mesh_pair);
+         variant->mesh_parent = NULL;
          native_free_shader_pair(&variant->specialized);
          native_free_shader_pair(&variant->refined);
          free(variant);
@@ -5369,6 +5375,9 @@ static size_t native_vertex_storage_layout(struct native_vertex_cache *cache,
             constant |= BITFIELD64_BIT(w);
       }
    }
+   cache->invariant_words = constant;
+   if (constant)
+      memcpy(cache->first_vertex, packed, words * sizeof(uint32_t));
    size_t size = 0;
    cache->output_count = 0;
    if (constant && util_bitcount64(constant) * 2 >= words) {
@@ -5440,6 +5449,7 @@ static bool native_upload_packed_vertices(struct native_screen *screen, unsigned
    uint32_t *indices = (uint32_t *)(packed + size);
    unsigned unique = native_index_repeated_vertices(packed, vertices, stride, indices);
    cache->split = (struct pvr_native_index_split){0};
+   cache->invariant_words = 0;
    if (count == 1 && unique == vertices) {
       cache->output_count = 0;
       cache->index_size = 0;
@@ -5514,6 +5524,47 @@ static bool native_stable_buffer(const struct native_resource *res)
    return (res->base.usage == PIPE_USAGE_IMMUTABLE || res->base.usage == PIPE_USAGE_DEFAULT) &&
           !(res->base.flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
           !(res->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) && !res->write_maps;
+}
+
+static void native_vertex_constants(const struct native_vertex_cache *cache,
+                                    const struct native_vertex_elements *ve,
+                                    unsigned vertices, unsigned count,
+                                    const struct pvr_native_vertex_stream *streams,
+                                    const struct native_resource *const *owners,
+                                    struct pvr_native_vertex_constants *out)
+{
+   if (!cache->packed || !cache->invariant_words || vertices != cache->vertices ||
+       count != cache->count)
+      return;
+   for (unsigned i = 0; i < count; i++) {
+      if (!native_stable_buffer(owners[i]) || owners[i]->revision != cache->revisions[i] ||
+          streams[i].address != cache->streams[i].address ||
+          streams[i].stride != cache->streams[i].stride || streams[i].dwords != cache->streams[i].dwords)
+         return;
+#ifdef HAVE_POWERVR
+      if (owners[i]->shared || owners[i]->scanout)
+         return;
+#endif
+   }
+   unsigned word = 0;
+   for (unsigned i = 0; i < ve->count; i++) {
+      unsigned n = ve->attrs[i].dwords;
+      enum pipe_format fmt = ve->formats[VERT_ATTRIB_GENERIC0 + i];
+      unsigned fixed = (cache->invariant_words >> word) & BITFIELD_MASK(n);
+      if (fixed &&
+          (fmt == PIPE_FORMAT_R32_FLOAT || fmt == PIPE_FORMAT_R32G32_FLOAT ||
+           fmt == PIPE_FORMAT_R32G32B32_FLOAT || fmt == PIPE_FORMAT_R32G32B32A32_FLOAT)) {
+         out->mask |= BITFIELD_BIT(i);
+         /* Float vertex fetch supplies missing channels as (0,0,0,1). */
+         out->components[i] = fixed | (0xf & ~BITFIELD_MASK(n));
+         for (unsigned c = 0; c < n; c++)
+            if (fixed & BITFIELD_BIT(c))
+               out->value[i][c] = cache->first_vertex[word + c];
+         if (n < 4)
+            out->value[i][3] = fui(1.0f);
+      }
+      word += n;
+   }
 }
 
 static unsigned native_pack_vertex_streams(struct native_screen *screen, unsigned vertices,
@@ -5734,6 +5785,8 @@ static struct native_shader_variant *native_shader_variant(struct native_context
    if (index == ARRAY_SIZE(ctx->variants)) {
       variant = ctx->variants[--index];
       native_free_shader_pair(&variant->compiled);
+      native_free_shader_pair(&variant->mesh_pair);
+      variant->mesh_parent = NULL;
       native_free_shader_pair(&variant->specialized);
       native_free_shader_pair(&variant->refined);
    } else if (!variant) {
@@ -5966,6 +6019,8 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
          pair = &variant->refined;
       } else {
          native_free_shader_pair(&variant->refined);
+         native_free_shader_pair(&variant->mesh_pair);
+         variant->mesh_parent = NULL;
          native_free_shader_pair(&variant->specialized);
          variant->fragment_refinement_draws = 0;
          /* Keep surviving values for the bounded retry. */
@@ -5995,6 +6050,59 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
       return pair;
    native_free_shader_pair(pair);
    return variant->specialized.vs ? &variant->specialized : &variant->compiled;
+}
+
+/* Keep uniform observation on the canonical variant. A fixed-input pair
+ * may only replace the exact uniform specialization selected for this draw.
+ * Cache one proven mesh key and leave other meshes on the ordinary path.
+ */
+static struct native_shader_pair *
+native_select_mesh_pair(struct native_screen *screen, struct native_context *ctx,
+                        struct native_shader_pair *parent,
+                        const struct pvr_native_color_layout *color,
+                        const struct pvr_native_vertex_constants *inputs)
+{
+   struct native_shader_variant *variant = ctx->variants[0];
+   if (!inputs->mask || (parent != &variant->specialized && parent != &variant->refined))
+      return parent;
+   if (variant->mesh_parent == parent) {
+      if (variant->mesh_pair.vs && !memcmp(inputs, &variant->mesh_inputs, sizeof(*inputs)))
+         return &variant->mesh_pair;
+      return parent;
+   }
+   if (variant->mesh_parent == &variant->refined)
+      return parent;
+
+   native_free_shader_pair(&variant->mesh_pair);
+   variant->mesh_parent = parent;
+   variant->mesh_inputs = *inputs;
+   nir_shader *vertex = pvr_native_inline_vertex_inputs(ctx->vs, inputs);
+   if (!vertex)
+      return parent;
+   unsigned vd = variant->vertex_dwords, fd = variant->fragment_dwords;
+   unsigned inline_vd = vd <= PVR_NATIVE_VERTEX_CONSTANT_DWORDS ? vd : 0;
+   unsigned inline_fd = fd <= PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS ? fd : 0;
+   struct pvr_native_specialization spec = variant->specialization;
+   spec.mesh_inputs = inputs;
+   if (parent == &variant->refined) {
+      unsigned i;
+      BITSET_FOREACH_SET(i, variant->refined_fragment_words, inline_fd)
+         spec.fragment.known[i] = true;
+   }
+   struct native_shader_pair *pair = &variant->mesh_pair;
+   bool ok = pvr_native_compile_pair(screen->compiler, vertex, ctx->fs, ctx->elements->formats,
+                                     vd, fd, ctx->blend, color, variant->texture_alpha,
+                                     variant->normalized_samples, variant->lod_crossover,
+                                     variant->single_level_filter, &variant->shadow, variant->halfz,
+                                     false, false, 0.0f, NULL, &spec, true, NULL,
+                                     &pair->vs, &pair->fs, &pair->resources);
+   ralloc_free(vertex);
+   if (ok && native_shader_layout(pair, ctx->elements, inline_vd, inline_fd) &&
+       pco_shader_binary_size(pair->vs) < pco_shader_binary_size(parent->vs) &&
+       pco_shader_binary_size(pair->fs) <= pco_shader_binary_size(parent->fs))
+      return pair;
+   native_free_shader_pair(pair);
+   return parent;
 }
 
 static unsigned native_upload_shader(struct native_render *render, pco_shader *shader,
@@ -8326,6 +8434,15 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
    }
    if (!pair)
       return native_draw_failure("shader compilation or layout");
+   if (!indexed && !robust_vertex_fetch && !batch->count && stream_count && !needs_vertex_id &&
+       !ctx->gs && !ctx->tcs && !ctx->tes && !ve->has_instance_attributes && !ctx->xfb_count &&
+       !ctx->vs->info.writes_memory && !depth_clamp && !ctx->variants[0]->stippled &&
+       !ctx->variants[0]->layered && topology == PVR_NATIVE_TRI_LIST && raster_topology == topology) {
+      struct pvr_native_vertex_constants inputs = {0};
+      native_vertex_constants(&screen->vertex_cache, ve, draw->count, stream_count,
+                              vertex_streams, owners, &inputs);
+      pair = native_select_mesh_pair(screen, ctx, pair, &color_layout, &inputs);
+   }
    /* The cost of retained shader loops can depend on runtime data.
     * Submit each such draw separately to bound cumulative job runtime.
     */
