@@ -144,9 +144,8 @@ static bool try_legalize_src_mappings(pco_instr *instr,
    return progress;
 }
 
-/* PCO does not retain per-instruction NIR float controls. Conservatively
- * disable commutation if any NIR arithmetic that can produce these operations
- * has explicit controls. Unrelated comparisons/min/max are not changed.
+/* Backend-generated operations can lack NIR provenance. Grant a shader-wide
+ * permission only if all potentially contributing arithmetic permits it.
  */
 static bool shader_allows_source_bank_order(const pco_shader *shader)
 {
@@ -988,6 +987,9 @@ bool pco_pre_ra_legalize(pco_shader *shader)
    const struct pco_op_info *info;
    bool default_fp = allow_default_fragment_fp(shader);
    bool order_sources = shader_allows_source_bank_order(shader);
+   bool use_nir_commutation = shader->stage == MESA_SHADER_FRAGMENT &&
+      shader->data.common.native_texture_fetch && !shader->is_internal && shader->nir &&
+      !shader->nir->info.float_controls_execution_mode;
 
    pco_foreach_func_in_shader (func, shader) {
       if (order_sources && shader->stage == MESA_SHADER_FRAGMENT &&
@@ -1007,7 +1009,7 @@ bool pco_pre_ra_legalize(pco_shader *shader)
          }
          info = &pco_op_info[instr->op];
          if (info->type != PCO_OP_TYPE_PSEUDO) {
-            if (order_sources)
+            if (order_sources || (use_nir_commutation && instr->can_commute_inputs))
                progress |= try_source_bank_order(instr, info);
             progress |= try_legalize_src_mappings(instr, info);
          }

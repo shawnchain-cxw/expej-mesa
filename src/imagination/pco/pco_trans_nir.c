@@ -3397,6 +3397,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
 
    case nir_op_fadd:
       instr = pco_fadd(&tctx->b, dest, src[0], src[1]);
+      instr->can_commute_inputs = !alu->fp_math_ctrl;
       break;
 
    case nir_op_fsub:
@@ -3405,10 +3406,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
 
    case nir_op_fmul:
       instr = pco_fmul(&tctx->b, dest, src[0], src[1]);
+      instr->can_commute_inputs = !alu->fp_math_ctrl;
       break;
 
    case nir_op_ffma:
       instr = pco_fmad(&tctx->b, dest, src[0], src[1], src[2]);
+      instr->can_commute_inputs = !alu->fp_math_ctrl;
       break;
 
    case nir_op_frcp:
