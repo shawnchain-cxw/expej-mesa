@@ -1089,14 +1089,14 @@ static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired)
       assert(pco_refs_are_equal(wait->src[0], sample->src[0], false));
       pco_instr *last = wait;
       pco_instr *next = pco_next_instr(last);
-      /* Bound compile work; keep the original wait and DRC assignment. */
+      /* Bound the search for independent work before the original wait. */
       for (unsigned n = 0; n < 32 && next && next->parent_block == block; ++n) {
          if (!sample_wait_scalar(next) || !independent_of_sample(next, sample))
             break;
          last = next;
          next = pco_next_instr(next);
       }
-      if (!local && next && next->parent_block == block && next->op == PCO_OP_SMP &&
+      if (next && next->parent_block == block && next->op == PCO_OP_SMP &&
           independent_sample_pair(sample, next)) {
          pco_instr *second_wait = pco_next_instr(next);
          assert(second_wait && second_wait->op == PCO_OP_WDF);
@@ -1112,7 +1112,8 @@ static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired)
          second_wait->src[0] = pco_ref_drc(other);
          list_del(&wait->link);
          list_add(&wait->link, &next->link);
-         *paired = true;
+         /* Later whole-block packing needs the full register-span proof. */
+         *paired = !local;
          /* Both counters are drained before processing another candidate.
           * Skipping the paired SMP also avoids treating the newly inserted
           * first wait as its original matching wait.
