@@ -102,7 +102,7 @@ static void insert_mov_ref(pco_instr *instr, pco_ref *ref, bool needs_s124)
  * \param[in] info PCO op info.
  * \return True if progress was made.
  */
-static bool reuse_shared_mul_source(pco_instr *instr, pco_ref *src);
+static bool reuse_shared_source(pco_instr *instr, pco_ref *src);
 
 static bool try_legalize_src_mappings(pco_instr *instr,
                                       const struct pco_op_info *info)
@@ -136,7 +136,7 @@ static bool try_legalize_src_mappings(pco_instr *instr,
       if (ref_src_map_valid(*psrc, mapped_src, &needs_s124))
          continue;
 
-      if (!reuse_shared_mul_source(instr, psrc))
+      if (!reuse_shared_source(instr, psrc))
          insert_mov_ref(instr, psrc, needs_s124);
       progress = true;
    }
@@ -706,15 +706,18 @@ static bool mirror_pure_consumer(const pco_instr *instr)
    return mirror_plain(instr, allowed_mods);
 }
 
-/* Reuse a nearby bit-exact SHARED-to-SSA copy when a multiply needs a
+/* Reuse a nearby bit-exact SHARED-to-SSA copy when arithmetic needs a
  * legal source bank. Stop at control flow, non-scalar operations and writes
  * outside SSA. Keeping the window short limits the extra SSA live range.
  */
-static bool reuse_shared_mul_source(pco_instr *instr, pco_ref *src)
+static bool reuse_shared_source(pco_instr *instr, pco_ref *src)
 {
    const pco_shader *shader = instr->parent_func->parent_shader;
+   bool native = shader->data.common.native_texture_fetch;
    if (shader->stage != MESA_SHADER_FRAGMENT || shader->is_internal ||
-       instr->op != PCO_OP_FMUL || !mirror_plain(instr, 0) ||
+       (instr->op != PCO_OP_FMUL &&
+        !(native && (instr->op == PCO_OP_FADD || instr->op == PCO_OP_FMAD))) ||
+       !mirror_plain(instr, 0) ||
        !pco_ref_is_reg(*src) || pco_ref_get_reg_class(*src) != PCO_REG_CLASS_SHARED ||
        pco_ref_get_bits(*src) != 32 || pco_ref_get_chans(*src) != 1 ||
        pco_ref_has_mods_set(*src))
@@ -732,6 +735,11 @@ static bool reuse_shared_mul_source(pco_instr *instr, pco_ref *src)
             *src = prev->dest[0];
             return true;
          }
+         break;
+
+      case PCO_OP_FADD:
+         if (!native || !mirror_plain(prev, 0))
+            return false;
          break;
 
       case PCO_OP_FMUL:
