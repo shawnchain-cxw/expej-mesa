@@ -250,9 +250,10 @@ struct native_render {
 struct native_vertex_cache {
    struct pvr_native_bo bo;
    struct pvr_native_vertex_stream streams[PVR_NATIVE_VERTEX_STREAMS];
+   struct pvr_native_vertex_stream output[4];
    uint64_t revisions[PVR_NATIVE_VERTEX_STREAMS];
    size_t index_offset;
-   unsigned count, vertices, index_size;
+   unsigned count, vertices, index_size, output_count;
    bool packed;
 };
 
@@ -5281,6 +5282,49 @@ static unsigned native_index_repeated_vertices(uint8_t *packed, unsigned vertice
    return unique;
 }
 
+/* A zero stride lets PDS fetch one value for every invocation. Prove
+ * constant components across the entire deduplicated mesh, preserving raw
+ * bits and the original register order for every vertex format. */
+static size_t native_vertex_storage_layout(struct native_vertex_cache *cache,
+                                           const uint32_t *packed, unsigned vertices,
+                                           unsigned words, bool indexed)
+{
+   uint64_t constant = 0;
+   if (indexed && vertices >= 1024 && words <= 64) {
+      for (unsigned w = 0; w < words; w++) {
+         unsigned v = 1;
+         while (v < vertices && packed[v * words + w] == packed[w])
+            v++;
+         if (v == vertices)
+            constant |= BITFIELD64_BIT(w);
+      }
+   }
+   size_t size = 0;
+   cache->output_count = 0;
+   if (constant && util_bitcount64(constant) * 2 >= words) {
+      for (unsigned start = 0; start < words;) {
+         bool fixed = constant & BITFIELD64_BIT(start);
+         unsigned end = start + 1;
+         while (end < words && !!(constant & BITFIELD64_BIT(end)) == fixed)
+            end++;
+         if (cache->output_count == ARRAY_SIZE(cache->output))
+            break;
+         unsigned len = end - start;
+         size = align(size, 64);
+         cache->output[cache->output_count++] = (struct pvr_native_vertex_stream){
+            .address = size, .stride = fixed ? 0 : len * 4, .dwords = len,
+         };
+         size += (size_t)len * 4 * (fixed ? 1 : vertices);
+         if (end == words)
+            return size;
+         start = end;
+      }
+   }
+   cache->output_count = 1;
+   cache->output[0] = (struct pvr_native_vertex_stream){.stride = words * 4, .dwords = words};
+   return (size_t)vertices * words * 4;
+}
+
 static bool native_upload_packed_vertices(struct native_screen *screen, unsigned vertices,
                                           unsigned stride, unsigned count,
                                           const struct pvr_native_vertex_stream *streams,
@@ -5305,12 +5349,14 @@ static bool native_upload_packed_vertices(struct native_screen *screen, unsigned
    uint32_t *indices = (uint32_t *)(packed + size);
    unsigned unique = native_index_repeated_vertices(packed, vertices, stride, indices);
    if (count == 1 && unique == vertices) {
+      cache->output_count = 0;
       cache->index_size = 0;
       cache->index_offset = 0;
       free(packed);
       return true;
    }
-   size_t vertex_bytes = (size_t)unique * stride;
+   size_t vertex_bytes = native_vertex_storage_layout(cache, (const uint32_t *)packed,
+                                                       unique, stride / 4, unique < vertices);
    size_t index_offset = unique < vertices ? align(vertex_bytes, 64) : 0;
    unsigned index_size = unique <= UINT16_MAX + 1u ? sizeof(uint16_t) : sizeof(*indices);
    size_t index_bytes = (size_t)vertices * index_size;
@@ -5331,7 +5377,21 @@ static bool native_upload_packed_vertices(struct native_screen *screen, unsigned
       }
    }
    if (ok) {
-      memcpy(cache->bo.map, packed, vertex_bytes);
+      unsigned source_offset = 0;
+      for (unsigned i = 0; i < cache->output_count; i++) {
+         struct pvr_native_vertex_stream *stream = &cache->output[i];
+         uint8_t *dst = (uint8_t *)cache->bo.map + stream->address;
+         unsigned len = stream->dwords * 4;
+         if (stream->stride == stride) {
+            memcpy(dst, packed, vertex_bytes);
+         } else {
+            unsigned entries = stream->stride ? unique : 1;
+            for (unsigned v = 0; v < entries; v++)
+               memcpy(dst + (size_t)v * len, packed + (size_t)v * stride + source_offset, len);
+         }
+         source_offset += len;
+         stream->address += cache->bo.address;
+      }
       if (index_offset) {
          uint8_t *dst = (uint8_t *)cache->bo.map + index_offset;
          if (index_size == sizeof(uint16_t)) {
@@ -5402,11 +5462,11 @@ static unsigned native_pack_vertex_streams(struct native_screen *screen, unsigne
    if (cache->index_size) {
       *indices = cache->bo.address + cache->index_offset;
       *index_size = cache->index_size;
-   } else if (count == 1) {
+   } else if (!cache->output_count) {
       return count;
    }
-   streams[0] = (struct pvr_native_vertex_stream){cache->bo.address, dwords * 4, dwords};
-   return 1;
+   memcpy(streams, cache->output, cache->output_count * sizeof(*streams));
+   return cache->output_count;
 }
 
 static bool native_draw_failure(const char *reason)
