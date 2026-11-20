@@ -1086,11 +1086,25 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
    uint32_t *vdm = mem->vdm;
    if (info->constant_dwords && !info->reuse_vertex_constants) {
       struct pvr_native_shared_upload upload;
-      if (!pvr_native_encode_shared_upload(&upload,
+      if (info->vertex_uniform_results >= info->constant_dwords ||
+          !pvr_native_encode_shared_upload(&upload,
              info->pds_offset + offsetof(struct pvr_native_draw_pds, shared_code),
              info->pds_offset + offsetof(struct pvr_native_draw_pds, shared_data),
-             info->vertex_constants, info->constant_dwords, 0, 0))
+             info->vertex_constants, info->constant_dwords - info->vertex_uniform_results, 0, 0))
          return false;
+      if (info->vertex_preamble) {
+         struct pvr_pds_usc_task_control task;
+         pvr_pds_setup_doutu(&task, info->vertex_preamble, info->vertex_preamble_temps,
+                             PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SAMPLE_RATE_INSTANCE, false);
+         /* Allocate the full common store. DMA the inputs, then launch one
+          * secondary task per USC to produce the remainder before vertex shading. */
+         upload.vdm[0] = 0x20000002 | (DIV_ROUND_UP(info->constant_dwords, 16) << 16) |
+                         (DIV_ROUND_UP(info->vertex_preamble_temps, 4) << 10);
+         upload.data[4] = (uint32_t)task.src0;
+         upload.data[5] = (uint32_t)(task.src0 >> 32);
+         upload.code[0] = pvr_pds_inst_encode_dout(0, 0, 2, 0, PVR_ROGUE_PDSINST_DSTDOUT_DOUTD);
+         upload.code[1] = pvr_pds_inst_encode_dout(0, 1, 0, 2, PVR_ROGUE_PDSINST_DSTDOUT_DOUTU);
+      }
       memcpy(pds->shared_code, upload.code, sizeof(upload.code));
       memcpy(pds->shared_data, upload.data, sizeof(upload.data));
       memcpy(vdm, upload.vdm, sizeof(upload.vdm));

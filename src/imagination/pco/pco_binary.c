@@ -130,8 +130,13 @@ void pco_encode_ir(pco_ctx *ctx, pco_shader *shader)
    }
 
    if (shader->uniform_preamble) {
-      assert(shader->stage == MESA_SHADER_FRAGMENT && bytes_encoded);
-      shader->data.fs.uniform_preamble_offset = bytes_encoded;
+      assert(bytes_encoded);
+      if (shader->stage == MESA_SHADER_VERTEX)
+         shader->data.vs.uniform_preamble_offset = bytes_encoded;
+      else {
+         assert(shader->stage == MESA_SHADER_FRAGMENT);
+         shader->data.fs.uniform_preamble_offset = bytes_encoded;
+      }
       pco_foreach_func_in_shader (func, shader->uniform_preamble) {
          pco_foreach_block_in_func (block, func) {
             pco_foreach_igrp_in_block (igrp, block)

@@ -661,6 +661,150 @@ static bool pco_rematerialize_sample_coordinates(pco_shader *shader)
    return progress;
 }
 
+struct uniform_value {
+   pco_instr *instruction;
+   pco_ref secondary;
+   bool exported;
+};
+
+static bool vertex_uniform_alu(const pco_instr *i, const struct uniform_value *values,
+                               unsigned input_words)
+{
+   switch (i->op) {
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_FRSQ:
+      break;
+   default:
+      return false;
+   }
+   if (!pco_instr_has_default_exec(i) || pco_instr_get_rpt(i) != 1 ||
+       pco_instr_get_end(i) || pco_instr_get_atom(i) || pco_instr_get_olchk(i) ||
+       i->num_dests != 1 || !pco_ref_is_ssa(i->dest[0]) ||
+       !pco_ref_is_scalar(i->dest[0]) || pco_ref_get_bits(i->dest[0]) != 32)
+      return false;
+   pco_foreach_instr_src (src, i) {
+      if (!pco_ref_is_scalar(*src) || pco_ref_get_bits(*src) != 32)
+         return false;
+      if (pco_ref_is_ssa(*src) && values[src->val].instruction)
+         continue;
+      if (pco_ref_is_reg(*src) &&
+          (pco_ref_get_reg_class(*src) == PCO_REG_CLASS_CONST ||
+           (pco_ref_get_reg_class(*src) == PCO_REG_CLASS_SHARED && src->val < input_words)))
+         continue;
+      return false;
+   }
+   return true;
+}
+
+/* Keep the original USC operations and operand modifiers, including fused
+ * operations and hardware reciprocal square root. Only the values crossing
+ * into the per-vertex computation need new common-store words. */
+static bool extract_vertex_uniform_math(pco_shader *shader)
+{
+   if (shader->stage != MESA_SHADER_VERTEX || shader->is_internal ||
+       !shader->data.vs.uniform_input_words || !list_is_singular(&shader->funcs) ||
+       pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183))
+      return false;
+   pco_func *main = pco_entrypoint(shader);
+   if (!list_is_singular(&main->body) || main->next_ssa > 2048 ||
+       pco_cf_node_head(&main->body)->type != PCO_CF_NODE_TYPE_BLOCK)
+      return false;
+   pco_block *block = pco_func_first_block(main);
+   struct uniform_value *values = rzalloc_array(NULL, struct uniform_value, main->next_ssa);
+   if (!values)
+      return false;
+   unsigned operations = 0, outputs = 0;
+   pco_foreach_instr_in_block (i, block) {
+      pco_foreach_instr_dest (dest, i) {
+         if (pco_ref_is_idx_reg(*dest) ||
+             (pco_ref_is_reg(*dest) && pco_ref_get_reg_class(*dest) == PCO_REG_CLASS_SHARED))
+            goto skip;
+      }
+      if (vertex_uniform_alu(i, values, shader->data.vs.uniform_input_words)) {
+         values[i->dest[0].val].instruction = i;
+         ++operations;
+      } else {
+         pco_foreach_instr_src_ssa (src, i) {
+            struct uniform_value *value = &values[src->val];
+            if (value->instruction && !value->exported) {
+               value->exported = true;
+               ++outputs;
+            }
+         }
+      }
+   }
+   /* Bound secondary-program register pressure and reserve the finite
+    * common store only when several scalar operations share each result. */
+   unsigned first = shader->data.common.shareds;
+   if (operations < 8 || operations > 64 || outputs == 0 ||
+       operations < 2 * outputs || first + outputs > 128)
+      goto skip;
+
+   pco_shader *pre = pco_shader_create(shader->ctx, shader->nir, shader);
+   if (!pre)
+      goto skip;
+   pre->is_internal = true;
+   pre->data.vs.writes_uvs_inputs = true; /* No vertex emission from a secondary task. */
+   pco_func *func = pco_func_create(pre, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *work = pco_block_create(func);
+   work->cf_node.parent = &func->cf_node;
+   list_addtail(&work->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(work));
+   unsigned word = first;
+   pco_foreach_instr_in_block (i, block) {
+      if (i->num_dests != 1 || !pco_ref_is_ssa(i->dest[0]))
+         continue;
+      struct uniform_value *v = &values[i->dest[0].val];
+      if (v->instruction != i)
+         continue;
+      pco_instr *copy = pco_instr_create(func, 1, i->num_srcs);
+      copy->op = i->op;
+      memcpy(copy->mod, i->mod, sizeof(copy->mod));
+      memcpy(copy->src, i->src, i->num_srcs * sizeof(*i->src));
+      pco_foreach_instr_src_ssa (src, copy)
+         src->val = values[src->val].secondary.val;
+      v->secondary = copy->dest[0] = pco_ref_new_ssa_clone(func, i->dest[0]);
+      pco_builder_insert_instr(&b, copy);
+      if (v->exported)
+         pco_mov(&b, pco_ref_hwreg(word++, PCO_REG_CLASS_SHARED), v->secondary);
+   }
+   pco_pre_ra_legalize(pre);
+   pco_ra(pre);
+   if (pre->data.common.spilled_temps || pre->data.common.temps > 32) {
+      ralloc_free(pre);
+      goto skip;
+   }
+   pco_post_ra_legalize(pre);
+   pco_end(pre);
+
+   word = first;
+   pco_foreach_instr_in_block_safe (i, block) {
+      if (i->num_dests != 1 || !pco_ref_is_ssa(i->dest[0]))
+         continue;
+      struct uniform_value *v = &values[i->dest[0].val];
+      if (v->instruction != i)
+         continue;
+      if (v->exported) {
+         pco_builder at = pco_builder_create(main, pco_cursor_before_instr(i));
+         pco_mov(&at, i->dest[0], pco_ref_hwreg(word++, PCO_REG_CLASS_SHARED));
+      }
+      pco_instr_delete(i);
+   }
+   assert(word == first + outputs);
+   shader->uniform_preamble = pre;
+   shader->data.vs.uniform_results = (pco_range){.start = first, .count = outputs};
+   shader->data.vs.uniform_preamble_temps = pre->data.common.temps;
+   shader->data.common.shareds = word;
+   ralloc_free(values);
+   return true;
+
+skip:
+   ralloc_free(values);
+   return false;
+}
+
 /**
  * \brief Runs passes on a PCO shader.
  *
@@ -698,6 +842,10 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    /* TODO: schedule after RA instead as e.g. vecs may no longer be the first
     * time a drc result is used.
     */
+   if (extract_vertex_uniform_math(shader)) {
+      PCO_PASS(_, shader, pco_opt);
+      PCO_PASS(_, shader, pco_dce);
+   }
    PCO_PASS(_, shader, pco_extract_uniform_products);
    bool coordinate_scales = false;
    PCO_PASS(coordinate_scales, shader, pco_extract_coordinate_scales);
@@ -711,8 +859,10 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_post_ra_legalize);
    PCO_PASS(_, shader, pco_end);
    if (shader->uniform_preamble) {
-      compact_uniform_spill_reservation(shader);
-      prune_uniform_descriptor_uploads(shader);
+      if (shader->stage == MESA_SHADER_FRAGMENT) {
+         compact_uniform_spill_reservation(shader);
+         prune_uniform_descriptor_uploads(shader);
+      }
       pco_group_instrs(shader->uniform_preamble);
       if (pco_should_print_shader(shader))
          pco_print_shader(shader->uniform_preamble, stdout, "uniform product preamble");

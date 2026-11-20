@@ -399,6 +399,7 @@ struct pvr_native_draw_info {
    unsigned framebuffer_layer;
    uint32_t fragment_spill[PVR_NATIVE_SPILL_DWORDS];
    uint32_t pds_offset, vertex_usc, fragment_usc, background_usc, eot_usc;
+   uint32_t vertex_preamble, vertex_preamble_temps, vertex_uniform_results;
    uint32_t clear_color[PVR_NATIVE_COLOR_OUTPUT_DWORDS];
    uint64_t clear_depth;
    enum pipe_format depth_format;

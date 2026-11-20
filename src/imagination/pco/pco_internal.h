@@ -399,7 +399,7 @@ typedef struct _pco_shader {
 
    pco_data data; /** Shader data. */
    struct util_dynarray binary; /** Shader binary. */
-   pco_shader *uniform_preamble; /** Optional draw-uniform fragment USC. */
+   pco_shader *uniform_preamble; /** Optional draw-uniform USC program. */
 } pco_shader;
 
 /** Op info. */

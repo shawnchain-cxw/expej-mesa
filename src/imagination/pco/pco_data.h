@@ -61,6 +61,9 @@ typedef struct _pco_range {
 /** PCO vertex shader-specific data. */
 typedef struct _pco_vs_data {
    bool omit_default_point_size;
+   unsigned uniform_input_words; /** Draw parameters supplied by the native VS DMA. */
+   unsigned uniform_preamble_offset, uniform_preamble_temps;
+   pco_range uniform_results; /** Shared words produced after the DMA completes. */
    bool writes_uvs_inputs;
 
    /** Attributes/input mappings. */

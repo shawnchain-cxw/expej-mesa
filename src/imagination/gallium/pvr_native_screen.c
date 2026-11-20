@@ -5739,7 +5739,9 @@ static bool native_shader_layout(struct native_shader_pair *pair,
                                          vs->common.sys_vals[SYSTEM_VALUE_INSTANCE_ID].count ||
        vertex_literals.count > PCO_MAX_FS_LITERAL_DWORDS ||
        (vertex_literals.count && vertex_literals.start != vertex_shared) ||
-       vs->common.shareds != vertex_shared + vertex_literals.count ||
+       (vs->vs.uniform_results.count &&
+        vs->vs.uniform_results.start != vertex_shared + vertex_literals.count) ||
+       vs->common.shareds != vertex_shared + vertex_literals.count + vs->vs.uniform_results.count ||
        literals.count > PVR_NATIVE_FRAGMENT_LITERAL_DWORDS || (literals.count && literals.start != shared) ||
        fs->common.shareds != shared + literals.count ||
        varyings > PVR_NATIVE_SMOOTH_COMPONENTS ||
@@ -6078,6 +6080,12 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
  * may only replace the exact uniform specialization selected for this draw.
  * Cache one proven mesh key and leave other meshes on the ordinary path.
  */
+static unsigned native_vertex_main_bytes(pco_shader *shader)
+{
+   unsigned preamble = pco_shader_data(shader)->vs.uniform_preamble_offset;
+   return preamble ? preamble : pco_shader_binary_size(shader);
+}
+
 static struct native_shader_pair *
 native_select_mesh_pair(struct native_screen *screen, struct native_context *ctx,
                         struct native_shader_pair *parent,
@@ -6120,7 +6128,7 @@ native_select_mesh_pair(struct native_screen *screen, struct native_context *ctx
                                      &pair->vs, &pair->fs, &pair->resources);
    ralloc_free(vertex);
    if (ok && native_shader_layout(pair, ctx->elements, inline_vd, inline_fd) &&
-       pco_shader_binary_size(pair->vs) < pco_shader_binary_size(parent->vs) &&
+       native_vertex_main_bytes(pair->vs) < native_vertex_main_bytes(parent->vs) &&
        pco_shader_binary_size(pair->fs) <= pco_shader_binary_size(parent->fs))
       return pair;
    native_free_shader_pair(pair);
@@ -8879,7 +8887,7 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
    const pco_range vertex_literals = vs->common.fs_literals;
    const size_t vertex_literal_bytes = vertex_literals.count * sizeof(uint32_t);
    /* Compare cached CPU data rather than reading back from the command BO. */
-   bool reuse_vertex_constants = batch->count && vs->common.shareds && !resources->geometry_ubos &&
+   bool reuse_vertex_constants = !vs->vs.uniform_results.count && batch->count && vs->common.shareds && !resources->geometry_ubos &&
       !vs->common.spilled_temps && !vs->common.scratch && !geometry_query &&
       !resources->geometry_segmented && !resources->geometry_instanced && !resources->geometry_textures &&
       !resources->vertex_ssbos && !resources->vertex_image_end &&
@@ -9162,6 +9170,9 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
          (int)vs->common.sys_vals[SYSTEM_VALUE_INSTANCE_ID].start : -1,
       .vertex_temps = vs->common.temps, .fragment_temps = fs->common.temps,
       .constant_dwords = vertex_shared_dwords,
+      .vertex_uniform_results = vs->vs.uniform_results.count,
+      .vertex_preamble = vs->vs.uniform_results.count ? vertex_usc + vs->vs.uniform_preamble_offset : 0,
+      .vertex_preamble_temps = vs->vs.uniform_preamble_temps,
       .varying = {
          .smooth = raster->vs.f32_smooth, .flat = raster->vs.f32_flat, .noperspective = raster->vs.f32_npc,
          .provoking_vertex = provoking_vertex,
