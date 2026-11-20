@@ -2115,6 +2115,32 @@ static bool can_schedule_fragment_expression(nir_shader *nir)
    return arithmetic >= 48 && outputs == 1;
 }
 
+static void finish_nir_order(nir_shader *nir)
+{
+   if (!nir->info.internal || (nir->info.stage == MESA_SHADER_COMPUTE && nir->scratch_size)) {
+      nir_shader_instructions_pass(nir,
+                                   remat_load_const,
+                                   nir_metadata_none,
+                                   NULL);
+   }
+
+   /* Re-index everything. */
+   nir_foreach_function_with_impl (_, impl, nir) {
+      nir_index_blocks(impl);
+      nir_index_instrs(impl);
+      nir_index_ssa_defs(impl);
+   }
+
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
+void pco_schedule_fragment_alternative(nir_shader *nir)
+{
+   const nir_schedule_options schedule = { .threshold = 16 };
+   NIR_PASS(_, nir, nir_schedule, &schedule);
+   finish_nir_order(nir);
+}
+
 /**
  * \brief Runs post-processing passes on a NIR shader.
  *
@@ -2122,8 +2148,11 @@ static bool can_schedule_fragment_expression(nir_shader *nir)
  * \param[in,out] nir NIR shader.
  * \param[in,out] data Shader data.
  */
-void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+void pco_postprocess_nir_with_alternative(pco_ctx *ctx, nir_shader *nir,
+                                          pco_data *data, nir_shader **alternative)
 {
+   if (alternative)
+      *alternative = NULL;
    nir_move_options move_options = nir_move_const_undef | nir_move_copies |
                                    nir_move_comparisons | nir_move_alu;
    NIR_PASS(_, nir, nir_opt_sink, move_options);
@@ -2187,27 +2216,11 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_trivialize_registers);
 
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
-       data->common.native_texture_fetch && can_schedule_fragment_expression(nir)) {
-      const nir_schedule_options schedule = { .threshold = 16 };
-      NIR_PASS(_, nir, nir_schedule, &schedule);
-   }
+   if (alternative && nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
+       data->common.native_texture_fetch && can_schedule_fragment_expression(nir))
+      *alternative = nir_shader_clone(ralloc_parent(nir), nir);
 
-   if (!nir->info.internal || (nir->info.stage == MESA_SHADER_COMPUTE && nir->scratch_size)) {
-      nir_shader_instructions_pass(nir,
-                                   remat_load_const,
-                                   nir_metadata_none,
-                                   NULL);
-   }
-
-   /* Re-index everything. */
-   nir_foreach_function_with_impl (_, impl, nir) {
-      nir_index_blocks(impl);
-      nir_index_instrs(impl);
-      nir_index_ssa_defs(impl);
-   }
-
-   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   finish_nir_order(nir);
 
    gather_data(nir, data);
    gather_ubo_preloads(nir, &data->common);
@@ -2216,4 +2229,10 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       puts("after pco_postprocess_nir:");
       nir_print_shader(nir, stdout);
    }
+}
+
+
+void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+{
+   pco_postprocess_nir_with_alternative(ctx, nir, data, NULL);
 }

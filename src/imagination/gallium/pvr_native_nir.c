@@ -2480,7 +2480,9 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       nir_opt_dce(frag);
    }
    pco_postprocess_nir(ctx, vert, &v);
-   pco_postprocess_nir(ctx, frag, &f);
+   nir_shader *alternative = NULL;
+   pco_postprocess_nir_with_alternative(ctx, frag, &f,
+                                        specialization && usage.fragment ? &alternative : NULL);
    nir_shader_intrinsics_pass(frag, native_color_output_base, nir_metadata_control_flow, NULL);
    if (geom)
       geom->options = geometry->options;
@@ -2512,6 +2514,15 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       if (geom)
          *gs = encode(ctx, geom, &g, scratch);
       *fs = encode(ctx, frag, &f, scratch);
+      if (*fs && alternative && pco_shader_data(*fs)->common.temps >= 24) {
+         pco_schedule_fragment_alternative(alternative);
+         nir_shader_intrinsics_pass(alternative, native_color_output_base, nir_metadata_control_flow, NULL);
+         pco_shader *scheduled = encode(ctx, alternative, &f, scratch);
+         if (scheduled && pco_prefer_lower_pressure(*fs, scheduled)) {
+            *fs = scheduled;
+            frag = alternative;
+         }
+      }
    }
    bool ok = *vs && *fs && (!geom || *gs);
    if (ok) {

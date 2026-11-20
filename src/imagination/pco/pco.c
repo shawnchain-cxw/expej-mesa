@@ -519,6 +519,20 @@ struct pvr_stats pco_get_pvr_stats(pco_shader *shader)
    };
 }
 
+/* Fragment task temps are allocated in groups of four. Trading extra
+ * instructions for fewer live temps is worthwhile only if it reduces the
+ * product of machine instruction groups and allocated register blocks.
+ */
+bool pco_prefer_lower_pressure(pco_shader *baseline, pco_shader *candidate)
+{
+   struct rogue_stats a = pco_get_pvr_stats(baseline).rogue;
+   struct rogue_stats b = pco_get_pvr_stats(candidate).rogue;
+   unsigned old_blocks = DIV_ROUND_UP(a.temp_count, 4);
+   unsigned new_blocks = DIV_ROUND_UP(b.temp_count, 4);
+   return !b.spill_count && b.scratch_size <= a.scratch_size && new_blocks < old_blocks &&
+          (uint64_t)new_blocks * b.inst_group_count < (uint64_t)old_blocks * a.inst_group_count;
+}
+
 enum pco_pck_format pco_pipe_to_pck_format(enum pipe_format format,
                                            bool *scale,
                                            bool *roundzero,

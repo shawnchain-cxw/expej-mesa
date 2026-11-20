@@ -47,6 +47,10 @@ void pco_link_nir(pco_ctx *ctx,
 void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer);
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
+void pco_postprocess_nir_with_alternative(pco_ctx *ctx, nir_shader *nir,
+                                          pco_data *data, nir_shader **alternative);
+void pco_schedule_fragment_alternative(nir_shader *nir);
+bool pco_prefer_lower_pressure(pco_shader *baseline, pco_shader *candidate);
 nir_def *pco_shared_spill_offset(struct nir_builder *b, unsigned stride, unsigned usc_slots);
 
 pco_shader *
