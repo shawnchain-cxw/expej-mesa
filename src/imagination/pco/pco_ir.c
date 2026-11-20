@@ -683,8 +683,10 @@ static bool pure_sample_arithmetic(const pco_instr *i)
       return false;
    }
    if (i->num_dests != 1 || !pco_ref_is_ssa(i->dest[0]) ||
-       !pco_instr_has_default_exec(i) || pco_instr_mod_is_set(i, PCO_OP_MOD_ATOM) ||
-       pco_instr_mod_is_set(i, PCO_OP_MOD_OLCHK) || pco_instr_mod_is_set(i, PCO_OP_MOD_END))
+       !pco_instr_has_default_exec(i) ||
+       (pco_instr_has_atom(i) && pco_instr_get_atom(i)) ||
+       (pco_instr_has_olchk(i) && pco_instr_get_olchk(i)) ||
+       (pco_instr_has_end(i) && pco_instr_get_end(i)))
       return false;
    pco_foreach_instr_src (src, i) {
       if (!pco_ref_is_ssa(*src) && !pco_ref_is_imm(*src) &&
