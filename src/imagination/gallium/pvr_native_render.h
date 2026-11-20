@@ -325,7 +325,8 @@ enum { PVR_NATIVE_MRT_BACKGROUND_STRIDE = (PVR_NATIVE_BACKGROUND_DWORDS + 3) & ~
 struct pvr_native_draw_memory {
    struct pvr_native_ppp ppp;
    struct pvr_native_depth_bias depth_bias;
-   uint32_t vdm[7 + PVR_NATIVE_VDM_DRAW_WORDS];
+   /* A second indexed list uses header, address, count and base vertex. */
+   uint32_t vdm[7 + PVR_NATIVE_VDM_DRAW_WORDS + 4];
    uint32_t xfb_begin[4], xfb_end[4];
    uint32_t fragment_shared[PVR_NATIVE_FRAGMENT_SHARED_MAX];
    uint32_t background[PVR_NATIVE_MRT_BACKGROUND_STRIDE * PVR_NATIVE_COLOR_ATTACHMENTS +
@@ -363,6 +364,10 @@ struct pvr_native_stencil_state {
 struct pvr_device_info;
 struct pvr_native_xfb_packets;
 
+struct pvr_native_index_split {
+   unsigned first_count, second_base;
+};
+
 struct pvr_native_draw_info {
    const struct pvr_native_xfb_packets *xfb;
    const struct pvr_native_geometry_program *geometry;
@@ -372,6 +377,7 @@ struct pvr_native_draw_info {
    uint64_t indices;
    unsigned index_size;
    int32_t index_bias;
+   struct pvr_native_index_split index_split;
    bool primitive_restart;
    uint32_t restart_index;
    unsigned width, height, vertex_count, instance_count, depth_width, depth_height, samples;

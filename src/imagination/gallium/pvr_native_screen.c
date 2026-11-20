@@ -253,8 +253,9 @@ struct native_vertex_cache {
    struct pvr_native_vertex_stream output[4];
    uint64_t revisions[PVR_NATIVE_VERTEX_STREAMS];
    size_t index_offset;
+   struct pvr_native_index_split split;
    unsigned count, vertices, index_size, output_count;
-   bool packed;
+   bool packed, allow_split;
 };
 
 struct native_indexed_draw {
@@ -5394,6 +5395,27 @@ static size_t native_vertex_storage_layout(struct native_vertex_cache *cache,
    return (size_t)vertices * words * 4;
 }
 
+/* The deduplicator numbers vertices on first use. Keep whole triangles in
+ * order and use a second base only when its entire suffix fits in 16 bits. */
+static struct pvr_native_index_split
+native_split_triangle_indices(const uint32_t *indices, unsigned count)
+{
+   unsigned first = 0;
+   while (first < count && indices[first] <= UINT16_MAX)
+      first++;
+   first -= first % 3;
+   if (!first || first == count)
+      return (struct pvr_native_index_split){0};
+   uint32_t low = UINT32_MAX, high = 0;
+   for (unsigned i = first; i < count; i++) {
+      low = MIN2(low, indices[i]);
+      high = MAX2(high, indices[i]);
+      if (high - low > UINT16_MAX)
+         return (struct pvr_native_index_split){0};
+   }
+   return (struct pvr_native_index_split){.first_count = first, .second_base = low};
+}
+
 static bool native_upload_packed_vertices(struct native_screen *screen, unsigned vertices,
                                           unsigned stride, unsigned count,
                                           const struct pvr_native_vertex_stream *streams,
@@ -5417,6 +5439,7 @@ static bool native_upload_packed_vertices(struct native_screen *screen, unsigned
 
    uint32_t *indices = (uint32_t *)(packed + size);
    unsigned unique = native_index_repeated_vertices(packed, vertices, stride, indices);
+   cache->split = (struct pvr_native_index_split){0};
    if (count == 1 && unique == vertices) {
       cache->output_count = 0;
       cache->index_size = 0;
@@ -5428,6 +5451,11 @@ static bool native_upload_packed_vertices(struct native_screen *screen, unsigned
                                                        unique, stride / 4, unique < vertices);
    size_t index_offset = unique < vertices ? align(vertex_bytes, 64) : 0;
    unsigned index_size = unique <= UINT16_MAX + 1u ? sizeof(uint16_t) : sizeof(*indices);
+   if (cache->allow_split && index_offset && index_size == sizeof(uint32_t) && vertices % 3 == 0) {
+      cache->split = native_split_triangle_indices(indices, vertices);
+      if (cache->split.first_count)
+         index_size = sizeof(uint16_t);
+   }
    size_t index_bytes = (size_t)vertices * index_size;
    size_t bytes = align(index_offset ? index_offset + index_bytes : size, page_size);
    bool ok = true;
@@ -5465,8 +5493,11 @@ static bool native_upload_packed_vertices(struct native_screen *screen, unsigned
          uint8_t *dst = (uint8_t *)cache->bo.map + index_offset;
          if (index_size == sizeof(uint16_t)) {
             uint16_t *short_indices = (uint16_t *)dst;
-            for (unsigned v = 0; v < vertices; v++)
+            unsigned first = cache->split.first_count ? cache->split.first_count : vertices;
+            for (unsigned v = 0; v < first; v++)
                short_indices[v] = indices[v];
+            for (unsigned v = first; v < vertices; v++)
+               short_indices[v] = indices[v] - cache->split.second_base;
          } else {
             memcpy(dst, indices, index_bytes);
          }
@@ -5489,14 +5520,15 @@ static unsigned native_pack_vertex_streams(struct native_screen *screen, unsigne
                                            unsigned dwords, unsigned count,
                                            struct pvr_native_vertex_stream *streams,
                                            const struct native_resource *const *owners,
-                                           uint64_t *indices, unsigned *index_size)
+                                           uint64_t *indices, unsigned *index_size,
+                                           struct pvr_native_index_split *split)
 {
    enum { max_pack_bytes = 32 * 1024 * 1024 };
    size_t size = (size_t)vertices * dwords * 4;
    if (!count || vertices < 64 || size > max_pack_bytes)
       return count;
    struct native_vertex_cache *cache = &screen->vertex_cache;
-   bool match = cache->count == count && cache->vertices == vertices;
+   bool match = cache->count == count && cache->vertices == vertices && cache->allow_split == !!split;
    for (unsigned i = 0; i < count; i++) {
       const struct native_resource *res = owners[i];
       if (!native_stable_buffer(res))
@@ -5509,6 +5541,7 @@ static unsigned native_pack_vertex_streams(struct native_screen *screen, unsigne
    if (!match) {
       cache->count = count;
       cache->vertices = vertices;
+      cache->allow_split = !!split;
       cache->packed = false;
       for (unsigned i = 0; i < count; i++) {
          cache->streams[i] = streams[i];
@@ -5531,6 +5564,8 @@ static unsigned native_pack_vertex_streams(struct native_screen *screen, unsigne
    if (cache->index_size) {
       *indices = cache->bo.address + cache->index_offset;
       *index_size = cache->index_size;
+      if (split)
+         *split = cache->split;
    } else if (!cache->output_count) {
       return count;
    }
@@ -7494,7 +7529,7 @@ static bool native_prepare_draw(struct native_render_batch *batch,
                                 const struct pvr_native_draw_info *info)
 {
    struct native_draw_state *state = &batch->draw_state;
-   if (info->xfb || info->geometry || info->framebuffer_layer || info->fragment_spill[2] || info->depth_range ||
+   if (info->index_split.first_count || info->xfb || info->geometry || info->framebuffer_layer || info->fragment_spill[2] || info->depth_range ||
        info->fragment_scratch_dwords || !info->indices || pvr_native_is_line(info->topology)) {
       state->terminate_ppp = 0;
       return pvr_native_prepare_draw(mem, pds, background_code, eot_code, commands, info);
@@ -8492,12 +8527,19 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
 
    uint64_t indices = indexed ? indexed->address : 0;
    unsigned index_size = indexed ? indexed->size : 0;
+   struct pvr_native_index_split split = {0};
    /* Packing rewrites vertex indices and operates on per-vertex streams. */
    if (stream_count && !robust_vertex_fetch && !batch->count && !indexed &&
        !needs_vertex_id && !ve->has_instance_attributes &&
-       topology == PVR_NATIVE_TRI_LIST && !vs->common.uses.side_effects)
+       topology == PVR_NATIVE_TRI_LIST && !vs->common.uses.side_effects) {
+      bool allow_split = instances == 1 && !capture && !pair->gs && !ctx->tes &&
+                         !(ctx->queries_enabled && (ctx->query || ctx->primitives_generated || ctx->primitives_emitted)) &&
+                         (!ctx->fs || (!(ctx->fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) &&
+                          !BITSET_TEST(ctx->fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID)));
       stream_count = native_pack_vertex_streams(screen, draw->count, ve->dwords, stream_count,
-                                                vertex_streams, owners, &indices, &index_size);
+                                                vertex_streams, owners, &indices, &index_size,
+                                                allow_split ? &split : NULL);
+   }
    unsigned vertex_bytes = pco_shader_binary_size(pair->vs);
    unsigned fragment_bytes = pco_shader_binary_size(pair->fs);
    bool large_vertex = vertex_bytes > shader_slot;
@@ -8921,6 +8963,7 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
       .visibility = !discard && ctx->query && ctx->queries_enabled ? ctx->query->counters.address : 0,
       .indices = indices,
       .index_size = index_size,
+      .index_split = split,
       .index_bias = index_bias,
       .primitive_restart = indexed && indexed->primitive_restart,
       .restart_index = indexed ? indexed->restart_index : 0,

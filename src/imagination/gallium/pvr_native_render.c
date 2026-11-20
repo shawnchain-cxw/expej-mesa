@@ -1229,11 +1229,23 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
        info->state + offsetof(struct pvr_native_ppp, terminate),
        info->pds_offset + offsetof(struct pvr_native_draw_pds, fetch_code),
        info->pds_offset + offsetof(struct pvr_native_draw_pds, fetch_data),
-       fetch.data_dwords, fetch.temps, info->vertex_inputs, info->vertex_outputs, info->vertex_count, info->indices,
+       fetch.data_dwords, fetch.temps, info->vertex_inputs, info->vertex_outputs,
+       info->index_split.first_count ? info->index_split.first_count : info->vertex_count, info->indices,
        info->index_size, info->index_bias, info->topology, info->instance_count,
        info->primitive_restart ? &info->restart_index : NULL,
        geometry ? geometry_state : NULL, geometry ? geometry->vs_common_units : 0, &tail))
       return false;
+   if (info->index_split.first_count) {
+      unsigned first = info->index_split.first_count, second_tail;
+      assert(first < info->vertex_count && !info->geometry && !info->xfb && !info->primitive_restart &&
+             info->topology == PVR_NATIVE_TRI_LIST && info->instance_count == 1 &&
+             !info->index_bias && info->index_size == sizeof(uint16_t));
+      if (!pvr_native_encode_vdm_indices(vdm + tail, info->state + offsetof(struct pvr_native_ppp, terminate),
+                                         info->vertex_count - first, info->indices + (uint64_t)first * sizeof(uint16_t),
+                                         sizeof(uint16_t), info->index_split.second_base, info->topology, 1, &second_tail))
+         return false;
+      tail += second_tail;
+   }
    if (info->xfb) {
       if (!(info->xfb->draw[0] & 1))
          vdm[2] |= 1u << 6; /* VDM_STATE0: one UVS scratch dword without TA output. */
