@@ -8,6 +8,7 @@
 #include "pipe/p_state.h"
 
 #include "hwdef/rogue_hw_utils.h"
+#include "nir/nir_constant_expressions.h"
 #include "pco/pco_data.h"
 #include "pco/usclib/pco_usclib.h"
 #include "util/format/u_format.h"
@@ -2071,6 +2072,94 @@ static void native_lower_depth_clamp(nir_shader *frag)
    nir_shader_intrinsics_pass(frag, clamp_fragment_depth_store, nir_metadata_control_flow, NULL);
 }
 
+struct native_varying_evaluation {
+   const struct pvr_native_varying_constants *constants;
+   unsigned remaining;
+   unsigned float_controls;
+   BITSET_DECLARE(used, PVR_NATIVE_VERTEX_CONSTANT_DWORDS);
+};
+
+/* Evaluate only a user output's uniform expression. Values shared with
+ * gl_Position or another varying keep their original vertex instructions. */
+static bool native_varying_value(nir_scalar scalar, struct native_varying_evaluation *eval,
+                                 unsigned depth, nir_const_value *result)
+{
+   scalar = nir_scalar_chase_movs(scalar);
+   if (scalar.def->bit_size != 32 || depth >= 32 || !eval->remaining)
+      return false;
+   --eval->remaining;
+   if (nir_scalar_is_const(scalar)) {
+      *result = nir_scalar_as_const_value(scalar);
+   } else if (nir_scalar_is_intrinsic(scalar) &&
+              nir_scalar_intrinsic_op(scalar) == nir_intrinsic_load_preamble) {
+      unsigned base = nir_intrinsic_base(nir_def_as_intrinsic(scalar.def));
+      if (base >= eval->constants->count || scalar.comp >= eval->constants->count - base)
+         return false;
+      unsigned word = base + scalar.comp;
+      BITSET_SET(eval->used, word);
+      result->u32 = eval->constants->words[word];
+   } else if (nir_scalar_is_alu(scalar)) {
+      nir_alu_instr *alu = nir_scalar_as_alu(scalar);
+      if (alu->fp_math_ctrl || (alu->op != nir_op_fadd && alu->op != nir_op_fmul &&
+          alu->op != nir_op_ffma && alu->op != nir_op_fneg && alu->op != nir_op_frsq))
+         return false;
+      nir_const_value args[3];
+      nir_const_value *sources[] = { &args[0], &args[1], &args[2] };
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+         if (!native_varying_value(nir_scalar_chase_alu_src(scalar, i), eval, depth + 1, &args[i]))
+            return false;
+      }
+      uint16_t poison = 0;
+      nir_eval_const_opcode(alu->op, result, &poison, 1, 32, sources, eval->float_controls);
+      if (poison)
+         return false;
+   } else {
+      return false;
+   }
+   return isnormal(result->f32) || result->f32 == 0.0f;
+}
+
+static bool native_specialize_varying_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (deref->deref_type != nir_deref_type_var || !nir_deref_mode_is(deref, nir_var_shader_out))
+      return false;
+   nir_variable *var = deref->var;
+   if (var->data.location < VARYING_SLOT_VAR0 || var->data.invariant || var->data.always_active_io ||
+       (var->data.precision != GLSL_PRECISION_MEDIUM && var->data.precision != GLSL_PRECISION_LOW) ||
+       glsl_get_base_type(var->type) != GLSL_TYPE_FLOAT)
+      return false;
+   nir_def *src = intr->src[1].ssa;
+   if (src->bit_size != 32 || src->num_components > 4)
+      return false;
+   struct pvr_native_varying_constants *constants = data;
+   nir_def *components[4] = {0};
+   unsigned replaced = 0;
+   b->cursor = nir_before_instr(&intr->instr);
+   u_foreach_bit(c, nir_intrinsic_write_mask(intr)) {
+      struct native_varying_evaluation eval = {
+         .constants = constants, .remaining = 256,
+         .float_controls = b->shader->info.float_controls_execution_mode,
+      };
+      nir_const_value value;
+      if (native_varying_value(nir_get_scalar(src, c), &eval, 0, &value) && !BITSET_IS_EMPTY(eval.used)) {
+         components[c] = nir_build_imm(b, 1, 32, &value);
+         BITSET_OR(constants->used, constants->used, eval.used);
+         replaced++;
+      }
+   }
+   if (!replaced)
+      return false;
+   for (unsigned c = 0; c < src->num_components; c++) {
+      if (!components[c])
+         components[c] = nir_channel(b, src, c);
+   }
+   nir_src_rewrite(&intr->src[1], nir_vec(b, components, src->num_components));
+   return true;
+}
+
 bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                                  const nir_shader *geometry, const nir_shader *fragment,
                                  bool geometry_query, bool ordered_xfb, bool layered, bool depth_clamp,
@@ -2341,6 +2430,9 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    }
    if (geom)
       pco_link_nir(ctx, vert, geom, &v, &g);
+   if (!geom && !vert->info.has_transform_feedback_varyings && specialization && specialization->varyings)
+      nir_shader_intrinsics_pass(vert, native_specialize_varying_store, nir_metadata_control_flow,
+                                 specialization->varyings);
    pco_link_nir(ctx, raster, frag, output, &f);
    const uint64_t legacy = VARYING_BITS_COLOR | VARYING_BIT_FOGC | VARYING_BITS_TEX_ANY;
    nir_shader_gather_info(raster, nir_shader_get_entrypoint(raster));

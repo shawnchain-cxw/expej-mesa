@@ -25,9 +25,16 @@ struct pvr_native_constant_stage {
    bool known[PVR_NATIVE_VERTEX_CONSTANT_DWORDS];
 };
 
+struct pvr_native_varying_constants {
+   unsigned count;
+   uint32_t words[PVR_NATIVE_VERTEX_CONSTANT_DWORDS];
+   BITSET_DECLARE(used, PVR_NATIVE_VERTEX_CONSTANT_DWORDS);
+};
+
 struct pvr_native_specialization {
    struct pvr_native_constant_stage vertex, fragment;
    const struct pvr_native_vertex_constants *mesh_inputs;
+   struct pvr_native_varying_constants *varyings;
 };
 
 pco_shader *pvr_native_compile_color_load(pco_ctx *ctx, enum pipe_format format, bool volume);
