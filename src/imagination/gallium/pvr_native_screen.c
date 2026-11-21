@@ -430,7 +430,7 @@ struct native_resource {
    struct native_depth_slice depth_zero, *depth_slices;
    struct pipe_scissor_state damage;
    struct pipe_scissor_state mip_base_box, mip_chain_box;
-   uint64_t mip_base_revision, mip_chain_revision;
+   uint64_t mip_base_revision, mip_chain_revision, mip_store_revision;
    uint32_t mip_chain_clear;
    unsigned mip_chain_last, mip_chain_fixed_from;
    uint64_t revision, opaque_alpha_revision;
@@ -6627,6 +6627,18 @@ static bool native_submit_draws_locked(struct native_screen *screen)
 
    struct native_color_snapshot *snapshot = &screen->snapshot;
    struct pipe_scissor_state store = batch->color_writeback;
+   const struct native_resource *first_color = batch->colors[0];
+   if (batch->mip_draw.maxx && !batch->external_shader_writes &&
+       first_color->mip_store_revision && first_color->mip_store_revision == first_color->revision) {
+      /* The preceding full clear reused the color already in memory outside
+       * the previous draw. Cover both draws, including tiles to erase. The
+       * PBE color clip is independent of the depth/stencil store. */
+      store = native_damage_union(first_color->mip_base_box, batch->mip_draw);
+      store.minx &= ~15u;
+      store.miny &= ~15u;
+      store.maxx = MIN2(ALIGN_POT(store.maxx, 16), first_color->base.width0);
+      store.maxy = MIN2(ALIGN_POT(store.maxy, 16), first_color->base.height0);
+   }
    if (batch->snapshot_initializes && batch->snapshot_damage.maxx &&
        snapshot->valid && snapshot->owner == batch->colors[0] &&
        snapshot->storage_revision == snapshot->owner->revision &&
@@ -9539,6 +9551,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        ctx->color_slice[0].format == color->base.format && !discard && !capture &&
        samples == 1 && !ctx->gs && !ctx->tes && !ctx->tcs && instances == 1 &&
        topology == PVR_NATIVE_TRI_LIST && !indexed && !split.first_count &&
+       rast && rast->fill_front == PIPE_POLYGON_MODE_FILL && rast->fill_back == PIPE_POLYGON_MODE_FILL &&
+       !rast->conservative_raster_mode &&
        !ctx->elements->has_instance_attributes && !fs->common.uses.side_effects &&
        !fs->common.uses.atomics && width == color->base.width0 && height == color->base.height0) {
       native_mesh_pixel_bounds(&screen->vertex_cache,ctx,&viewport,indices,draw->count,
@@ -11689,6 +11703,8 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
             const bool copy_storage_known = screen->snapshot_copy.target == target &&
                screen->snapshot_copy.storage_revision == target->revision;
             const bool known_mips = target->mip_chain_revision == target->revision;
+            const bool known_base = target->mip_base_revision &&
+                                    target->mip_base_revision == target->revision;
             target->revision = ++screen->resource_revision;
             if (screen->snapshot.owner == target && !clipped)
                screen->snapshot.active = false;
@@ -11765,6 +11781,9 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
                target->pristine_clear = false;
                continue;
             }
+            if (known_base && !slice.level && !clipped && !scissor &&
+                slice.format == target->base.format && target->clear_color[0] == rgba[0])
+               target->mip_store_revision = target->revision;
             memcpy(target->clear_color, rgba, sizeof(rgba));
             target->pending_clear = target->pristine_clear = true;
             if (known_mips && !slice.level && !clipped && !scissor &&

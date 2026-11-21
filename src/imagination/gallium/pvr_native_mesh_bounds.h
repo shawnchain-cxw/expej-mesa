@@ -125,7 +125,9 @@ native_mesh_pixel_bounds(struct native_vertex_cache *cache, const struct native_
    if (!ctx->vs || !ctx->elements || !ctx->has_viewport || ctx->invalid_viewport ||
        ctx->vertex_uniforms.dwords == 0 || !ctx->vs->info.first_ubo_is_default_ubo ||
        !cache->packed || cache->output_count != 1 || cache->vertices != count ||
-       !cache->index_size || indices != cache->bo.address + cache->index_offset)
+       !cache->index_size || indices != cache->bo.address + cache->index_offset ||
+       !(fabs(vp->scale[0]) <= 8192 && fabs(vp->scale[1]) <= 8192 &&
+         fabs(vp->translate[0]) <= 8192 && fabs(vp->translate[1]) <= 8192))
       return false;
    const nir_intrinsic_instr *pos = pvr_native_filter_output(ctx->vs, VARYING_SLOT_POS);
    if (!pos || pos->src[1].ssa->num_components != 4)
