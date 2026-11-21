@@ -383,6 +383,7 @@ struct native_screen {
    struct {
       uint32_t sync;
       bool pending;
+      bool private_mip_after_render;
    } copy_slots[8];
    unsigned copy_next;
    bool copy_is_tail, unpublished_writes;
@@ -2712,6 +2713,7 @@ static int native_transfer_copy_locked(struct native_screen *screen, struct nati
 
    native_clear_timestamp_tail(screen);
    screen->copy_slots[slot].pending = true;
+   screen->copy_slots[slot].private_mip_after_render = false;
    screen->copy_next = (slot + 1) % ARRAY_SIZE(screen->copy_slots);
    screen->copy_is_tail = true;
 #ifdef HAVE_POWERVR
@@ -6678,18 +6680,27 @@ static bool native_submit_draws_locked(struct native_screen *screen)
     * Geometry that only reads ordinary buffers can get ahead of the prior
     * fragment job if it cannot read that job's writes. Keep the full chain
     * across transfer, timestamp and priority boundaries. */
-   if (dependency && !screen->copy_is_tail && !screen->timestamp_tail &&
+   uint32_t fragment_wait = 0;
+   if (dependency && !screen->timestamp_tail &&
        !screen->order_next_render_after_tail &&
        previous->priority == priority && batch->geometry_can_overlap &&
-       !previous->external_shader_writes)
-      dependency = 0;
+       !previous->external_shader_writes) {
+      if (!screen->copy_is_tail) {
+         dependency = 0;
+      } else if (screen->copy_slots[native_last_copy_slot(screen)].private_mip_after_render) {
+         /* A private texture reduction can only affect the raster side of
+          * this batch. Both partial and final raster jobs need its writes. */
+         fragment_wait = dependency;
+         dependency = 0;
+      }
+   }
    struct native_render_target *target = native_overlapping_render_target(screen, draw_count, dependency);
    ready = ready && native_priority_render_init(screen, priority);
    int ret = ready ? pvr_native_render_submit_after(screen->fd, render->contexts[priority].handle,
       (struct drm_pvr_hwrt_data_ref){.set_handle = target->rt.handle,
                                    .data_index = render->target->index & 1},
       jobs, batch->flags, slot->geometry_sync, slot->fragment_sync,
-      dependency, waits, wait_count) : -EIO;
+      dependency, fragment_wait, waits, wait_count) : -EIO;
    for (unsigned i = 0; i < wait_count; i++)
       pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_DESTROY,
                        &(struct drm_syncobj_destroy){.handle = waits[i]});
@@ -10252,6 +10263,9 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
       return ret;
    if (async) {
       res->gpu_accessed = true;
+      screen->copy_slots[slot].private_mip_after_render =
+         dependency && !screen->copy_is_tail && !screen->timestamp_tail &&
+         !screen->order_next_render_after_tail;
       native_clear_timestamp_tail(screen);
       screen->copy_slots[slot].pending = true;
       screen->mip_descriptor_slot_plus_one = slot + 1;
