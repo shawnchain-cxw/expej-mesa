@@ -279,7 +279,7 @@ struct native_indexed_draw {
    uint64_t address;
    unsigned size, vertex_count, min_index;
    int32_t bias;
-   bool primitive_restart;
+   bool private_buffer, primitive_restart;
    uint32_t restart_index;
 };
 
@@ -5319,7 +5319,8 @@ static bool native_texel_buffer_state(const struct native_resource *buffer, enum
    if (!count)
       return false;
    const struct pvr_native_texture_info info = {
-      .address = buffer->bo.address + offset, .format = format,
+      .address = buffer->bo.address + offset,
+      .format = format,
       .width = native_texel_buffer_width, .height = DIV_ROUND_UP(count, native_texel_buffer_width),
       .pitch = native_texel_buffer_width * util_format_get_blocksize(format),
       .levels = 1, .wrap_s = 2, .wrap_t = 2,
@@ -5783,6 +5784,21 @@ static bool native_upload_packed_vertices(struct native_screen *screen, unsigned
    }
    free(packed);
    return ok;
+}
+
+/* Export takes the screen lock and drains pending draws before exposing a
+ * resource. A private buffer therefore cannot acquire a foreign producer
+ * while a batch using its current storage is being assembled. */
+static bool native_private_buffer(const struct native_resource *res)
+{
+   if (!res || res->base.target != PIPE_BUFFER ||
+       (res->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)))
+      return false;
+#ifdef HAVE_POWERVR
+   if (res->shared || res->scanout)
+      return false;
+#endif
+   return true;
 }
 
 static bool native_stable_buffer(const struct native_resource *res)
@@ -8727,6 +8743,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->tail += words;
       batch->index_room -= words;
       batch->inherited_draws++;
+      batch->external_fragment_only &= indexed->private_buffer;
       return true;
    }
    batch->inherited_vertex_limit = 0;
@@ -9162,6 +9179,11 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          return false;
    }
 
+   bool private_inputs = !indexed || indexed->private_buffer;
+   for (unsigned i = 0; private_inputs && i < stream_count; i++)
+      private_inputs = native_private_buffer(owners[i]);
+   if (ctx->vertex_uniforms.buffer)
+      private_inputs &= native_private_buffer((const struct native_resource *)ctx->vertex_uniforms.buffer);
    uint64_t indices = indexed ? indexed->address : 0;
    unsigned index_size = indexed ? indexed->size : 0;
    struct pvr_native_index_split split = {0};
@@ -9907,7 +9929,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
     * complete private copy of all vertex streams. Culling may replace the
     * index list with another driver-owned buffer in the same render slot. */
    batch->external_fragment_only = (!batch->count || batch->external_fragment_only) &&
-                                   batch->geometry_can_overlap && !indexed && packed_indices &&
+                                   batch->geometry_can_overlap && (private_inputs || (!indexed && packed_indices)) &&
                                    !ctx->tes && !ctx->tcs && !resources->vertex_ubos &&
                                    !capture && !geometry_query && !vs->common.uses.side_effects &&
                                    !vs->common.uses.atomics && !ctx->vs->info.writes_memory;
@@ -10816,6 +10838,7 @@ static bool native_index_range(struct native_screen *screen, const struct pipe_r
       return false;
    *indexed = (struct native_indexed_draw){
       .address = buffer->bo.address + offset,
+      .private_buffer = native_private_buffer(buffer),
       .size = size, .bias = draw->index_bias,
       .primitive_restart = restart, .restart_index = restart_index,
       .vertex_count = last + 1,
