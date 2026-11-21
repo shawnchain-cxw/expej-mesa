@@ -9688,7 +9688,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        topology == PVR_NATIVE_TRI_LIST && !indexed &&
        rast && rast->fill_front == PIPE_POLYGON_MODE_FILL && rast->fill_back == PIPE_POLYGON_MODE_FILL &&
        !rast->conservative_raster_mode &&
-       !ctx->elements->has_instance_attributes && !fs->common.uses.side_effects &&
+       !ve->has_instance_attributes && !fs->common.uses.side_effects &&
        !fs->common.uses.atomics && width == color->base.width0 && height == color->base.height0) {
       if (!native_projected_damage(screen->vertex_cache.cull, cull, &viewport,
                                    width, height, &batch->mip_draw))
