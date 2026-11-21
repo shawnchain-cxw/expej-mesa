@@ -633,6 +633,7 @@ static bool native_copy_color(struct pipe_context *base, struct pipe_resource *d
 static bool native_copy_color_region(struct native_screen *screen, struct native_resource *dst,
                                        struct native_resource *src, const struct pipe_box *box);
 static bool native_compute_decompress(struct pipe_context *base, struct native_resource *image);
+static struct native_resource native_mip_color_view(struct native_resource *res, unsigned level);
 static int native_transfer_mips_locked(struct native_screen *screen, struct native_resource *res,
                                        unsigned first, unsigned last, unsigned fixed_from);
 static bool native_blit_mipmap(struct pipe_context *base, struct native_resource *res,
@@ -849,7 +850,12 @@ static size_t native_mip_layout(const struct pipe_resource *texture, unsigned le
 
 static size_t native_image_offset(const struct native_resource *res, unsigned level, unsigned layer)
 {
-   return layer * res->image_layer_stride + (level ? native_mip_layout(&res->base, level, NULL) : 0);
+   size_t offset = level ? native_mip_layout(&res->base, level, NULL) : 0;
+   /* Each complete twiddled level advances past its Morton payload and
+    * one eight-byte compression entry per 8x8 RGBA8 block. */
+   if (res->compression_header && res->base.last_level)
+      offset += offset / 32;
+   return layer * res->image_layer_stride + offset;
 }
 
 static enum pvr_native_fbc_layout native_fbc_layout(const struct native_resource *res)
@@ -1414,6 +1420,15 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
          util_logbase2(util_next_power_of_two(templ->width0)) + 1 : 1;
       size = align(native_mip_layout(templ, levels, NULL), page_size);
    }
+   /* Smaller tail levels use a distinct hardware packing. Keep chains
+    * whose last image still occupies a full set of compression blocks. */
+   bool compressed_mips = templ->target == PIPE_TEXTURE_2D && templ->last_level &&
+      templ->format == PIPE_FORMAT_R8G8B8A8_UNORM && (bind & private_color) == private_color &&
+      !(bind & (external | PIPE_BIND_SHADER_IMAGE)) && samples == 1 &&
+      !(templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
+      u_minify(templ->width0, templ->last_level) >= 16 &&
+      u_minify(templ->height0, templ->last_level) >= 16 &&
+      pvr_get_packed_bvnc(&screen->info) == PVR_BVNC_PACK(36, 56, 104, 183);
    if (array || cube) {
       res->image_layer_stride = size;
       /* The shader's layer offset is calculated in a 32-bit register. */
@@ -1422,6 +1437,11 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
          return NULL;
       }
       size *= templ->array_size;
+   } else if (compressed_mips) {
+      size_t base_body = native_mip_layout(templ, 1, NULL);
+      res->compression_header = align(base_body / 32, page_size);
+      size = align(res->compression_header + native_image_offset(res, templ->last_level + 1, 0), page_size);
+      res->pending_clear = res->pristine_clear = true;
    } else if (!scanout_fbc && !volume &&
        (templ->format == PIPE_FORMAT_R8G8B8A8_UNORM || templ->format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
        /* Texture uploads would stage and copy the entire compressed image
@@ -1975,7 +1995,7 @@ static bool native_tracks_uploaded_alpha(const struct native_resource *res)
       return false;
 #endif
    return res->base.target == PIPE_TEXTURE_2D && res->twiddled &&
-          !res->compression_header && res->base.nr_samples <= 1 &&
+          (!res->compression_header || res->base.last_level) && res->base.nr_samples <= 1 &&
           res->base.nr_storage_samples <= 1 &&
           (res->base.bind & PIPE_BIND_SAMPLER_VIEW) &&
           !(res->base.bind & (PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
@@ -2036,6 +2056,8 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
        box->depth <= 0 || box->width <= 0 || box->height <= 0 ||
        (uint64_t)box->z + box->depth > util_num_layers(resource, level) ||
        (uint64_t)box->x + box->width > width || (uint64_t)box->y + box->height > height)
+      return NULL;
+   if (resource->last_level && res->compression_header && !native_compute_decompress(ctx, res))
       return NULL;
    struct native_transfer *mapping = calloc(1, sizeof(*mapping));
    if (!mapping)
@@ -3629,13 +3651,13 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
       return false;
    struct native_resource *res = (struct native_resource *)texture;
    if (texture->target == PIPE_TEXTURE_2D && (texture->bind & PIPE_BIND_RENDER_TARGET) &&
-       texture->format != PIPE_FORMAT_Z24X8_UNORM && res->twiddled && !res->compression_header) {
+       texture->format != PIPE_FORMAT_Z24X8_UNORM && res->twiddled) {
       unsigned gpu_last = base;
       unsigned transfer_last = last;
       /* A transfer descriptor costs more than the final few RGBA8 quads.
        * Materialize small private mip levels under one synchronization.
        */
-      bool mapped_private = res->bo.map && native_blit_rgba8(format) &&
+      bool mapped_private = (res->bo.map || res->compression_header) && native_blit_rgba8(format) &&
          !(texture->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_SHADER_IMAGE)) &&
          !(texture->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT));
 #ifdef HAVE_POWERVR
@@ -3659,7 +3681,7 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
          transfer_last--;
       }
       for (unsigned level = base + 1; level <= transfer_last; level++) {
-         if (native_mip_layout(texture, level, NULL) & 63)
+         if (native_image_offset(res, level, 0) & 63)
             break;
          gpu_last = level;
       }
@@ -3695,6 +3717,8 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
          base = gpu_last;
       }
       if (base == transfer_last && base < last) {
+         if (res->compression_header && !native_compute_decompress(ctx, res))
+            return false;
          mtx_lock(&screen->mutex);
          bool ready = native_finish_draws_locked(screen) && native_materialize_clear(screen, res);
          if (ready) {
@@ -10266,6 +10290,7 @@ native_compute_decompress(struct pipe_context *base, struct native_resource *ima
    const struct pipe_resource tmpl = {
       .target = PIPE_TEXTURE_2D, .format = image->base.format,
       .width0 = image->base.width0, .height0 = image->base.height0, .depth0 = 1, .array_size = 1,
+      .last_level = image->base.last_level,
       .bind = PIPE_BIND_SHADER_IMAGE | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
    };
    struct pipe_resource *storage = native_resource_create(base->screen, &tmpl);
@@ -10276,9 +10301,19 @@ native_compute_decompress(struct pipe_context *base, struct native_resource *ima
    if (ok) {
       mtx_lock(&screen->mutex);
       if (image->compression_header) {
-         ok = native_finish_draws_locked(screen) &&
-              native_color_blit_locked(screen, &copy, storage, &image->base, false) &&
-              native_finish_draws_locked(screen);
+         ok = native_finish_draws_locked(screen) && native_materialize_clear(screen, image);
+         if (!image->base.last_level && ok)
+            ok = native_color_blit_locked(screen, &copy, storage, &image->base, false);
+         else if (ok) {
+            for (unsigned level = 0; ok && level <= image->base.last_level; level++) {
+               struct native_resource src = native_mip_color_view(image, level);
+               struct native_resource dst = native_mip_color_view((struct native_resource *)storage, level);
+               ok = native_color_blit_locked(screen, &copy, &dst.base, &src.base, false);
+            }
+            copy.color[0] = NULL;
+            copy.fragment_samplers = (struct native_sampler_bindings){0};
+         }
+         ok = native_finish_draws_locked(screen) && ok;
          if (ok) {
             struct native_resource *plain = (struct native_resource *)storage;
             struct pvr_native_bo previous = image->bo;
@@ -10305,7 +10340,7 @@ static struct native_resource native_mip_color_view(struct native_resource *res,
    view.base.last_level = 0;
    view.opaque_alpha_revision = 0;
    view.opaque_alpha_levels = 0;
-   view.bo.address += native_mip_layout(&res->base, level, NULL);
+   view.bo.address += native_image_offset(res, level, 0);
    view.pending_clear = view.pristine_clear = false;
    return view;
 }
@@ -10422,7 +10457,7 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
       unsigned pds = pds_base + offset;
       uint64_t shared = descriptor_bo->address + offset + offsetof(struct native_mip_transfer_data, shared);
       const struct pvr_native_texture_info texture = {
-         .address = native_image_address(&src), .format = src.base.format,
+         .address = native_image_address(&src), .format = src.base.format, .fbc = native_fbc_layout(&src),
          .width = src.base.width0, .height = src.base.height0,
          .levels = 1, .swizzle = {bgra ? 2 : 0, 1, bgra ? 0 : 2, 3},
          .twiddled = true, .wrap_s = 2, .wrap_t = 2, .min_linear = !fixed,

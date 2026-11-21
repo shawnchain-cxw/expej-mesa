@@ -940,7 +940,7 @@ bool pvr_native_encode_texture(uint32_t state[PVR_NATIVE_TEXTURE_STATE_DWORDS],
        (info->array_layers && (!info->twiddled || info->array_layers > PVR_NATIVE_TEXTURE_ARRAY_LAYERS ||
                               info->depth_slices || info->fbc)) ||
        (info->cube && (!info->twiddled || width != height || info->fbc)) ||
-       (info->fbc && (cpp != 4 || info->mipmapped ||
+       (info->fbc && (cpp != 4 || (info->mipmapped && info->fbc != PVR_NATIVE_FBC_8X8) ||
                       !pvr_native_fbc_layout_supported(info->fbc, width, height, pitch) ||
                       info->twiddled != (info->fbc == PVR_NATIVE_FBC_8X8))) ||
        (!info->twiddled && ((pitch & 3) || pitch % cpp || pitch / cpp < width || pitch / cpp > 32768 ||
