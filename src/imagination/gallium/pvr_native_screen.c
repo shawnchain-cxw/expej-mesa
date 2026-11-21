@@ -331,6 +331,11 @@ struct native_snapshot_copy {
    uint64_t storage_revision;
 };
 
+struct native_channel_cache {
+   struct native_resource *image;
+   uint64_t revisions[2], addresses[2], observed[2];
+};
+
 struct native_screen {
    struct pipe_screen base;
    struct util_vma_heap general, visibility;
@@ -367,6 +372,7 @@ struct native_screen {
    struct native_vertex_cache vertex_cache;
    struct native_index_range index_ranges[256];
    uint64_t resource_revision;
+   struct native_channel_cache channel_cache;
    int fd;
    uint32_t vm, transfer, sync;
    uint32_t signaled_sync;
@@ -527,6 +533,12 @@ struct native_stream_output_target {
    unsigned stride;
 };
 
+struct native_fragment_state {
+   nir_shader *original, *packed;
+   unsigned rgb, red;
+   bool attempted, needs_opaque;
+};
+
 struct native_context {
    struct pipe_context base;
    enum native_priority priority;
@@ -563,6 +575,7 @@ struct native_context {
    uint32_t sample_mask;
    unsigned min_samples;
    const nir_shader *vs, *gs, *fs, *tcs, *tes;
+   struct native_fragment_state *fragment_state;
    unsigned patch_vertices;
    struct native_uniform_buffer tcs_ubos[PVR_NATIVE_UBO_COUNT + 1];
    struct native_uniform_buffer tes_ubos[PVR_NATIVE_UBO_COUNT + 1];
@@ -4539,9 +4552,26 @@ static void native_bind_gs(struct pipe_context *base, void *shader)
    ((struct native_context *)base)->gs = shader;
 }
 
-static void native_bind_fs(struct pipe_context *base, void *shader)
+static void *native_create_fs(struct pipe_context *base, const struct pipe_shader_state *state)
 {
-   ((struct native_context *)base)->fs = shader;
+   nir_shader *nir = native_create_shader(base, state);
+   if (!nir)
+      return NULL;
+   struct native_fragment_state *fs = rzalloc(nir, struct native_fragment_state);
+   if (!fs) {
+      ralloc_free(nir);
+      return NULL;
+   }
+   fs->original = nir;
+   return fs;
+}
+
+static void native_bind_fs(struct pipe_context *base, void *state)
+{
+   struct native_context *ctx = (struct native_context *)base;
+   struct native_fragment_state *fs = state;
+   ctx->fragment_state = fs;
+   ctx->fs = fs ? fs->original : NULL;
 }
 
 static void native_bind_tcs(struct pipe_context *base, void *shader)
@@ -4574,6 +4604,14 @@ static void native_delete_shader(struct pipe_context *base, void *shader)
       native_bind_tes(base, NULL);
    native_discard_shader_variants(ctx, shader);
    ralloc_free(shader);
+}
+
+static void native_delete_fs(struct pipe_context *base, void *state)
+{
+   struct native_fragment_state *fs = state;
+   if (fs->packed)
+      native_discard_shader_variants((struct native_context *)base, fs->packed);
+   native_delete_shader(base, fs->original);
 }
 
 static void *native_create_elements(struct pipe_context *base, unsigned count, const struct pipe_vertex_element *ve)
@@ -8258,13 +8296,126 @@ native_draw_defines_opaque_alpha(const struct native_context *ctx,
           ctx->viewport.translate[1] == color->base.height0 * 0.5f;
 }
 
-static bool native_draw_locked(struct native_screen *screen, struct native_context *ctx,
+static bool channel_wrap(unsigned wrap)
+{
+   return wrap == PIPE_TEX_WRAP_REPEAT || wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
+          wrap == PIPE_TEX_WRAP_MIRROR_REPEAT;
+}
+
+static bool channel_source(const struct native_screen *screen, const struct native_context *ctx,
+                           const struct pipe_sampler_view *view)
+{
+   if (!view || view->target != PIPE_TEXTURE_2D || !view->texture ||
+       view->texture->target != PIPE_TEXTURE_2D || view->format != view->texture->format ||
+       (view->format != PIPE_FORMAT_R8G8B8A8_UNORM && view->format != PIPE_FORMAT_R8G8B8X8_UNORM) ||
+       view->u.tex.first_level || view->u.tex.last_level != view->texture->last_level ||
+       view->u.tex.first_layer || view->u.tex.last_layer)
+      return false;
+   const struct native_resource *res = (const struct native_resource *)view->texture;
+   if (!native_owns_resource(&screen->base, &res->base) || !res->twiddled || res->compression_header ||
+       res->pending_clear || res->texture_maps || res->write_maps || !res->bo.map || !res->revision ||
+       res->base.nr_samples > 1 || res->base.nr_storage_samples > 1 || res->base.array_size != 1 ||
+       res->base.depth0 != 1 || !(res->base.bind & PIPE_BIND_SAMPLER_VIEW) ||
+       (res->base.bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)) ||
+       (res->base.flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) ||
+       (screen->snapshot.active && screen->snapshot.owner == res) || ctx->depth == &res->base)
+      return false;
+#ifdef HAVE_POWERVR
+   if (res->shared || res->scanout)
+      return false;
+#endif
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->color); ++i) {
+      if (ctx->color[i] == &res->base ||
+          (screen->render.batch.count && screen->render.batch.colors[i] == res))
+         return false;
+   }
+   return true;
+}
+
+/* Screen-local storage is private and bounded. Source revisions are unique
+ * across resources and writes. Drain prior GPU readers and writers before
+ * replacing a cached image. A changing pair uses the original bindings. */
+static struct native_resource *
+native_channel_image_locked(struct native_screen *screen, struct native_context *ctx,
+                            const struct native_fragment_state *fs)
+{
+   const struct native_sampler_bindings *bindings = &ctx->fragment_samplers;
+   const struct pipe_sampler_view *rgb = bindings->textures[fs->rgb];
+   const struct pipe_sampler_view *red = bindings->textures[fs->red];
+   const struct pipe_sampler_state *a = bindings->samplers[fs->rgb];
+   const struct pipe_sampler_state *b = bindings->samplers[fs->red];
+   if (!a || !b || (a != b && memcmp(a, b, sizeof(*a))) || a->compare_mode ||
+       a->unnormalized_coords || a->max_anisotropy > 1 || !channel_wrap(a->wrap_s) ||
+       !channel_wrap(a->wrap_t) || !channel_source(screen, ctx, rgb) ||
+       !channel_source(screen, ctx, red) || rgb->texture == red->texture ||
+       (fs->needs_opaque && native_sampler_swizzle(rgb->format, rgb->swizzle_a) != PIPE_SWIZZLE_1) ||
+       rgb->swizzle_r != PIPE_SWIZZLE_X || rgb->swizzle_g != PIPE_SWIZZLE_Y ||
+       rgb->swizzle_b != PIPE_SWIZZLE_Z || red->swizzle_r != PIPE_SWIZZLE_X ||
+       rgb->texture->width0 != red->texture->width0 || rgb->texture->height0 != red->texture->height0 ||
+       rgb->texture->last_level != red->texture->last_level)
+      return NULL;
+
+   const struct native_resource *x = (const struct native_resource *)rgb->texture;
+   const struct native_resource *y = (const struct native_resource *)red->texture;
+   struct native_channel_cache *cache = &screen->channel_cache;
+   if (cache->revisions[0] == x->revision && cache->revisions[1] == y->revision &&
+       cache->addresses[0] == x->bo.address && cache->addresses[1] == y->bo.address)
+      return cache->image;
+   /* Populate the first entry immediately, so stable shader specialization
+    * also starts on the first draw. Require reuse before replacing it. */
+   if (cache->image &&
+       (cache->observed[0] != x->revision || cache->observed[1] != y->revision)) {
+      cache->observed[0] = x->revision;
+      cache->observed[1] = y->revision;
+      return NULL;
+   }
+
+   size_t bytes = native_mip_layout(&x->base, x->base.last_level + 1, NULL);
+   if (!bytes || bytes > 4 * 1024 * 1024 || bytes > x->bo.size || bytes > y->bo.size ||
+       !native_finish_draws_locked(screen))
+      return NULL;
+   if (!cache->image) {
+      cache->image = calloc(1, sizeof(*cache->image));
+      if (!cache->image)
+         return NULL;
+   }
+   struct native_resource *image = cache->image;
+   if (image->bo.size < bytes) {
+      struct pvr_native_bo replacement = {0};
+      if (native_create_resource_bo_locked(screen, &replacement, align(bytes, page_size),
+                                           DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
+         return NULL;
+      native_compute_free_buffer(screen, &image->bo);
+      image->bo = replacement;
+   }
+   if (!image->bo.map)
+      return NULL;
+   image->base = (struct pipe_resource){
+      .screen = &screen->base, .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .bind = PIPE_BIND_SAMPLER_VIEW, .width0 = x->base.width0, .height0 = x->base.height0,
+      .depth0 = 1, .array_size = 1, .last_level = x->base.last_level,
+   };
+   image->twiddled = true;
+   image->image_layer_stride = x->image_layer_stride;
+   const uint32_t *color = x->bo.map, *scalar = y->bo.map;
+   uint32_t *packed = image->bo.map;
+   for (size_t i = 0; i < bytes / sizeof(*packed); ++i)
+      packed[i] = (color[i] & 0xffffffu) | (scalar[i] << 24);
+   image->revision = ++screen->resource_revision;
+   cache->revisions[0] = x->revision;
+   cache->revisions[1] = y->revision;
+   cache->addresses[0] = x->bo.address;
+   cache->addresses[1] = y->bo.address;
+   return image;
+}
+
+static bool native_emit_draw_locked(struct native_screen *screen, struct native_context *ctx,
                                const uint64_t *scratch,
                                const struct pipe_draw_start_count_bias *draw,
                                enum pvr_native_topology topology,
                                const struct native_indexed_draw *indexed, const struct pipe_draw_info *draw_info,
                                unsigned gs_primitive_base, unsigned gs_invocation, unsigned gs_first_vertex,
-                               unsigned draw_instance)
+                               unsigned draw_instance, bool *compile_failed)
 {
    const struct native_vertex_elements *ve = ctx->elements ? ctx->elements : &native_empty_elements;
    enum pvr_native_topology raster_topology = topology;
@@ -8501,8 +8652,10 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
          }
       }
    }
-   if (!pair)
+   if (!pair) {
+      *compile_failed = true;
       return native_draw_failure("shader compilation or layout");
+   }
    if (!indexed && !robust_vertex_fetch && !batch->count && stream_count && !needs_vertex_id &&
        !ctx->gs && !ctx->tcs && !ctx->tes && !ve->has_instance_attributes && !ctx->xfb_count &&
        !ctx->vs->info.writes_memory && !depth_clamp && !ctx->variants[0]->stippled &&
@@ -9425,6 +9578,61 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
 /* Bin the tiles whose physical contents still differ from the snapshot.
  * The coverage draw has no color writes. The normal attachment background
  * program loads the cached pixels before any application fragments run. */
+static bool native_draw_locked(struct native_screen *screen, struct native_context *ctx,
+                               const uint64_t *scratch,
+                               const struct pipe_draw_start_count_bias *draw,
+                               enum pvr_native_topology topology,
+                               const struct native_indexed_draw *indexed, const struct pipe_draw_info *draw_info,
+                               unsigned gs_primitive_base, unsigned gs_invocation, unsigned gs_first_vertex,
+                               unsigned draw_instance)
+{
+   struct native_fragment_state *fs = ctx->fragment_state;
+   struct native_resource *image = NULL;
+   if (fs && ctx->fs == fs->original && ctx->vs && !ctx->gs && !ctx->tcs && !ctx->tes &&
+       !ctx->vs->info.writes_memory && !ctx->fs->info.writes_memory &&
+       fs->original->info.num_textures >= 2) {
+      if (!fs->attempted) {
+         fs->attempted = true;
+         uint32_t opaque_views = 0;
+         for (unsigned i = 0; i < PVR_NATIVE_SAMPLERS; ++i) {
+            const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[i];
+            if (view && native_sampler_swizzle(view->format, view->swizzle_a) == PIPE_SWIZZLE_1)
+               opaque_views |= BITFIELD_BIT(i);
+         }
+         fs->packed = pvr_native_pack_sample_channels(fs->original, opaque_views,
+                                                       &fs->rgb, &fs->red, &fs->needs_opaque);
+         if (fs->packed)
+            ralloc_steal(fs, fs->packed);
+      }
+      if (fs->packed)
+         image = native_channel_image_locked(screen, ctx, fs);
+   }
+   bool failed = false;
+   struct pipe_sampler_view view;
+   struct pipe_sampler_view *original = NULL;
+   if (image) {
+      original = ctx->fragment_samplers.textures[fs->rgb];
+      view = *original;
+      view.texture = &image->base;
+      view.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      view.swizzle_a = PIPE_SWIZZLE_W;
+      ctx->fragment_samplers.textures[fs->rgb] = &view;
+      ctx->fs = fs->packed;
+   }
+   bool ok = native_emit_draw_locked(screen, ctx, scratch, draw, topology, indexed, draw_info,
+                                     gs_primitive_base, gs_invocation, gs_first_vertex,
+                                     draw_instance, &failed);
+   if (image) {
+      ctx->fs = fs->original;
+      ctx->fragment_samplers.textures[fs->rgb] = original;
+      if (failed)
+         ok = native_emit_draw_locked(screen, ctx, scratch, draw, topology, indexed, draw_info,
+                                      gs_primitive_base, gs_invocation, gs_first_vertex,
+                                      draw_instance, &failed);
+   }
+   return ok;
+}
+
 static bool
 native_add_snapshot_coverage(struct native_screen *screen, struct native_context *ctx)
 {
@@ -11524,7 +11732,7 @@ static struct pipe_context *native_context_create(struct pipe_screen *base, void
    ctx->base.set_stream_output_targets = native_set_stream_output_targets;
    ctx->base.stream_output_target_offset = native_stream_output_offset;
    ctx->base.create_vs_state = native_create_shader;
-   ctx->base.create_fs_state = native_create_shader;
+   ctx->base.create_fs_state = native_create_fs;
    ctx->base.create_gs_state = native_create_shader;
    ctx->base.create_tcs_state = native_create_shader;
    ctx->base.create_tes_state = native_create_shader;
@@ -11538,7 +11746,7 @@ static struct pipe_context *native_context_create(struct pipe_screen *base, void
    ctx->base.bind_fs_state = native_bind_fs;
    ctx->base.bind_gs_state = native_bind_gs;
    ctx->base.delete_vs_state = native_delete_shader;
-   ctx->base.delete_fs_state = native_delete_shader;
+   ctx->base.delete_fs_state = native_delete_fs;
    ctx->base.delete_gs_state = native_delete_shader;
    ctx->base.create_vertex_elements_state = native_create_elements;
    ctx->base.bind_vertex_elements_state = native_bind_elements;
@@ -11605,6 +11813,10 @@ static void native_screen_destroy(struct pipe_screen *base)
    struct native_screen *screen = (struct native_screen *)base;
    native_finish_draws_locked(screen);
    native_compute_fini(screen);
+   if (screen->channel_cache.image) {
+      native_compute_free_buffer(screen, &screen->channel_cache.image->bo);
+      free(screen->channel_cache.image);
+   }
    native_compute_free_buffer(screen, &screen->vertex_spill.bo);
    native_compute_free_buffer(screen, &screen->fragment_spill.bo);
    native_compute_free_buffer(screen, &screen->geometry_spill.bo);

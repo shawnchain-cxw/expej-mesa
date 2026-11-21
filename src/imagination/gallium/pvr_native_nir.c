@@ -112,6 +112,146 @@ native_lower_sampler_offsets(nir_shader *shader)
    }
 }
 
+/* Scalarization exposes the live component mask, but it need not change the
+ * arithmetic handed to the backend. Apply the proven replacement to a fresh
+ * clone after confirming both bindings are unique and ordered there too. */
+static nir_shader *
+native_apply_channel_pair(const nir_shader *source, unsigned rgb_slot, unsigned red_slot, bool opaque)
+{
+   nir_shader *result = nir_shader_clone(NULL, source);
+   if (!result)
+      return NULL;
+   nir_tex_instr *rgb = NULL, *red = NULL;
+   nir_foreach_function_impl(impl, result) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->texture_index == rgb_slot) {
+               if (rgb || red)
+                  goto fail;
+               rgb = tex;
+            }
+            if (tex->texture_index == red_slot) {
+               if (!rgb || red || rgb->instr.block != block)
+                  goto fail;
+               red = tex;
+            }
+         }
+      }
+   }
+   if (!red)
+      goto fail;
+   nir_builder b = nir_builder_at(nir_after_instr(&rgb->instr));
+   if (opaque) {
+      /* The original view supplied one to the old alpha consumers. Keep
+       * those uses distinct from the new alpha read of the private image. */
+      nir_def *original = nir_vec4(&b, nir_channel(&b, &rgb->def, 0), nir_channel(&b, &rgb->def, 1),
+                                   nir_channel(&b, &rgb->def, 2), nir_imm_float(&b, 1));
+      nir_def_rewrite_uses_after(&rgb->def, original);
+   }
+   b.cursor = nir_before_instr(&red->instr);
+   nir_def *alpha = nir_channel(&b, &rgb->def, 3);
+   nir_def_replace(&red->def, nir_replicate(&b, alpha, 4));
+   nir_shader_gather_info(result, nir_shader_get_entrypoint(result));
+   return result;
+fail:
+   ralloc_free(result);
+   return NULL;
+}
+
+/* The combined fetch occupies the original RGB fetch's position. Each bound
+ * slot is referenced exactly once, with the same implicit derivatives and
+ * the same SSA coordinate. The original shader remains available for any
+ * bindings for which one RGBA image cannot represent these two fetches. */
+nir_shader *
+pvr_native_pack_sample_channels(const nir_shader *source, uint32_t opaque_views,
+                                unsigned *rgb_slot, unsigned *red_slot, bool *needs_opaque)
+{
+   if (source->info.stage != MESA_SHADER_FRAGMENT || source->info.writes_memory ||
+       source->info.num_textures < 2)
+      return NULL;
+
+   nir_shader *shader = nir_shader_clone(NULL, source);
+   if (!shader)
+      return NULL;
+   nir_lower_alu_to_scalar(shader, NULL, NULL);
+   nir_opt_copy_prop(shader);
+   nir_opt_cse(shader);
+   nir_opt_dce(shader);
+
+   unsigned seen = 0, repeated = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   if (!impl)
+      goto fail;
+   nir_foreach_function_impl(fn, shader) {
+      if (fn != impl)
+         goto fail;
+   }
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         if (tex->texture_index >= PVR_NATIVE_SAMPLERS || tex->sampler_index != tex->texture_index)
+            goto fail;
+         for (unsigned i = 0; i < tex->num_srcs; ++i) {
+            switch (tex->src[i].src_type) {
+            case nir_tex_src_coord: case nir_tex_src_lod: case nir_tex_src_bias:
+            case nir_tex_src_ddx: case nir_tex_src_ddy: case nir_tex_src_offset:
+            case nir_tex_src_projector: case nir_tex_src_comparator: case nir_tex_src_ms_index:
+               break;
+            default:
+               goto fail;
+            }
+         }
+         unsigned bit = BITFIELD_BIT(tex->texture_index);
+         repeated |= seen & bit;
+         seen |= bit;
+      }
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_tex_instr *rgb[PVR_NATIVE_SAMPLERS];
+      unsigned count = 0;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         if (tex->op != nir_texop_tex || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+             tex->is_array || tex->is_shadow || tex->is_sparse || tex->embedded_sampler ||
+             tex->texture_non_uniform || tex->sampler_non_uniform || tex->skip_helpers ||
+             tex->array_is_lowered_cube || tex->backend_flags || tex->coord_components != 2 ||
+             tex->num_srcs != 1 || tex->src[0].src_type != nir_tex_src_coord ||
+             tex->dest_type != nir_type_float32 || tex->def.num_components != 4 ||
+             tex->def.bit_size != 32 || (repeated & BITFIELD_BIT(tex->texture_index)))
+            continue;
+         nir_component_mask_t used = nir_def_components_read(&tex->def);
+         if (used == 7 || (used == 15 && (opaque_views & BITFIELD_BIT(tex->texture_index)))) {
+            rgb[count++] = tex;
+         } else if (used == 1) {
+            /* Prefer the nearest eligible producer to avoid keeping the
+             * packed fourth word live across unrelated computations. */
+            for (unsigned n = count; n > 0; --n) {
+               nir_tex_instr *color = rgb[n - 1];
+               if (color->src[0].src.ssa != tex->src[0].src.ssa ||
+                   color->can_speculate != tex->can_speculate)
+                  continue;
+               *rgb_slot = color->texture_index;
+               *red_slot = tex->texture_index;
+               *needs_opaque = nir_def_components_read(&color->def) & 8;
+               ralloc_free(shader);
+               return native_apply_channel_pair(source, *rgb_slot, *red_slot, *needs_opaque);
+            }
+         }
+      }
+   }
+fail:
+   ralloc_free(shader);
+   return NULL;
+}
+
 static bool native_textures(nir_shader *shader, uint32_t *mask, uint32_t *arrays, uint32_t *gathers)
 {
    /* Sampler declarations and lowered instructions can both contribute to

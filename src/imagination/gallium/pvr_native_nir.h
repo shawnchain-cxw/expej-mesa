@@ -11,6 +11,9 @@
 struct pipe_blend_state;
 struct pipe_poly_stipple;
 
+nir_shader *pvr_native_pack_sample_channels(const nir_shader *source, uint32_t opaque_views,
+                                            unsigned *rgb_slot, unsigned *red_slot, bool *needs_opaque);
+
 struct pvr_native_vertex_constants {
    uint32_t mask;
    uint8_t components[PVR_NATIVE_VERTEX_STREAMS];
