@@ -489,6 +489,7 @@ O_MUTEX = hw_op('mutex', [OM_MUTEX_OP], 0, 1)
 
 # Combination (> 1 instructions per group).
 O_SCMP = hw_op('scmp', OM_ALU + [OM_TST_OP_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+O_SCMP_COMPLEMENTS = hw_op('scmp.complements', OM_ALU + [OM_TST_OP_MAIN], 2, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_BCMP = hw_op('bcmp', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_BCMP_P0 = pseudo_op('bcmp.p0', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 2, 2, [], O_BCMP.src_mods)
 O_BCSEL = hw_op('bcsel', OM_ALU, 1, 3, [], [[], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])

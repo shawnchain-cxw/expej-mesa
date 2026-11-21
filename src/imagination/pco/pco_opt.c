@@ -1008,6 +1008,11 @@ static bool compare_zero_motion_instr(pco_instr *instr)
    unsigned sources;
    switch (instr->op) {
    case PCO_OP_BCSEL: sources = 3; break;
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+      sources = 2;
+      allowed = BITFIELD64_BIT(PCO_OP_MOD_TST_TYPE_MAIN);
+      break;
    case PCO_OP_SCMP:
       if (!instr->parent_func->parent_shader->data.common.native_texture_fetch)
          return false;
@@ -1100,6 +1105,52 @@ static bool bypass_complemented_compare(pco_instr *select, struct compare_zero_i
    info[inverted.val].uses = 0;
    pco_instr_delete(invert);
    return true;
+}
+
+/* One F32 TST can feed both destinations of MOVC. Use the same predicate
+ * for both words, including unordered inputs. The second port simply swaps
+ * +0.0 and +1.0. Only cross unconditional, side-effect-free SSA operations.
+ */
+static bool pair_complementary_scmp(pco_instr *inverse, struct compare_zero_info *info)
+{
+   if (inverse->op != PCO_OP_BCMP_ZSEL_TRUE ||
+       pco_instr_get_tst_type_main(inverse) != PCO_TST_TYPE_MAIN_F32 ||
+       !pco_refs_are_equal(inverse->src[2], pco_fone, true))
+      return false;
+
+   enum pco_tst_op_main test = pco_instr_get_tst_op_main(inverse);
+   for (unsigned direction = 0; direction < 2; ++direction) {
+      pco_instr *other = inverse;
+      for (unsigned distance = 0; distance < 16; ++distance) {
+         other = direction ? pco_next_instr(other) : pco_prev_instr(other);
+         if (!other || other->parent_block != inverse->parent_block)
+            break;
+         /* These combined comparisons were only just built from the checked
+          * scalar operations. Neither has an implicit predicate destination.
+          */
+         if (other->op == PCO_OP_SCMP_COMPLEMENTS ||
+             other->op == PCO_OP_BCMP_ZSEL_TRUE || other->op == PCO_OP_BCMP_ZSEL_FALSE)
+            continue;
+         if (!compare_zero_motion_instr(other))
+            break;
+         if (other->op != PCO_OP_SCMP || pco_instr_get_tst_op_main(other) != test ||
+             !pco_refs_are_equal(other->src[0], inverse->src[0], true) ||
+             !pco_refs_are_equal(other->src[1], inverse->src[1], true))
+            continue;
+
+         pco_builder b = pco_builder_create(inverse->parent_func,
+                            pco_cursor_before_instr(direction ? inverse : other));
+         pco_instr *pair = pco_scmp_complements(&b, other->dest[0], inverse->dest[0],
+                                                other->src[0], other->src[1],
+                                                .tst_op_main = test);
+         info[other->dest[0].val].def = pair;
+         info[inverse->dest[0].val].def = pair;
+         pco_instr_delete(other);
+         pco_instr_delete(inverse);
+         return true;
+      }
+   }
+   return false;
 }
 
 static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and)
@@ -1209,6 +1260,12 @@ static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and
       input->uses = 0;
       pco_instr_delete(cmp);
       progress = true;
+   }
+   if (shader->data.common.native_texture_fetch) {
+      for (unsigned id = 0; id < func->next_ssa; id++) {
+         if (info[id].def && info[id].def->op == PCO_OP_BCMP_ZSEL_TRUE)
+            progress |= pair_complementary_scmp(info[id].def, info);
+      }
    }
 done:
    ralloc_free(info);
