@@ -260,6 +260,10 @@ typedef struct _pco_instr {
    unsigned num_dests;
    pco_ref *dest;
    unsigned num_srcs;
+   /* Only the three operations of an iterator destination reuse fence carry
+    * its target through lowering. A completion fence never carries it.
+    */
+   const pco_instr *reuse_fence_target;
    /* Compiler-only permission for an ordinary SMP; never encoded directly. */
    bool omit_sample_alpha;
    /* The originating NIR arithmetic permits commuting its first two inputs. */

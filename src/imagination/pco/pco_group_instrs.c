@@ -211,7 +211,11 @@ static void pco_instr_to_igrp(pco_builder *b,
       instr->op = PCO_OP_MBYP;
       instr->num_srcs = instr->num_dests = 1;
    }
+   const pco_instr *flush_target =
+      instr->op == PCO_OP_FLUSH_P0 ? instr->reuse_fence_target : NULL;
    pco_map_igrp(igrp, instr);
+   if (flush_target)
+      igrp->instrs[PCO_OP_PHASE_0]->reuse_fence_target = flush_target;
    if (copy_pair) {
       assert(igrp->hdr.oporg == PCO_OPORG_P0 && !igrp->hdr.w1p);
       igrp->hdr.w1p = true;
@@ -10620,6 +10624,205 @@ static bool reuse_dead_vertex_inputs(pco_igrp *last, unsigned *offset_bytes)
    return true;
 }
 
+/* A destination fence can be removed when the iterator writes previously
+ * unused physical registers. Do the rename on the final groups: an earlier
+ * pass cannot predict which scratch words a later scheduler will reuse.
+ */
+static bool below_iterator_padding(pco_ref ref, unsigned first)
+{
+   return !pco_ref_is_idx_reg(ref) &&
+          (!pco_ref_is_temp(ref) ||
+           (pco_ref_get_bits(ref) == 32 && ref.val + pco_ref_get_chans(ref) <= first));
+}
+
+static bool iterator_prefix_group(pco_igrp *g, unsigned first)
+{
+   for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s)
+      if (!below_iterator_padding(g->srcs.s[s], first))
+         return false;
+   for (unsigned w = 0; w < ARRAY_SIZE(g->dests.w); ++w)
+      if (!below_iterator_padding(g->dests.w[w], first))
+         return false;
+   if (g->hdr.alutype != PCO_ALUTYPE_CONTROL && (g->hdr.rpt != 1 || g->hdr.atom))
+      return false;
+
+   pco_foreach_phase_in_igrp (g, phase) {
+      pco_instr *i = g->instrs[phase];
+      pco_foreach_instr_src (src, i)
+         if (!below_iterator_padding(*src, first))
+            return false;
+      pco_foreach_instr_dest (dst, i)
+         if (!below_iterator_padding(*dst, first))
+            return false;
+      switch (i->op) {
+      case PCO_OP_DITR: case PCO_OP_DITRP: {
+         unsigned count = i->op == PCO_OP_DITR ? 2 : 3;
+         if (pco_instr_get_f16(i) || !pco_ref_is_imm(i->src[count]) ||
+             !output_sat_temp(i->dest[0], pco_ref_get_imm(i->src[count])))
+            return false;
+         break;
+      }
+      case PCO_OP_SMP: {
+         /* The group backend routes the result through S4. Reuse the SMP
+          * mode/width checks with the actual routed physical operands.
+          */
+         pco_instr sample = *i;
+         pco_ref src[] = { i->src[0], g->srcs.s[0], g->srcs.s[1], g->srcs.s[2],
+                           g->srcs.s[3], i->src[5] };
+         sample.src = src;
+         sample.dest = &g->srcs.s[4];
+         if (!has_known_reuse_spans(&sample))
+            return false;
+         break;
+      }
+      case PCO_OP_ITRSMP:
+         if (!has_known_reuse_spans(i))
+            return false;
+         break;
+      case PCO_OP_WDF: case PCO_OP_FADD: case PCO_OP_FMUL: case PCO_OP_FMAD:
+      case PCO_OP_MBYP: case PCO_OP_FRCP: case PCO_OP_FRSQ: case PCO_OP_FLOG:
+      case PCO_OP_FEXP: case PCO_OP_TST: case PCO_OP_MOVC: case PCO_OP_PCK:
+      case PCO_OP_BBYP0BM_IMM32:
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+/* Old words stop referring to the result after the first unconditional
+ * scalar write. Group sources are read before either writeback. Keep a
+ * packed or repeated operand intact if it contains any still-live word.
+ */
+static bool rename_iterator_suffix(pco_igrp *target, pco_ref old, unsigned first,
+                                   bool apply)
+{
+   unsigned live = BITFIELD_MASK(pco_ref_get_chans(old));
+   for (pco_igrp *g = pco_next_igrp(target); g; g = pco_next_igrp(g)) {
+      if (g->hdr.alutype != PCO_ALUTYPE_MAIN || g->hdr.cc != PCO_CC_E1_ZX || g->hdr.atom)
+         return false;
+      pco_foreach_phase_in_igrp (g, phase) {
+         pco_instr *i = g->instrs[phase];
+         switch (i->op) {
+         case PCO_OP_FADD: case PCO_OP_FMUL: case PCO_OP_FMAD: case PCO_OP_MBYP:
+         case PCO_OP_FRCP: case PCO_OP_FRSQ: case PCO_OP_FLOG: case PCO_OP_FEXP:
+            if (g->hdr.rpt != 1)
+               return false;
+            break;
+         case PCO_OP_PCK:
+            if (g->hdr.rpt != 1 && (!g->hdr.end ||
+                !pco_ref_is_reg(g->dests.w[0]) ||
+                pco_ref_get_reg_class(g->dests.w[0]) != PCO_REG_CLASS_PIXOUT ||
+                !pco_ref_is_null(g->dests.w[1])))
+               return false;
+            break;
+         default:
+            return false;
+         }
+         pco_foreach_instr_src (src, i)
+            if (pco_ref_is_temp(*src) || pco_ref_is_idx_reg(*src) || pco_ref_is_pred(*src))
+               return false;
+         pco_foreach_instr_dest (dst, i)
+            if (pco_ref_is_temp(*dst) || pco_ref_is_idx_reg(*dst) || pco_ref_is_pred(*dst))
+               return false;
+      }
+      for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s) {
+         pco_ref *src = &g->srcs.s[s];
+         if (!below_iterator_padding(*src, first))
+            return false;
+         if (!pco_ref_is_temp(*src))
+            continue;
+         if (pco_ref_get_chans(*src) < g->hdr.rpt)
+            return false;
+         for (unsigned c = 0; c < pco_ref_get_chans(old); ++c) {
+            pco_ref word = pco_ref_hwreg(old.val + c, PCO_REG_CLASS_TEMP);
+            if (!(live & BITFIELD_BIT(c)) || !overlaps_temp(*src, word))
+               continue;
+            if (pco_ref_get_chans(*src) != 1 || g->hdr.rpt != 1)
+               return false;
+            if (apply)
+               src->val = first + c;
+            break;
+         }
+      }
+      for (unsigned w = 0; w < ARRAY_SIZE(g->dests.w); ++w) {
+         pco_ref dst = g->dests.w[w];
+         if (!below_iterator_padding(dst, first))
+            return false;
+         if (overlaps_temp(dst, old)) {
+            if (!output_sat_temp(dst, 1) || g->hdr.rpt != 1)
+               return false;
+            live &= ~BITFIELD_BIT(dst.val - old.val);
+         }
+      }
+   }
+   return true;
+}
+
+static void rename_final_iterator_result(pco_block *block, unsigned *offset)
+{
+   pco_func *func = block->parent_func;
+   unsigned first = func->temps;
+   if (!(first % 4) || first >= 64 || func->num_params ||
+       func->type != PCO_FUNC_TYPE_ENTRYPOINT || func->parent_shader->data.common.spilled_temps)
+      return;
+   pco_foreach_igrp_in_block (flush, block) {
+      pco_instr *alu = flush->instrs[PCO_OP_PHASE_0];
+      const pco_instr *marked = alu ? alu->reuse_fence_target : NULL;
+      if (!marked || alu->op != PCO_OP_IMADD32) {
+         if (!iterator_prefix_group(flush, first))
+            return;
+         continue;
+      }
+      pco_igrp *yes = pco_next_igrp(flush), *no = pco_next_igrp(yes);
+      pco_igrp *target = pco_next_igrp(no);
+      if (!target || target->hdr.alutype != PCO_ALUTYPE_CONTROL ||
+          target->instrs[PCO_OP_PHASE_CTRL] != marked ||
+          yes->hdr.alutype != PCO_ALUTYPE_CONTROL || no->hdr.alutype != PCO_ALUTYPE_CONTROL ||
+          yes->hdr.cc != PCO_CC_E1_Z1 || no->hdr.cc != PCO_CC_E1_Z0)
+         return;
+      pco_instr *br1 = yes->instrs[PCO_OP_PHASE_CTRL], *br2 = no->instrs[PCO_OP_PHASE_CTRL];
+      pco_instr *iter = target->instrs[PCO_OP_PHASE_CTRL];
+      if (br1->op != PCO_OP_BR_NEXT || br2->op != PCO_OP_BR_NEXT ||
+          br1->reuse_fence_target != iter || br2->reuse_fence_target != iter ||
+          iter->op != PCO_OP_ITRSMP || !pco_instr_has_default_exec(iter) ||
+          !has_known_reuse_spans(iter) ||
+          flush->hdr.alutype != PCO_ALUTYPE_MAIN || flush->hdr.oporg != PCO_OPORG_P0_P2 ||
+          flush->hdr.end || flush->hdr.atom || flush->hdr.olchk || flush->hdr.rpt != 1 ||
+          flush->hdr.cc != PCO_CC_E1_ZX || flush->hdr.w0p || flush->hdr.w1p ||
+          !flush->instrs[PCO_OP_PHASE_2_TST] ||
+          flush->instrs[PCO_OP_PHASE_2_TST]->op != PCO_OP_TST)
+         return;
+      pco_foreach_phase_in_igrp (flush, phase)
+         if (phase != PCO_OP_PHASE_0 && phase != PCO_OP_PHASE_2_TST)
+            return;
+
+      pco_ref old = iter->dest[0];
+      unsigned count = pco_ref_get_chans(old);
+      if (!output_sat_temp(old, count) || old.val + count > first ||
+          first + count > ALIGN_POT(first, 4) ||
+          !rename_iterator_suffix(target, old, first, false))
+         return;
+      rename_iterator_suffix(target, old, first, true);
+      iter->dest[0].val = first;
+      target->variant.instr[PCO_OP_PHASE_CTRL].control = pco_itrsmp_variant(iter);
+      func->temps = func->parent_shader->data.common.temps = first + count;
+      unsigned start_offset = pco_first_igrp(block)->enc.offset;
+      pco_igrp *fence[] = { flush, yes, no };
+      for (unsigned n = 0; n < ARRAY_SIZE(fence); ++n) {
+         list_del(&fence[n]->link);
+         ralloc_free(fence[n]);
+      }
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (g, block)
+         g->index = index++;
+      pco_first_igrp(block)->enc.offset = start_offset;
+      recalculate_group_layout(block, offset);
+      return;
+   }
+}
+
 bool pco_group_instrs(pco_shader *shader)
 {
    pco_builder b;
@@ -10832,6 +11035,10 @@ bool pco_group_instrs(pco_shader *shader)
          igrp = forward_vertex_outputs(igrp, &offset_bytes);
          reuse_dead_vertex_inputs(igrp, &offset_bytes);
       }
+      if (shader->stage == MESA_SHADER_FRAGMENT && !shader->is_internal &&
+          shader->data.fs.native_iterated_sampling && list_is_singular(&shader->funcs) &&
+          list_is_singular(&func->body) && pco_cf_node_head(&func->body) == &igrp->parent_block->cf_node)
+         rename_final_iterator_result(igrp->parent_block, &offset_bytes);
       calc_align_padding(igrp, &offset_bytes);
    }
 

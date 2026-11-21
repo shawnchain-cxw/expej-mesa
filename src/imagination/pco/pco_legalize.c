@@ -293,9 +293,11 @@ static bool legalize_fence(pco_instr *instr)
    pco_builder b =
       pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
 
-   pco_flush_p0(&b);
-   pco_br_next(&b, .exec_cnd = PCO_EXEC_CND_E1_Z1);
-   pco_br_next(&b, .exec_cnd = PCO_EXEC_CND_E1_Z0);
+   pco_flush_p0(&b)->reuse_fence_target = instr->reuse_fence_target;
+   pco_br_next(&b, .exec_cnd = PCO_EXEC_CND_E1_Z1)->reuse_fence_target =
+      instr->reuse_fence_target;
+   pco_br_next(&b, .exec_cnd = PCO_EXEC_CND_E1_Z0)->reuse_fence_target =
+      instr->reuse_fence_target;
 
    pco_instr_delete(instr);
 
@@ -618,7 +620,10 @@ static bool try_legalize_ditr_fence(pco_instr *instr)
    if (ditr_needs_pre_fence(instr)) {
       pco_builder b =
          pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
-      pco_fence(&b);
+      pco_instr *fence = pco_fence(&b);
+      if (instr->op == PCO_OP_ITRSMP && pco_instr_get_sched(instr) == PCO_SCHED_WDF &&
+          debug_get_bool_option("PCO_DITR_PREFENCE_OPT", true))
+         fence->reuse_fence_target = instr;
       progress = true;
    }
 
