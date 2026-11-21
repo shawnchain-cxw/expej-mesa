@@ -123,6 +123,8 @@ enum {
    client_slot_count = full_render_slots + short_render_slots * short_render_draws / client_slot_draws,
    render_slots = full_render_slots + short_render_slots,
    render_draws = full_render_slots * full_render_draws + short_render_slots * short_render_draws,
+   local_draws_per_slot = 8,
+   shared_command_draws = render_draws - render_slots * local_draws_per_slot,
    usc_cache_offset = render_draws * usc_slot_size, usc_cache_slots = 64,
    large_usc_offset = 0x5000000,
    large_usc_slot_size = 1024 * 1024,
@@ -135,7 +137,8 @@ enum {
 static_assert(render_usc + usc_cache_offset + usc_cache_slots * shader_slot <= large_usc_offset,
               "The draw USC arena must end before the large shader arena.");
 
-static_assert(batch_draw_limit <= render_draws, "A batch must fit in the command ring.");
+static_assert(batch_draw_limit - local_draws_per_slot <= shared_command_draws,
+              "A batch must fit in the command arena.");
 static_assert(render_slots <= UINT8_MAX, "Command owners are byte-sized render slot IDs.");
 
 struct native_render_target {
@@ -252,7 +255,7 @@ struct native_render {
    } mrt_eot[PVR_NATIVE_COLOR_ATTACHMENTS + 1][PVR_NATIVE_TILE_BUFFERS + 1];
    uint64_t va, contexts_va, rt_start, rt_sequence;
    unsigned next_slot, slot_count, command_cursor;
-   uint8_t command_owner[render_draws];
+   uint8_t command_owner[shared_command_draws];
    struct native_render_target overlap_target;
 };
 
@@ -6917,11 +6920,11 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    screen->order_next_render_after_tail = false;
    screen->copy_is_tail = false;
    slot->first_command = render->command_cursor;
-   slot->command_count = draw_count;
-   unsigned before_wrap = MIN2(draw_count, render_draws - slot->first_command);
+   slot->command_count = draw_count - MIN2(draw_count, local_draws_per_slot);
+   unsigned before_wrap = MIN2(slot->command_count, shared_command_draws - slot->first_command);
    memset(render->command_owner + slot->first_command, render->next_slot, before_wrap);
-   memset(render->command_owner, render->next_slot, draw_count - before_wrap);
-   render->command_cursor = (slot->first_command + draw_count) % render_draws;
+   memset(render->command_owner, render->next_slot, slot->command_count - before_wrap);
+   render->command_cursor = (slot->first_command + slot->command_count) % shared_command_draws;
    slot->busy = slot->geometry_pending = true;
    slot->priority = priority;
    slot->fragment_accesses_buffers = batch->fragment_accesses_buffers;
@@ -9246,15 +9249,20 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    bool new_scissor = !batch->count || memcmp(batch->scissor, scissor, sizeof(scissor));
    unsigned scissor_index = batch->count ? batch->scissor_index + new_scissor : 0;
    unsigned table_offset = scissor_offset + render->next_slot * page_size;
-   /* The VDM links command records by address, including across the end of
-    * the arena. Reuse a record only after its previous fragment job finished.
-    * An owner ID may outlive its old range when a fence slot is recycled.
-    */
-   unsigned slot = (render->command_cursor + batch->count) % render_draws;
-   struct native_render_slot *owner = &render->slots[render->command_owner[slot]];
-   if (owner->busy && (slot + render_draws - owner->first_command) % render_draws < owner->command_count &&
-       !native_wait_render_slot(screen, owner))
-      return false;
+   /* Reuse the same command and shader pages for the first draws of each
+    * fence slot. Its fragment fence was waited above. Longer linked streams
+    * continue in the shared ring and must wait for each record's owner. */
+   unsigned slot;
+   if (batch->count < local_draws_per_slot) {
+      slot = shared_command_draws + render->next_slot * local_draws_per_slot + batch->count;
+   } else {
+      slot = (render->command_cursor + batch->count - local_draws_per_slot) % shared_command_draws;
+      struct native_render_slot *owner = &render->slots[render->command_owner[slot]];
+      if (owner->busy &&
+          (slot + shared_command_draws - owner->first_command) % shared_command_draws < owner->command_count &&
+          !native_wait_render_slot(screen, owner))
+         return false;
+   }
    uint64_t state = render->commands.address + slot * render_command_stride;
    uint8_t *code = (uint8_t *)render->usc.map + slot * usc_slot_size;
    uint8_t *mem = (uint8_t *)render->commands.map + slot * render_command_stride;
