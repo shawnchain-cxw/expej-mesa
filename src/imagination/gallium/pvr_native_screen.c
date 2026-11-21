@@ -11819,7 +11819,7 @@ static bool native_can_defer_mip_clear(const struct native_resource *res,
 {
    if (res->base.target != PIPE_TEXTURE_2D || slice.level || slice.layer ||
        slice.format != res->base.format || !native_blit_rgba8(slice.format) ||
-       res->base.nr_samples > 1 || res->compression_header || !res->twiddled ||
+       res->base.nr_samples > 1 || !res->twiddled ||
        (res->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET |
                           PIPE_BIND_SHADER_IMAGE)) ||
        (res->base.flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)))
