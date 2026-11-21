@@ -76,7 +76,8 @@
 
 enum { page_size = 4096, render_command_stride = 2 * page_size,
        program_offset = 0x2000, data_offset = 0x40 };
-enum { mip_data_offset = 0x100, mip_shader_offset = 0x100, max_mip_transfers = 13 };
+enum { mip_data_offset = 0x100, mip_shader_offset = 0x100, fixed_mip_shader_offset = 0x800,
+       max_mip_transfers = 13 };
 enum { copy_program_offset = program_offset + page_size };
 enum { native_texture_3d_levels = 10 };
 enum { native_border_table_bytes = 256 * 1024 };
@@ -376,7 +377,8 @@ struct native_screen {
    int fd;
    uint32_t vm, transfer, sync;
    uint32_t signaled_sync;
-   unsigned mip_shader_temps, copy_shader_temps;
+   unsigned mip_shader_temps[2], copy_shader_temps;
+   unsigned mip_descriptor_slot_plus_one;
    unsigned resolve_temps[2];
    struct {
       uint32_t sync;
@@ -387,7 +389,7 @@ struct native_screen {
    bool order_next_render_after_tail;
    enum pipe_format resolve_format[2];
    mtx_t mutex;
-   bool lost, mip_shader_ready;
+   bool lost, mip_shader_ready[2];
 #ifdef HAVE_POWERVR
    struct renderonly *ro;
    struct list_head shared_bos;
@@ -613,6 +615,8 @@ static bool native_copy_color(struct pipe_context *base, struct pipe_resource *d
 static bool native_copy_color_region(struct native_screen *screen, struct native_resource *dst,
                                        struct native_resource *src, const struct pipe_box *box);
 static bool native_compute_decompress(struct pipe_context *base, struct native_resource *image);
+static int native_transfer_mips_locked(struct native_screen *screen, struct native_resource *res,
+                                       unsigned first, unsigned last, unsigned fixed_from);
 static bool native_blit_mipmap(struct pipe_context *base, struct native_resource *res,
                               unsigned first_level, unsigned last_level);
 
@@ -2441,6 +2445,7 @@ static void native_clear_timestamp_tail(struct native_screen *screen)
 
 static void native_retire_render_tail(struct native_screen *screen)
 {
+   screen->mip_descriptor_slot_plus_one = 0;
    native_clear_timestamp_tail(screen);
    screen->order_next_render_after_tail = false;
    /* A copy can finish while a later render batch is still being built.
@@ -3637,6 +3642,22 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
          if (native_mip_layout(texture, level, NULL) & 63)
             break;
          gpu_last = level;
+      }
+      /* Keep the small mapped reduction's byte results, while letting the
+       * CPU build the consuming draw before the transfer queue finishes. */
+      if (mapped_private && !res->texture_maps && gpu_last > base &&
+          gpu_last == transfer_last && transfer_last < last) {
+         mtx_lock(&screen->mutex);
+         int transfer = native_transfer_mips_locked(screen, res, base, last, transfer_last);
+         if (transfer != -ENOTSUP) {
+            if (transfer)
+               screen->lost = true;
+            native_record_alpha_mips(screen, res, base, last, !transfer);
+            res->pristine_clear = false;
+         }
+         mtx_unlock(&screen->mutex);
+         if (transfer != -ENOTSUP)
+            return !transfer;
       }
       if (gpu_last > base) {
          if (!native_blit_mipmap(ctx, res, base, gpu_last))
@@ -10111,12 +10132,12 @@ static struct native_resource native_mip_color_view(struct native_resource *res,
 
 struct native_mip_transfer_data {
    _Alignas(16) struct pvr_native_pixel_program pixel;
-   _Alignas(16) uint32_t shared[PVR_NATIVE_TEXTURE_STATE_DWORDS + 2];
+   _Alignas(16) uint32_t shared[PVR_NATIVE_TEXTURE_STATE_DWORDS + 4];
    _Alignas(16) uint32_t eot[PVR_NATIVE_CLEAR_PDS_WORDS];
 };
 
 static int native_transfer_mips_locked(struct native_screen *screen, struct native_resource *res,
-                                       unsigned first, unsigned last)
+                                       unsigned first, unsigned last, unsigned fixed_from)
 {
    static_assert(mip_data_offset + max_mip_transfers * sizeof(struct native_mip_transfer_data) <= page_size,
                  "Mipmap transfer data must fit in the transfer PDS page");
@@ -10124,21 +10145,36 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
        first >= last || last - first > max_mip_transfers)
       return -ENOTSUP;
 
-   if (!screen->mip_shader_ready) {
-      pco_shader *shader = pvr_native_compile_color_scale(screen->compiler);
+   bool async = fixed_from < last;
+   const unsigned shader_offset[] = {mip_shader_offset, fixed_mip_shader_offset, page_size};
+   for (unsigned mode = 0; mode <= (unsigned)async; mode++) {
+      if (screen->mip_shader_ready[mode])
+         continue;
+      pco_shader *shader = pvr_native_compile_color_scale(screen->compiler, mode);
       if (!shader || !pco_shader_binary_size(shader) ||
-          pco_shader_binary_size(shader) > page_size - mip_shader_offset) {
+          pco_shader_binary_size(shader) > shader_offset[mode + 1] - shader_offset[mode]) {
          ralloc_free(shader);
          return -ENOTSUP;
       }
       uint32_t *shader_data = screen->usc.map;
-      memcpy(shader_data + mip_shader_offset / sizeof(uint32_t),
+      memcpy(shader_data + shader_offset[mode] / sizeof(uint32_t),
              pco_shader_binary_data(shader), pco_shader_binary_size(shader));
-      screen->mip_shader_temps = pco_shader_data(shader)->common.temps;
+      screen->mip_shader_temps[mode] = pco_shader_data(shader)->common.temps;
       ralloc_free(shader);
-      screen->mip_shader_ready = true;
+      screen->mip_shader_ready[mode] = true;
    }
 
+   if (screen->mip_descriptor_slot_plus_one &&
+       !native_wait_copy_slot(screen, screen->mip_descriptor_slot_plus_one - 1))
+      return -EIO;
+   screen->mip_descriptor_slot_plus_one = 0;
+   unsigned slot = screen->copy_next;
+   if (async) {
+      if (!native_prepare_copy_program(screen))
+         return -ENOTSUP;
+      if (!native_wait_copy_slot(screen, slot))
+         return -EIO;
+   }
    struct native_mip_transfer_data *data = (void *)((uint8_t *)screen->pds.map + mip_data_offset);
    _Alignas(8) uint32_t streams[max_mip_transfers][PVR_NATIVE_TRANSFER_WORDS];
    struct drm_pvr_sync_op sync[2];
@@ -10147,6 +10183,7 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
    bool bgra = res->base.format == PIPE_FORMAT_B8G8R8A8_UNORM;
    for (unsigned i = 0; i < count; i++) {
       struct native_resource src = native_mip_color_view(res, first + i);
+      bool fixed = first + i >= fixed_from;
       struct native_resource dst = native_mip_color_view(res, first + i + 1);
       struct pvr_native_color_surface surface = native_color_surface(&dst, (struct native_color_slice){0});
       unsigned offset = mip_data_offset + i * sizeof(*data);
@@ -10156,19 +10193,27 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
          .address = native_image_address(&src), .format = src.base.format,
          .width = src.base.width0, .height = src.base.height0,
          .levels = 1, .swizzle = {bgra ? 2 : 0, 1, bgra ? 0 : 2, 3},
-         .twiddled = true, .wrap_s = 2, .wrap_t = 2, .min_linear = true,
-         .mag_linear = true, .unnormalized = true,
+         .twiddled = true, .wrap_s = 2, .wrap_t = 2, .min_linear = !fixed,
+         .mag_linear = !fixed, .unnormalized = true,
       };
       uint32_t *stream = streams[i];
       if (!pvr_native_encode_texture(data[i].shared, &texture) ||
-          !pvr_native_encode_pixel_program(&data[i].pixel, program_offset + mip_shader_offset,
-                                          screen->mip_shader_temps, shared, ARRAY_SIZE(data[i].shared)) ||
+          !pvr_native_encode_pixel_program(&data[i].pixel, program_offset + shader_offset[fixed],
+                                          screen->mip_shader_temps[fixed], shared,
+                                          PVR_NATIVE_TEXTURE_STATE_DWORDS + (fixed ? 4 : 2)) ||
           !pvr_native_encode_clear(stream, data[i].eot, &surface, NULL, 0, 0, surface.width, surface.height,
                                    pds + offsetof(struct native_mip_transfer_data, eot),
                                    program_offset, program_offset))
          return -ENOTSUP;
-      data[i].shared[8] = fui((float)src.base.width0 / dst.base.width0);
-      data[i].shared[9] = fui((float)src.base.height0 / dst.base.height0);
+      if (fixed) {
+         data[i].shared[8] = src.base.width0;
+         data[i].shared[9] = src.base.height0;
+         data[i].shared[10] = dst.base.width0;
+         data[i].shared[11] = dst.base.height0;
+      } else {
+         data[i].shared[8] = fui((float)src.base.width0 / dst.base.width0);
+         data[i].shared[9] = fui((float)src.base.height0 / dst.base.height0);
+      }
       stream[2] = pds;
       stream[3] = pds + offsetof(struct pvr_native_pixel_program, uniform_code);
       stream[5] = pds + offsetof(struct pvr_native_pixel_program, uniform_data);
@@ -10190,7 +10235,8 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
     * completes all writes before the CPU reads the mapped tail.
     */
    uint32_t dependency = native_render_tail_sync(screen);
-   sync[1] = (struct drm_pvr_sync_op){.handle = screen->sync, .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL};
+   uint32_t completion = async ? screen->copy_slots[slot].sync : screen->sync;
+   sync[1] = (struct drm_pvr_sync_op){.handle = completion, .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL};
    jobs[count - 1].sync_ops = (struct drm_pvr_obj_array)DRM_PVR_OBJ_ARRAY(1, &sync[1]);
    if (dependency) {
       sync[0] = (struct drm_pvr_sync_op){.handle = dependency, .flags = DRM_PVR_SYNC_OP_FLAG_WAIT};
@@ -10204,6 +10250,15 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
    int ret = pvr_native_ioctl(screen->fd, DRM_IOCTL_PVR_SUBMIT_JOBS, &submit);
    if (ret)
       return ret;
+   if (async) {
+      res->gpu_accessed = true;
+      native_clear_timestamp_tail(screen);
+      screen->copy_slots[slot].pending = true;
+      screen->mip_descriptor_slot_plus_one = slot + 1;
+      screen->copy_next = (slot + 1) % ARRAY_SIZE(screen->copy_slots);
+      screen->copy_is_tail = true;
+      return 0;
+   }
    struct drm_syncobj_wait wait = {
       .handles = (uintptr_t)&screen->sync, .count_handles = 1,
       .timeout_nsec = ((int64_t)now.tv_sec + 2) * 1000000000 + now.tv_nsec,
@@ -10222,7 +10277,7 @@ static bool native_blit_mipmap(struct pipe_context *base, struct native_resource
    struct native_context *ctx = (struct native_context *)base;
    struct native_screen *screen = (struct native_screen *)base->screen;
    mtx_lock(&screen->mutex);
-   int transfer = native_transfer_mips_locked(screen, res, first_level, last_level);
+   int transfer = native_transfer_mips_locked(screen, res, first_level, last_level, last_level);
    if (transfer != -ENOTSUP) {
       if (transfer)
          screen->lost = true;

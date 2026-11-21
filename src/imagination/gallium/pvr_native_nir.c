@@ -1196,9 +1196,40 @@ static nir_def *native_volume_coords(nir_builder *b, nir_def *coords, unsigned b
                     nir_channel(b, state, 2));
 }
 
+/* Match the 8-bit fractional coordinate and final half-up rounding of the
+ * mapped RGBA8 reducer. In a mip chain each source extent is either twice
+ * the destination, twice plus one, or a clamped single texel. */
+static nir_def *native_fixed_mip_sample(nir_builder *b, pco_smp_params sample)
+{
+   nir_def *source = nir_load_preamble(b, 2, 32, .base = PVR_NATIVE_TEXTURE_STATE_DWORDS);
+   nir_def *dest = nir_load_preamble(b, 2, 32, .base = PVR_NATIVE_TEXTURE_STATE_DWORDS + 2);
+   nir_def *pixel = nir_f2u32(b, sample.coords);
+   nir_def *odd = nir_imul(b, nir_iand_imm(b, source, 1),
+                          nir_iadd_imm(b, nir_ishl_imm(b, pixel, 1), 1));
+   nir_def *delta = nir_udiv(b, nir_iadd(b, nir_ishl_imm(b, odd, 7),
+                                        nir_ushr_imm(b, dest, 1)), dest);
+   nir_def *fixed = nir_iadd(b, nir_iadd_imm(b, nir_ishl_imm(b, pixel, 9), 128), delta);
+   fixed = nir_bcsel(b, nir_ieq_imm(b, source, 1), nir_imm_ivec2(b, 0, 0), fixed);
+   nir_def *corner = nir_ushr_imm(b, fixed, 8);
+   nir_def *fraction = nir_iand_imm(b, fixed, 255);
+   nir_def *weight[2] = { nir_isub(b, nir_imm_ivec2(b, 256, 256), fraction), fraction };
+   nir_def *sum = nir_imm_ivec4(b, 32768, 32768, 32768, 32768);
+   for (unsigned y = 0; y < 2; y++) {
+      for (unsigned x = 0; x < 2; x++) {
+         nir_def *xy = nir_iadd(b, corner, nir_imm_ivec2(b, x, y));
+         sample.coords = nir_fadd_imm(b, nir_u2f32(b, xy), 0.5f);
+         nir_def *rgba = &pco_emit_nir_smp(b, &sample)->def;
+         nir_def *bytes = nir_f2u32(b, nir_fadd_imm(b, nir_fmul_imm(b, rgba, 255.0f), 0.5f));
+         nir_def *w = nir_imul(b, nir_channel(b, weight[x], 0), nir_channel(b, weight[y], 1));
+         sum = nir_iadd(b, sum, nir_imul(b, bytes, w));
+      }
+   }
+   return nir_fmul_imm(b, nir_u2f32(b, nir_ushr_imm(b, sum, 16)), 1.0f / 255.0f);
+}
+
 static pco_shader *native_compile_color_read(pco_ctx *ctx, enum pipe_format format,
                                              unsigned coord_words, bool volume, unsigned samples,
-                                             bool per_sample)
+                                             bool per_sample, bool fixed_mip)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, pco_nir_options(),
                                                   "PowerVR color attachment load");
@@ -1212,10 +1243,10 @@ static pco_shader *native_compile_color_read(pco_ctx *ctx, enum pipe_format form
    nir_def *coords = nir_channels(&b, nir_load_var(&b, pos), 3);
    if (volume) {
       coords = native_volume_coords(&b, coords, PVR_NATIVE_TEXTURE_STATE_DWORDS);
-   } else if (coord_words) {
+   } else if (coord_words && !fixed_mip) {
       coords = nir_fmul(&b, coords, nir_load_preamble(&b, 2, 32, .base = PVR_NATIVE_TEXTURE_STATE_DWORDS));
    }
-   if (coord_words == 4)
+   if (coord_words == 4 && !fixed_mip)
       coords = nir_fadd(&b, coords, nir_load_preamble(&b, 2, 32, .base = PVR_NATIVE_TEXTURE_STATE_DWORDS + 2));
    pco_smp_params params = {
       .tex_state = nir_load_preamble(&b, 4, 32, .base = 0),
@@ -1226,7 +1257,9 @@ static pco_shader *native_compile_color_read(pco_ctx *ctx, enum pipe_format form
       .sampler_dim = volume ? GLSL_SAMPLER_DIM_3D : GLSL_SAMPLER_DIM_2D,
    };
    nir_def *color;
-   if (samples > 1) {
+   if (fixed_mip) {
+      color = native_fixed_mip_sample(&b, params);
+   } else if (samples > 1) {
       params.int_mode = true;
       params.nncoords = false;
       params.coords = nir_f2i32(&b, coords);
@@ -1259,27 +1292,28 @@ static pco_shader *native_compile_color_read(pco_ctx *ctx, enum pipe_format form
 
 pco_shader *pvr_native_compile_color_load(pco_ctx *ctx, enum pipe_format format, bool volume)
 {
-   return native_compile_color_read(ctx, format, volume ? 3 : 0, volume, 1, false);
+   return native_compile_color_read(ctx, format, volume ? 3 : 0, volume, 1, false, false);
 }
 
-pco_shader *pvr_native_compile_color_scale(pco_ctx *ctx)
+pco_shader *pvr_native_compile_color_scale(pco_ctx *ctx, bool fixed_mip)
 {
-   return native_compile_color_read(ctx, PIPE_FORMAT_R8G8B8A8_UNORM, 2, false, 1, false);
+   return native_compile_color_read(ctx, PIPE_FORMAT_R8G8B8A8_UNORM, fixed_mip ? 4 : 2,
+                                    false, 1, false, fixed_mip);
 }
 
 pco_shader *pvr_native_compile_color_copy(pco_ctx *ctx)
 {
-   return native_compile_color_read(ctx, PIPE_FORMAT_R8G8B8A8_UNORM, 4, false, 1, false);
+   return native_compile_color_read(ctx, PIPE_FORMAT_R8G8B8A8_UNORM, 4, false, 1, false, false);
 }
 
 pco_shader *pvr_native_compile_color_resolve(pco_ctx *ctx, enum pipe_format format, unsigned samples)
 {
-   return native_compile_color_read(ctx, format, 4, false, samples, false);
+   return native_compile_color_read(ctx, format, 4, false, samples, false, false);
 }
 
 pco_shader *pvr_native_compile_color_ms_load(pco_ctx *ctx, enum pipe_format format, unsigned samples)
 {
-   return native_compile_color_read(ctx, format, 0, false, samples, true);
+   return native_compile_color_read(ctx, format, 0, false, samples, true, false);
 }
 
 static void
