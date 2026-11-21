@@ -405,6 +405,7 @@ struct pvr_native_draw_info {
    enum pipe_format depth_format;
    bool triangle_merge, load_depth, packed_zs, reads_color;
    const float *depth_range;
+   uint8_t isp_user_pass;
    bool punch_through, depth_feedback, skip_fragment, depth_only, z_only_render, sample_rate_full;
    bool reads_front_face;
    unsigned front_face_op;

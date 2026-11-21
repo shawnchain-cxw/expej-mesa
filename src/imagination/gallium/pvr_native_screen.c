@@ -195,6 +195,8 @@ struct native_render_batch {
    unsigned vertex_literal_dwords, vertex_ubo_dwords, vertex_array_count;
    uint32_t vertex_gather_mask;
    bool reads_color, samples_depth, punch_through, depth_feedback, depth_bias_enabled;
+   bool can_order_tile_passes;
+   uint8_t isp_user_pass;
    bool fragment_accesses_buffers, external_shader_writes, geometry_can_overlap;
    bool external_fragment_only;
 #ifdef HAVE_POWERVR
@@ -8006,7 +8008,8 @@ static bool native_prepare_draw(struct native_render_batch *batch,
                (info->reads_front_face << 10) | (info->front_face_op << 11) |
                (info->varying.point_coords << 13) | ((info->depth_bias != NULL) << 14) |
                ((stencil != NULL) << 15) | ((info->visibility != 0) << 16) | (info->depth_feedback << 17) |
-               (info->clip_planes << 18) | (info->primitive_restart << 26) | (info->sample_rate_full << 27),
+               (info->clip_planes << 18) | (info->primitive_restart << 26) | (info->sample_rate_full << 27) |
+               ((uint32_t)info->isp_user_pass << 28),
       .scale = {fui(viewport->scale[0]), fui(viewport->scale[1]), fui(viewport->scale[2])},
       .translate = {fui(viewport->translate[0]), fui(viewport->translate[1]), fui(viewport->translate[2])},
    };
@@ -8931,10 +8934,18 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    bool reads_color = !discard && fs->fs.uses.fbfetch;
    bool depth_feedback = !discard && fs->fs.uses.depth_feedback && !fs->fs.uses.early_frag;
    bool punch_through = !discard && fs->fs.uses.discard && !depth_feedback;
-   /* Preserve draw order between ISP passes. Isolate punch-through so that its
-    * pixel merging restriction does not affect the surrounding opaque draws. */
-   if (batch->count && ((batch->reads_color && !reads_color) || batch->punch_through != punch_through ||
-                        batch->depth_feedback != depth_feedback) &&
+   /* The ISP schedules successive user passes in order within each tile.
+    * Keep the old render boundary for feedback, visibility and side effects,
+    * and start a fresh job before the four-bit pass number wraps. */
+   bool can_order_tile_passes = samples == 1 && color_count == 1 &&
+      pvr_native_is_triangle(raster_topology) && !reads_color && !depth_feedback &&
+      !stencil_test && !(ctx->query && ctx->queries_enabled) && !pre_raster_work && !discard &&
+      !fs->common.uses.side_effects && !fs->common.uses.atomics;
+   if (batch->count && ((batch->reads_color && !reads_color) ||
+                        batch->depth_feedback != depth_feedback ||
+                        (batch->punch_through != punch_through &&
+                         (!can_order_tile_passes || !batch->can_order_tile_passes ||
+                          batch->isp_user_pass == 15))) &&
        !native_submit_draws_locked(screen))
       return false;
 
@@ -9572,6 +9583,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       /* A first draw can initialize an attachment with undefined contents. */
       .load_depth = depth_slice && depth_slice->valid && !depth_slice->pending_clear,
       .reads_color = reads_color,
+      .isp_user_pass = batch->count ? batch->isp_user_pass + (batch->punch_through != punch_through) : 0,
       .punch_through = punch_through,
       .depth_feedback = depth_feedback,
       .depth_range = depth_clamp ? depth_range : NULL,
@@ -9764,7 +9776,6 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->depth_bias = depth_bias;
       batch->depth_bias_enabled = depth_bias_enabled;
       batch->reads_color = reads_color;
-      batch->punch_through = punch_through;
       batch->depth_feedback = info.depth_feedback;
       batch->samples_depth = samples_depth;
       batch->flags = flags;
@@ -9792,6 +9803,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       memcpy(batch->scissor, scissor, sizeof(scissor));
       batch->scissor_index = scissor_index;
    }
+   batch->can_order_tile_passes = can_order_tile_passes && (!batch->count || batch->can_order_tile_passes);
+   batch->punch_through = punch_through;
+   batch->isp_user_pass = info.isp_user_pass;
    batch->tail = commands.vdm_tail;
    batch->vertex_constant_dwords = vertex_dwords;
    batch->vertex_texture_slots = vertex_texture_slots;

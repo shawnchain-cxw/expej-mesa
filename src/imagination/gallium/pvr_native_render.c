@@ -1142,6 +1142,8 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
       mem->depth_bias = *info->depth_bias;
       ppp.draw[1] |= 1u << 17; /* ISPCTL.dbenable, depth-bias entry zero. */
    }
+   assert(info->isp_user_pass < 16);
+   ppp.draw[1] |= (uint32_t)info->isp_user_pass << 22; /* ISPCTL.upass */
    if (info->visibility)
       ppp.draw[1] |= 1u << 15; /* ISPCTL.vistest, counter zero. */
    /* OUTPUT_SEL describes the full vertex, including outputs that do not
