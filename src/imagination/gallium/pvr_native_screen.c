@@ -180,6 +180,7 @@ struct native_render_batch {
    struct pipe_scissor_state color_writeback, snapshot_damage;
    /* Valid only for a private mip base initialized by a full color clear. */
    struct pipe_scissor_state mip_draw;
+   uint32_t *mip_terminate;
    struct native_damage_regions snapshot_regions;
    bool snapshot_initializes, snapshot_copy, defines_opaque_alpha;
    uint32_t scissor[2];
@@ -418,6 +419,8 @@ struct native_shared_bo {
 struct native_depth_slice {
    size_t shadow_offset;
    uint64_t clear_value;
+   uint64_t stored_clear, stored_revision;
+   struct pipe_scissor_state stored_draw;
    bool valid, pending_clear, shadow_dirty;
 };
 
@@ -899,6 +902,8 @@ static struct native_depth_slice *native_depth_slice(struct native_resource *res
 static void native_copy_depth_shadow(struct native_resource *res, unsigned level, unsigned layer, bool to_shadow)
 {
    struct native_depth_slice *slice = native_depth_slice(res, level, layer);
+   if (to_shadow)
+      slice->stored_revision = 0;
    if (!slice->shadow_offset)
       return;
 
@@ -6691,6 +6696,14 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    struct native_color_snapshot *snapshot = &screen->snapshot;
    struct pipe_scissor_state store = batch->color_writeback;
    const struct native_resource *first_color = batch->colors[0];
+   struct native_depth_slice *zs = batch->depth_slice;
+   bool track_depth = zs && zs->pending_clear && batch->depth &&
+      !zs->shadow_offset && !batch->depth->texture_maps &&
+      !(batch->depth->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET |
+                                   PIPE_BIND_SHADER_IMAGE)) && batch->mip_draw.maxx &&
+      first_color->base.width0 == batch->depth->base.width0 &&
+      first_color->base.height0 == batch->depth->base.height0 &&
+      (batch->streams.fragment[8] & BITFIELD_BIT(2)) && !batch->external_shader_writes;
    if (batch->mip_draw.maxx && !batch->external_shader_writes &&
        first_color->mip_store_revision && first_color->mip_store_revision == first_color->revision) {
       /* The preceding full clear reused the color already in memory outside
@@ -6701,6 +6714,19 @@ static bool native_submit_draws_locked(struct native_screen *screen)
       store.miny &= ~15u;
       store.maxx = MIN2(ALIGN_POT(store.maxx, 16), first_color->base.width0);
       store.maxy = MIN2(ALIGN_POT(store.maxy, 16), first_color->base.height0);
+      if (!zs || (track_depth && zs->stored_revision && zs->stored_revision == batch->depth->revision &&
+                  zs->stored_clear == zs->clear_value)) {
+         /* The background of every attachment is already resident outside
+          * both its previous and its current footprint. Restrict the final
+          * tiler region in whole 32-pixel blocks, including old geometry
+          * that must be erased by this draw's clear. */
+         struct pipe_scissor_state clip = zs ? native_damage_union(store, zs->stored_draw) : store;
+         uint32_t *terminate = batch->mip_terminate;
+         assert(draw_count == 1 && terminate && terminate[0] == BITFIELD_BIT(25));
+         terminate[1] = (((clip.maxx - 1u) / 32) << 18) | ((clip.miny / 32u) << 9) |
+                        ((clip.maxy - 1u) / 32);
+         terminate[2] = (clip.minx / 32u) << 23;
+      }
    }
    if (batch->snapshot_initializes && batch->snapshot_damage.maxx &&
        snapshot->valid && snapshot->owner == batch->colors[0] &&
@@ -6863,6 +6889,11 @@ static bool native_submit_draws_locked(struct native_screen *screen)
       }
    }
    if (batch->depth_slice) {
+      zs->stored_revision = track_depth ? batch->depth->revision : 0;
+      if (track_depth) {
+         zs->stored_clear = zs->clear_value;
+         zs->stored_draw = batch->mip_draw;
+      }
       batch->depth_slice->pending_clear = false;
       batch->depth_slice->valid = true;
       batch->depth_slice->shadow_dirty = batch->depth_slice->shadow_offset != 0;
@@ -6900,6 +6931,7 @@ static void native_invalidate_resource(struct pipe_context *base, struct pipe_re
       native_submit_draws_locked(screen);
    }
    struct native_depth_slice *slice = native_depth_slice(res, 0, 0);
+   slice->stored_revision = 0;
    slice->valid = false;
    slice->pending_clear = false;
    slice->shadow_dirty = false;
@@ -9620,6 +9652,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        !fs->common.uses.atomics && width == color->base.width0 && height == color->base.height0) {
       native_mesh_pixel_bounds(&screen->vertex_cache,ctx,&viewport,indices,draw->count,
                                width,height,&batch->mip_draw);
+      batch->mip_terminate = ((struct pvr_native_draw_memory *)mem)->ppp.terminate;
    }
    if (batch->count) {
       /* Depth comparison and writes are per draw. The fragment job only
@@ -11699,6 +11732,7 @@ static void native_clear_zs_region(struct native_resource *zs, unsigned level, u
          }
       }
    }
+   slice->stored_revision = 0;
    slice->valid = true;
    slice->shadow_dirty = slice->shadow_offset != 0;
 }
