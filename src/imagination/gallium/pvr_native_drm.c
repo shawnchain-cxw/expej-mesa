@@ -245,7 +245,8 @@ error:
 int pvr_native_render_submit_after(int fd, uint32_t context, struct drm_pvr_hwrt_data_ref target,
                                    const struct pvr_native_fw_stream streams[3], uint32_t fragment_flags,
                                    uint32_t geometry_sync, uint32_t completion_sync, uint32_t previous_render,
-                                   uint32_t fragment_wait, const uint32_t *external_waits, unsigned wait_count)
+                                   uint32_t fragment_wait, const uint32_t *external_waits, unsigned wait_count,
+                                   bool external_fragment_only)
 {
    if (wait_count > PVR_NATIVE_MAX_RENDER_WAITS || !context || !target.set_handle || target.data_index > 1 ||
        !geometry_sync || !completion_sync || geometry_sync == completion_sync ||
@@ -259,22 +260,36 @@ int pvr_native_render_submit_after(int fd, uint32_t context, struct drm_pvr_hwrt
       geom_syncs[geom_count++] = (struct drm_pvr_sync_op){
          .handle = previous_render, .flags = DRM_PVR_SYNC_OP_FLAG_WAIT,
       };
-   for (unsigned i = 0; i < wait_count; i++)
-      geom_syncs[geom_count++] = (struct drm_pvr_sync_op){
+   struct drm_pvr_sync_op raster_syncs[PVR_NATIVE_MAX_RENDER_WAITS + 3];
+   unsigned raster_count = 0;
+   raster_syncs[raster_count++] = (struct drm_pvr_sync_op){
+      .handle = geometry_sync, .flags = DRM_PVR_SYNC_OP_FLAG_WAIT,
+   };
+   if (fragment_wait)
+      raster_syncs[raster_count++] = (struct drm_pvr_sync_op){
+         .handle = fragment_wait, .flags = DRM_PVR_SYNC_OP_FLAG_WAIT,
+      };
+   for (unsigned i = 0; i < wait_count; i++) {
+      const struct drm_pvr_sync_op wait = {
          .handle = external_waits[i], .flags = DRM_PVR_SYNC_OP_FLAG_WAIT,
       };
+      if (external_fragment_only)
+         raster_syncs[raster_count++] = wait;
+      else
+         geom_syncs[geom_count++] = wait;
+   }
    geom_syncs[geom_count++] = (struct drm_pvr_sync_op){
       .handle = geometry_sync, .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL,
    };
-   struct drm_pvr_sync_op raster_syncs[] = {
-      {.handle = geometry_sync, .flags = DRM_PVR_SYNC_OP_FLAG_WAIT},
-      {.handle = fragment_wait, .flags = DRM_PVR_SYNC_OP_FLAG_WAIT},
-      {.handle = completion_sync, .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL},
+   /* Partial and final rendering both access the attachments. The final
+    * fragment job inherits geometry ordering from its partial render. */
+   raster_syncs[raster_count] = (struct drm_pvr_sync_op){
+      .handle = completion_sync, .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL,
    };
    struct drm_pvr_obj_array syncs[] = {
       DRM_PVR_OBJ_ARRAY(geom_count, geom_syncs),
-      DRM_PVR_OBJ_ARRAY(fragment_wait ? 2 : 1, raster_syncs),
-      DRM_PVR_OBJ_ARRAY(fragment_wait ? 2 : 1, &raster_syncs[fragment_wait ? 1 : 2]),
+      DRM_PVR_OBJ_ARRAY(raster_count, raster_syncs),
+      DRM_PVR_OBJ_ARRAY(raster_count, &raster_syncs[1]),
    };
    const uint32_t flags[] = {
       DRM_PVR_SUBMIT_JOB_GEOM_CMD_FIRST | DRM_PVR_SUBMIT_JOB_GEOM_CMD_LAST,
@@ -303,5 +318,5 @@ int pvr_native_render_submit(int fd, uint32_t context, struct drm_pvr_hwrt_data_
                              uint32_t geometry_sync, uint32_t completion_sync)
 {
    return pvr_native_render_submit_after(fd, context, target, streams, fragment_flags,
-                                         geometry_sync, completion_sync, 0, 0, NULL, 0);
+                                         geometry_sync, completion_sync, 0, 0, NULL, 0, false);
 }

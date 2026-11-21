@@ -197,6 +197,7 @@ struct native_render_batch {
    uint32_t vertex_gather_mask;
    bool reads_color, samples_depth, punch_through, depth_feedback, depth_bias_enabled;
    bool fragment_accesses_buffers, external_shader_writes, geometry_can_overlap;
+   bool external_fragment_only;
 #ifdef HAVE_POWERVR
    struct native_shared_bo *shared_reads[PVR_NATIVE_MAX_RENDER_WAITS];
    unsigned shared_read_count;
@@ -6859,7 +6860,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
       (struct drm_pvr_hwrt_data_ref){.set_handle = target->rt.handle,
                                    .data_index = render->target->index & 1},
       jobs, batch->flags, slot->geometry_sync, slot->fragment_sync,
-      dependency, fragment_wait, waits, wait_count) : -EIO;
+      dependency, fragment_wait, waits, wait_count, batch->external_fragment_only) : -EIO;
    for (unsigned i = 0; i < wait_count; i++)
       pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_DESTROY,
                        &(struct drm_syncobj_destroy){.handle = waits[i]});
@@ -9809,6 +9810,14 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    batch->geometry_can_overlap = (!batch->count || batch->geometry_can_overlap) &&
                                  !pre_raster_work && !ctx->gs && !resources->textures.vertex &&
                                  !resources->vertex_ssbos && !resources->vertex_image_end;
+   /* Packing a nonindexed draw can produce indices only together with a
+    * complete private copy of all vertex streams. Culling may replace the
+    * index list with another driver-owned buffer in the same render slot. */
+   batch->external_fragment_only = (!batch->count || batch->external_fragment_only) &&
+                                   batch->geometry_can_overlap && !indexed && packed_indices &&
+                                   !ctx->tes && !ctx->tcs && !resources->vertex_ubos &&
+                                   !capture && !geometry_query && !vs->common.uses.side_effects &&
+                                   !vs->common.uses.atomics && !ctx->vs->info.writes_memory;
    batch->defines_opaque_alpha =
       color_count == 1 && !primary && !discard && !depth_only && !zs_test &&
       !pre_raster_work && !scratch && samples == 1 && !ctx->gs && !ctx->tcs && !ctx->tes &&

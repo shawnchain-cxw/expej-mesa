@@ -3,6 +3,7 @@
 #ifndef PVR_NATIVE_DRM_H
 #define PVR_NATIVE_DRM_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "drm-uapi/pvr_drm.h"
@@ -87,6 +88,7 @@ enum { PVR_NATIVE_MAX_RENDER_WAITS = 32 };
 int pvr_native_render_submit_after(int fd, uint32_t context, struct drm_pvr_hwrt_data_ref target,
                                    const struct pvr_native_fw_stream streams[3], uint32_t fragment_flags,
                                    uint32_t geometry_sync, uint32_t completion_sync, uint32_t previous_render,
-                                   uint32_t fragment_wait, const uint32_t *external_waits, unsigned wait_count);
+                                   uint32_t fragment_wait, const uint32_t *external_waits, unsigned wait_count,
+                                   bool external_fragment_only);
 
 #endif
