@@ -261,6 +261,7 @@ struct native_vertex_cache {
    size_t index_offset;
    struct pvr_native_index_split split;
    unsigned count, vertices, index_size, output_count;
+   struct native_cull_mesh *cull;
    unsigned unique, bounds_word;
    bool bounds_ready;
    struct native_position_box {
@@ -379,6 +380,8 @@ struct native_screen {
    uint32_t compute_sync;
    uint32_t timestamp_tail;
    struct native_vertex_cache vertex_cache;
+   struct pvr_native_bo culled_indices[render_slots];
+   uint64_t cull_upload[render_slots], cull_serial;
    struct native_index_range index_ranges[256];
    uint64_t resource_revision;
    struct native_channel_cache channel_cache;
@@ -5795,6 +5798,8 @@ static unsigned native_pack_vertex_streams(struct native_screen *screen, unsigne
                cache->streams[i].dwords == streams[i].dwords;
    }
    if (!match) {
+      free(cache->cull);
+      cache->cull = NULL;
       cache->bounds_ready = false;
       cache->count = count;
       cache->vertices = vertices;
@@ -8601,6 +8606,7 @@ native_channel_image_locked(struct native_screen *screen, struct native_context 
 }
 
 #include "pvr_native_mesh_bounds.h"
+#include "pvr_native_view_cull.h"
 
 static bool native_emit_draw_locked(struct native_screen *screen, struct native_context *ctx,
                                const uint64_t *scratch,
@@ -9061,6 +9067,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    uint64_t indices = indexed ? indexed->address : 0;
    unsigned index_size = indexed ? indexed->size : 0;
    struct pvr_native_index_split split = {0};
+   bool can_cull = false;
    /* Packing rewrites vertex indices and operates on per-vertex streams. */
    if (stream_count && !robust_vertex_fetch && !batch->count && !indexed &&
        !needs_vertex_id && !ve->has_instance_attributes &&
@@ -9072,6 +9079,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       stream_count = native_pack_vertex_streams(screen, draw->count, ve->dwords, stream_count,
                                                 vertex_streams, owners, &indices, &index_size,
                                                 allow_split ? &split : NULL);
+      can_cull = allow_split && !ctx->tcs && !ctx->gs && !discard &&
+                 samples == 1 && index_size == 2 &&
+                 !ctx->vs->info.writes_memory && !fs->common.uses.side_effects && !fs->common.uses.atomics;
    }
    unsigned vertex_bytes = pco_shader_binary_size(pair->vs);
    unsigned fragment_bytes = pco_shader_binary_size(pair->fs);
@@ -9104,6 +9114,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       return false;
    if (!batch->count)
       render->slots[render->next_slot].large_usc_used = 0;
+   const uint64_t packed_indices = indices;
+   unsigned submitted_vertices = can_cull && !batch->count ?
+      native_cull_packed_mesh(screen, ctx, draw->count, &indices, &split) : draw->count;
    /* Each fragment stream points at its slot's scissor table. The draw's
     * PPP state selects its entry while adjacent equal rectangles share one.
     */
@@ -9543,7 +9556,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
                            fs->common.uses.side_effects || fs->common.uses.atomics ||
                            sample_mask != BITFIELD_MASK(samples)),
       .depth_width = depth_width, .depth_height = depth_height,
-      .vertex_count = draw->count, .stream_count = stream_count,
+      .vertex_count = submitted_vertices, .stream_count = stream_count,
       .robust_vertex_fetch = robust_vertex_fetch,
       .vertex_zero_address = zero_address,
       .instance_count = instances, .draw_instance = draw_instance,
@@ -9650,7 +9663,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        !rast->conservative_raster_mode &&
        !ctx->elements->has_instance_attributes && !fs->common.uses.side_effects &&
        !fs->common.uses.atomics && width == color->base.width0 && height == color->base.height0) {
-      native_mesh_pixel_bounds(&screen->vertex_cache,ctx,&viewport,indices,draw->count,
+      native_mesh_pixel_bounds(&screen->vertex_cache,ctx,&viewport,packed_indices,draw->count,
                                width,height,&batch->mip_draw);
       batch->mip_terminate = ((struct pvr_native_draw_memory *)mem)->ppp.terminate;
    }
@@ -12168,6 +12181,9 @@ static void native_screen_destroy(struct pipe_screen *base)
          pvr_native_bo_destroy(screen->fd, screen->vm, &retired->bo);
       }
    }
+   free(screen->vertex_cache.cull);
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->culled_indices); i++)
+      pvr_native_bo_destroy(screen->fd, screen->vm, &screen->culled_indices[i]);
    pvr_native_bo_destroy(screen->fd, screen->vm, &screen->vertex_cache.bo);
    if (screen->vm)
       pvr_native_ioctl(screen->fd, DRM_IOCTL_PVR_DESTROY_VM_CONTEXT,
