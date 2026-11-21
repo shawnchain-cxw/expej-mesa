@@ -376,7 +376,6 @@ struct native_screen {
    int fd;
    uint32_t vm, transfer, sync;
    uint32_t signaled_sync;
-   uint32_t mip_sync[max_mip_transfers];
    unsigned mip_shader_temps, copy_shader_temps;
    unsigned resolve_temps[2];
    struct {
@@ -10122,7 +10121,7 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
    static_assert(mip_data_offset + max_mip_transfers * sizeof(struct native_mip_transfer_data) <= page_size,
                  "Mipmap transfer data must fit in the transfer PDS page");
    if (pvr_get_packed_bvnc(&screen->info) != PVR_BVNC_PACK(36, 56, 104, 183) ||
-       last - first > max_mip_transfers)
+       first >= last || last - first > max_mip_transfers)
       return -ENOTSUP;
 
    if (!screen->mip_shader_ready) {
@@ -10142,7 +10141,7 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
 
    struct native_mip_transfer_data *data = (void *)((uint8_t *)screen->pds.map + mip_data_offset);
    _Alignas(8) uint32_t streams[max_mip_transfers][PVR_NATIVE_TRANSFER_WORDS];
-   struct drm_pvr_sync_op sync[max_mip_transfers][2];
+   struct drm_pvr_sync_op sync[2];
    struct drm_pvr_job jobs[max_mip_transfers];
    unsigned count = last - first;
    bool bgra = res->base.format == PIPE_FORMAT_B8G8R8A8_UNORM;
@@ -10177,30 +10176,25 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
       stream[7] = 0x800000; /* One USC shared unit. */
       stream[28] = 0x200; /* Enable the background shader. */
 
-      if (!screen->mip_sync[i]) {
-         struct drm_syncobj_create create = {0};
-         if (pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_CREATE, &create))
-            return -ENOTSUP;
-         screen->mip_sync[i] = create.handle;
-      }
-      if (i)
-         sync[i][0] = (struct drm_pvr_sync_op){.handle = screen->mip_sync[i - 1],
-                                             .flags = DRM_PVR_SYNC_OP_FLAG_WAIT};
-      sync[i][1] = (struct drm_pvr_sync_op){.handle = screen->mip_sync[i], .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL};
       jobs[i] = (struct drm_pvr_job){
          .type = DRM_PVR_JOB_TYPE_TRANSFER_FRAG, .context_handle = screen->transfer,
          .flags = DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_SINGLE_CORE, .cmd_stream_len = sizeof(streams[i]),
-         .cmd_stream = (uintptr_t)stream, .sync_ops = DRM_PVR_OBJ_ARRAY(i ? 2 : 1, &sync[i][i ? 0 : 1]),
+         .cmd_stream = (uintptr_t)stream, .sync_ops = DRM_PVR_OBJ_ARRAY(0, sync),
       };
    }
 
    if (!native_submit_draws_locked(screen) || !native_materialize_clear(screen, res))
       return -EIO;
+   /* Firmware synchronizes transfer kicks on a single context in submission
+    * order. Only the first mip needs the preceding render, and the last mip
+    * completes all writes before the CPU reads the mapped tail.
+    */
    uint32_t dependency = native_render_tail_sync(screen);
+   sync[1] = (struct drm_pvr_sync_op){.handle = screen->sync, .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL};
+   jobs[count - 1].sync_ops = (struct drm_pvr_obj_array)DRM_PVR_OBJ_ARRAY(1, &sync[1]);
    if (dependency) {
-      sync[0][0] = (struct drm_pvr_sync_op){.handle = dependency,
-                                          .flags = DRM_PVR_SYNC_OP_FLAG_WAIT};
-      jobs[0].sync_ops = (struct drm_pvr_obj_array)DRM_PVR_OBJ_ARRAY(2, sync[0]);
+      sync[0] = (struct drm_pvr_sync_op){.handle = dependency, .flags = DRM_PVR_SYNC_OP_FLAG_WAIT};
+      jobs[0].sync_ops = (struct drm_pvr_obj_array)DRM_PVR_OBJ_ARRAY(count == 1 ? 2 : 1, sync);
    }
    struct timespec now;
    if (clock_gettime(CLOCK_MONOTONIC, &now))
@@ -10211,7 +10205,7 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
    if (ret)
       return ret;
    struct drm_syncobj_wait wait = {
-      .handles = (uintptr_t)&screen->mip_sync[count - 1], .count_handles = 1,
+      .handles = (uintptr_t)&screen->sync, .count_handles = 1,
       .timeout_nsec = ((int64_t)now.tv_sec + 2) * 1000000000 + now.tv_nsec,
    };
    ret = pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait);
@@ -11871,10 +11865,6 @@ static void native_screen_destroy(struct pipe_screen *base)
       pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_DESTROY,
                        &(struct drm_syncobj_destroy){.handle = screen->signaled_sync});
    native_destroy_copy_slots(screen);
-   for (unsigned i = 0; i < ARRAY_SIZE(screen->mip_sync); i++)
-      if (screen->mip_sync[i])
-         pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_DESTROY,
-                          &(struct drm_syncobj_destroy){.handle = screen->mip_sync[i]});
    pvr_native_bo_destroy(screen->fd, screen->vm, &screen->pds);
    pvr_native_bo_destroy(screen->fd, screen->vm, &screen->usc);
    pvr_native_bo_destroy(screen->fd, screen->vm, &screen->copy_pds);
