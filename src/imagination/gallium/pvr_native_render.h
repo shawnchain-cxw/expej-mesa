@@ -325,12 +325,18 @@ enum { PVR_NATIVE_MRT_BACKGROUND_STRIDE = (PVR_NATIVE_BACKGROUND_DWORDS + 3) & ~
 struct pvr_native_draw_memory {
    struct pvr_native_ppp ppp;
    struct pvr_native_depth_bias depth_bias;
-   /* A second indexed list uses header, address, count and base vertex. */
-   uint32_t vdm[7 + PVR_NATIVE_VDM_DRAW_WORDS + 4];
-   uint32_t xfb_begin[4], xfb_end[4];
-   uint32_t fragment_shared[PVR_NATIVE_FRAGMENT_SHARED_MAX];
-   uint32_t background[PVR_NATIVE_MRT_BACKGROUND_STRIDE * PVR_NATIVE_COLOR_ATTACHMENTS +
-                       PVR_NATIVE_TILE_ADDRESS_DWORDS];
+   union {
+      struct {
+         /* A second indexed list uses header, address, count and base vertex. */
+         uint32_t vdm[7 + PVR_NATIVE_VDM_DRAW_WORDS + 4];
+         uint32_t xfb_begin[4], xfb_end[4];
+         uint32_t fragment_shared[PVR_NATIVE_FRAGMENT_SHARED_MAX];
+         uint32_t background[PVR_NATIVE_MRT_BACKGROUND_STRIDE * PVR_NATIVE_COLOR_ATTACHMENTS +
+                             PVR_NATIVE_TILE_ADDRESS_DWORDS];
+      };
+      /* A draw inheriting all PPP and PDS state needs only index lists. */
+      uint32_t index_lists[128];
+   };
 };
 
 struct pvr_native_draw_pds {

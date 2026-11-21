@@ -176,6 +176,7 @@ struct native_render_batch {
    struct native_resource *colors[PVR_NATIVE_COLOR_ATTACHMENTS], *depth;
    struct native_depth_slice *depth_slice;
    uint32_t *tail;
+   unsigned index_room;
    struct pipe_scissor_state color_writeback, snapshot_damage;
    /* Valid only for a private mip base initialized by a full color clear. */
    struct pipe_scissor_state mip_draw;
@@ -7973,7 +7974,8 @@ static bool native_prepare_draw(struct native_render_batch *batch,
                                 struct pvr_native_draw_memory *mem, struct pvr_native_draw_pds *pds,
                                 void *background_code, uint8_t *eot_code,
                                 struct pvr_native_draw_streams *commands,
-                                const struct pvr_native_draw_info *info)
+                                const struct pvr_native_draw_info *info,
+                                uint32_t index_list[8], unsigned *index_words)
 {
    struct native_draw_state *state = &batch->draw_state;
    if (info->index_split.first_count || info->xfb || info->geometry || info->framebuffer_layer || info->fragment_spill[2] || info->depth_range ||
@@ -8033,11 +8035,12 @@ static bool native_prepare_draw(struct native_render_batch *batch,
        * render slot until its fragment fence. Only the index list varies.
        */
       unsigned tail;
-      if (!pvr_native_encode_vdm_indices(mem->vdm, state->terminate_ppp, info->vertex_count,
+      if (!pvr_native_encode_vdm_indices(index_list, state->terminate_ppp, info->vertex_count,
                                          info->indices, info->index_size, info->index_bias,
                                          info->topology, info->instance_count, &tail))
          return false;
-      commands->vdm_tail = &mem->vdm[tail];
+      *index_words = tail + 3;
+      assert(*index_words <= 8);
       commands->geometry[8] = batch->streams.geometry[8];
       return true;
    }
@@ -9660,8 +9663,10 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    struct pvr_native_draw_streams commands;
    native_write_private_buffer(info.fragment_spill, &screen->fragment_spill, fs->common.spilled_temps != 0);
    native_write_private_buffer(info.fragment_scratch, &screen->fragment_scratch, fs->common.scratch != 0);
+   uint32_t index_list[8];
+   unsigned index_words = 0;
    if (!native_prepare_draw(batch, (void *)mem, (void *)pds, code + background_usc,
-                             code + eot_usc, &commands, &info))
+                             code + eot_usc, &commands, &info, index_list, &index_words))
       return native_draw_failure("command encoding");
    if (copy_store.maxx) {
       commands.fragment[88] &= ~BITFIELD_BIT(17);
@@ -9740,14 +9745,32 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          batch->streams.fragment[8] &= ~PVR_NATIVE_ZLS_ONLY_RENDER;
          batch->streams.partial_fragment[8] &= ~PVR_NATIVE_ZLS_ONLY_RENDER;
       }
-      uint64_t vdm = state + offsetof(struct pvr_native_draw_memory, vdm);
-      batch->tail[0] = 0x80000000 | (uint32_t)(vdm >> 32); /* VDM STREAM_LINK */
-      batch->tail[1] = (uint32_t)vdm;
+      /* Put adjacent inherited-state index lists in one sequential stream.
+       * Previous draws stay terminated until all validation has succeeded. */
+      bool append = index_words && index_words <= batch->index_room;
+      if (!append) {
+         uint64_t vdm = state + offsetof(struct pvr_native_draw_memory, vdm);
+         batch->tail[0] = 0x80000000 | (uint32_t)(vdm >> 32); /* VDM STREAM_LINK */
+         batch->tail[1] = (uint32_t)vdm;
+         batch->index_room = 0;
+      }
+      if (index_words) {
+         uint32_t *dst = batch->tail;
+         if (!append) {
+            struct pvr_native_draw_memory *slot_memory = (void *)mem;
+            dst = slot_memory->index_lists;
+            batch->index_room = ARRAY_SIZE(slot_memory->index_lists);
+         }
+         memcpy(dst, index_list, index_words * sizeof(*dst));
+         commands.vdm_tail = dst + index_words - 3;
+         batch->index_room -= index_words - 3;
+      }
       batch->streams.geometry[8] = MAX2(batch->streams.geometry[8], commands.geometry[8]);
       batch->flags |= flags;
       batch->reads_color |= reads_color;
       batch->samples_depth |= samples_depth;
    } else {
+      batch->index_room = 0;
       batch->streams = commands;
       batch->snapshot_initializes = restore_snapshot;
       batch->snapshot_copy = snapshot_copy;
