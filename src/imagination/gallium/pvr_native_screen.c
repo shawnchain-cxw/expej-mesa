@@ -5499,7 +5499,7 @@ static unsigned native_index_repeated_vertices(uint8_t *packed, unsigned vertice
  * Index positions, primitive order, and provoking vertices are unchanged. */
 static unsigned
 native_localize_vertex_fetch(uint8_t *packed, unsigned unique, unsigned vertices,
-                             unsigned stride, uint32_t *indices)
+                             unsigned stride, uint32_t *indices, bool allow_split)
 {
    if (unique >= vertices || unique >= UINT16_MAX + 1u ||
        (size_t)unique * stride < 256 * 1024 || unique > vertices / 2)
@@ -5507,10 +5507,16 @@ native_localize_vertex_fetch(uint8_t *packed, unsigned unique, unsigned vertices
    uint32_t *last = malloc((size_t)unique * sizeof(*last));
    if (!last)
       return unique;
-   const unsigned limit = MIN2(unique * 2, UINT16_MAX + 1u);
-   unsigned distance = MAX2(64u, 96 * 1024 / stride);
+   const unsigned segment = UINT16_MAX + 1u;
+   unsigned distance = MAX2(64u, (allow_split ? 24 : 96) * 1024 / stride);
    unsigned total;
    do {
+      /* Immediately before crossing the segment boundary a triangle may
+       * reference two earlier vertices. Reserve the entire reuse window
+       * in the second base range, including these two index positions. */
+      unsigned limit = allow_split ?
+         MIN3(unique * 4, vertices - vertices / 4, 2 * segment - distance - 3) :
+         MIN2(unique * 2, segment);
       memset(last, 0xff, (size_t)unique * sizeof(*last));
       total = 0;
       for (unsigned v = 0; v < vertices && total <= limit; v++) {
@@ -5522,7 +5528,7 @@ native_localize_vertex_fetch(uint8_t *packed, unsigned unique, unsigned vertices
          break;
       distance *= 2;
    } while (distance < unique);
-   if (total > limit || total < unique + unique / 8) {
+   if (distance >= unique || total < unique + unique / 8) {
       free(last);
       return unique;
    }
@@ -5639,7 +5645,8 @@ static bool native_upload_packed_vertices(struct native_screen *screen, unsigned
 
    uint32_t *indices = (uint32_t *)(packed + size);
    unsigned unique = native_index_repeated_vertices(packed, vertices, stride, indices);
-   unique = native_localize_vertex_fetch(packed, unique, vertices, stride, indices);
+   unique = native_localize_vertex_fetch(packed, unique, vertices, stride, indices,
+                                         cache->allow_split && vertices % 3 == 0);
    cache->unique = unique;
    cache->split = (struct pvr_native_index_split){0};
    cache->invariant_words = 0;
@@ -9606,7 +9613,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        native_tracks_uploaded_alpha(color) && ctx->color_slice[0].level == 0 &&
        ctx->color_slice[0].format == color->base.format && !discard && !capture &&
        samples == 1 && !ctx->gs && !ctx->tes && !ctx->tcs && instances == 1 &&
-       topology == PVR_NATIVE_TRI_LIST && !indexed && !split.first_count &&
+       topology == PVR_NATIVE_TRI_LIST && !indexed &&
        rast && rast->fill_front == PIPE_POLYGON_MODE_FILL && rast->fill_back == PIPE_POLYGON_MODE_FILL &&
        !rast->conservative_raster_mode &&
        !ctx->elements->has_instance_attributes && !fs->common.uses.side_effects &&
