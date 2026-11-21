@@ -76,9 +76,9 @@
 
 enum { page_size = 4096, render_command_stride = 2 * page_size,
        program_offset = 0x2000, data_offset = 0x40 };
-enum { mip_data_offset = 0x100, mip_shader_offset = 0x100, fixed_mip_shader_offset = 0x800,
+enum { mip_data_offset = 0x100, mip_shader_offset = 0x100,
        max_mip_transfers = 13 };
-enum { copy_program_offset = program_offset + page_size };
+enum { copy_program_offset = program_offset + page_size, mip_program_offset = copy_program_offset + page_size };
 enum { native_texture_3d_levels = 10 };
 enum { native_border_table_bytes = 256 * 1024 };
 #ifdef HAVE_POWERVR
@@ -340,7 +340,7 @@ struct native_channel_cache {
 struct native_screen {
    struct pipe_screen base;
    struct util_vma_heap general, visibility;
-   struct pvr_native_bo pds, usc, copy_pds, copy_usc, color_scratch;
+   struct pvr_native_bo pds, usc, copy_pds, copy_usc, mip_pds, mip_usc, color_scratch;
    struct native_color_snapshot snapshot;
    struct native_snapshot_copy snapshot_copy;
    struct {
@@ -378,7 +378,7 @@ struct native_screen {
    uint32_t vm, transfer, sync;
    uint32_t signaled_sync;
    unsigned mip_shader_temps[2], copy_shader_temps;
-   unsigned mip_descriptor_slot_plus_one;
+   bool fixed_mip_unavailable;
    unsigned resolve_temps[2];
    struct {
       uint32_t sync;
@@ -2446,7 +2446,6 @@ static void native_clear_timestamp_tail(struct native_screen *screen)
 
 static void native_retire_render_tail(struct native_screen *screen)
 {
-   screen->mip_descriptor_slot_plus_one = 0;
    native_clear_timestamp_tail(screen);
    screen->order_next_render_after_tail = false;
    /* A copy can finish while a later render batch is still being built.
@@ -10157,36 +10156,66 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
       return -ENOTSUP;
 
    bool async = fixed_from < last;
-   const unsigned shader_offset[] = {mip_shader_offset, fixed_mip_shader_offset, page_size};
+   const unsigned shader_offset[] = {program_offset + mip_shader_offset, mip_program_offset};
+   const uint64_t cpu_map = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS;
+   if (async && screen->fixed_mip_unavailable)
+      return -ENOTSUP;
    for (unsigned mode = 0; mode <= (unsigned)async; mode++) {
       if (screen->mip_shader_ready[mode])
          continue;
       pco_shader *shader = pvr_native_compile_color_scale(screen->compiler, mode);
-      if (!shader || !pco_shader_binary_size(shader) ||
-          pco_shader_binary_size(shader) > shader_offset[mode + 1] - shader_offset[mode]) {
+      unsigned bytes = pco_shader_binary_size(shader);
+      /* Priority-specific context programs start at 0x10000. A generated
+       * fragment program need not fit beside the fast clear on its page. */
+      unsigned limit = mode ? 0x10000 - mip_program_offset : page_size - mip_shader_offset;
+      if (!bytes || bytes > limit || pco_shader_data(shader)->common.spilled_temps ||
+          pco_shader_data(shader)->common.scratch) {
          ralloc_free(shader);
+         if (mode)
+            screen->fixed_mip_unavailable = true;
          return -ENOTSUP;
       }
-      uint32_t *shader_data = screen->usc.map;
-      memcpy(shader_data + shader_offset[mode] / sizeof(uint32_t),
-             pco_shader_binary_data(shader), pco_shader_binary_size(shader));
+      void *dst = (uint8_t *)screen->usc.map + mip_shader_offset;
+      if (mode) {
+         const struct drm_pvr_heap *heap = &screen->heaps[DRM_PVR_HEAP_USC_CODE];
+         size_t size = align(bytes, page_size);
+         if (heap->size < mip_program_offset + size ||
+             pvr_native_bo_create(screen->fd, screen->vm, heap->base + mip_program_offset,
+                                  size, cpu_map, &screen->mip_usc)) {
+            ralloc_free(shader);
+            return -ENOTSUP;
+         }
+         dst = screen->mip_usc.map;
+      }
+      memcpy(dst, pco_shader_binary_data(shader), bytes);
       screen->mip_shader_temps[mode] = pco_shader_data(shader)->common.temps;
       ralloc_free(shader);
       screen->mip_shader_ready[mode] = true;
    }
 
-   if (screen->mip_descriptor_slot_plus_one &&
-       !native_wait_copy_slot(screen, screen->mip_descriptor_slot_plus_one - 1))
-      return -EIO;
-   screen->mip_descriptor_slot_plus_one = 0;
    unsigned slot = screen->copy_next;
+   unsigned descriptor_offset = mip_data_offset, pds_base = program_offset;
+   const struct pvr_native_bo *descriptor_bo = &screen->pds;
    if (async) {
       if (!native_prepare_copy_program(screen))
          return -ENOTSUP;
+      if (!screen->mip_pds.handle) {
+         const struct drm_pvr_heap *heap = &screen->heaps[DRM_PVR_HEAP_PDS_CODE_DATA];
+         const size_t size = ARRAY_SIZE(screen->copy_slots) * page_size;
+         static_assert(mip_program_offset + ARRAY_SIZE(screen->copy_slots) * page_size <= 0x10000,
+                       "Mipmap descriptors must precede context programs");
+         if (heap->size < mip_program_offset + size ||
+             pvr_native_bo_create(screen->fd, screen->vm, heap->base + mip_program_offset,
+                                  size, cpu_map, &screen->mip_pds))
+            return -ENOTSUP;
+      }
       if (!native_wait_copy_slot(screen, slot))
          return -EIO;
+      pds_base = mip_program_offset;
+      descriptor_offset = slot * page_size;
+      descriptor_bo = &screen->mip_pds;
    }
-   struct native_mip_transfer_data *data = (void *)((uint8_t *)screen->pds.map + mip_data_offset);
+   struct native_mip_transfer_data *data = (void *)((uint8_t *)descriptor_bo->map + descriptor_offset);
    _Alignas(8) uint32_t streams[max_mip_transfers][PVR_NATIVE_TRANSFER_WORDS];
    struct drm_pvr_sync_op sync[2];
    struct drm_pvr_job jobs[max_mip_transfers];
@@ -10197,9 +10226,9 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
       bool fixed = first + i >= fixed_from;
       struct native_resource dst = native_mip_color_view(res, first + i + 1);
       struct pvr_native_color_surface surface = native_color_surface(&dst, (struct native_color_slice){0});
-      unsigned offset = mip_data_offset + i * sizeof(*data);
-      unsigned pds = program_offset + offset;
-      uint64_t shared = screen->pds.address + offset + offsetof(struct native_mip_transfer_data, shared);
+      unsigned offset = descriptor_offset + i * sizeof(*data);
+      unsigned pds = pds_base + offset;
+      uint64_t shared = descriptor_bo->address + offset + offsetof(struct native_mip_transfer_data, shared);
       const struct pvr_native_texture_info texture = {
          .address = native_image_address(&src), .format = src.base.format,
          .width = src.base.width0, .height = src.base.height0,
@@ -10209,7 +10238,7 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
       };
       uint32_t *stream = streams[i];
       if (!pvr_native_encode_texture(data[i].shared, &texture) ||
-          !pvr_native_encode_pixel_program(&data[i].pixel, program_offset + shader_offset[fixed],
+          !pvr_native_encode_pixel_program(&data[i].pixel, shader_offset[fixed],
                                           screen->mip_shader_temps[fixed], shared,
                                           PVR_NATIVE_TEXTURE_STATE_DWORDS + (fixed ? 4 : 2)) ||
           !pvr_native_encode_clear(stream, data[i].eot, &surface, NULL, 0, 0, surface.width, surface.height,
@@ -10268,7 +10297,6 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
          !screen->order_next_render_after_tail;
       native_clear_timestamp_tail(screen);
       screen->copy_slots[slot].pending = true;
-      screen->mip_descriptor_slot_plus_one = slot + 1;
       screen->copy_next = (slot + 1) % ARRAY_SIZE(screen->copy_slots);
       screen->copy_is_tail = true;
       return 0;
@@ -11938,6 +11966,8 @@ static void native_screen_destroy(struct pipe_screen *base)
    pvr_native_bo_destroy(screen->fd, screen->vm, &screen->usc);
    pvr_native_bo_destroy(screen->fd, screen->vm, &screen->copy_pds);
    pvr_native_bo_destroy(screen->fd, screen->vm, &screen->copy_usc);
+   pvr_native_bo_destroy(screen->fd, screen->vm, &screen->mip_pds);
+   pvr_native_bo_destroy(screen->fd, screen->vm, &screen->mip_usc);
    pvr_native_bo_destroy(screen->fd, screen->vm, &screen->color_scratch);
    pvr_native_bo_destroy(screen->fd, screen->vm, &screen->snapshot.bo);
    for (unsigned i = 0; i < ARRAY_SIZE(screen->idle_upload); i++) {
