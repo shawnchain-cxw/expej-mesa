@@ -293,11 +293,9 @@ static bool legalize_fence(pco_instr *instr)
    pco_builder b =
       pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
 
-   pco_flush_p0(&b)->reuse_fence_target = instr->reuse_fence_target;
-   pco_br_next(&b, .exec_cnd = PCO_EXEC_CND_E1_Z1)->reuse_fence_target =
-      instr->reuse_fence_target;
-   pco_br_next(&b, .exec_cnd = PCO_EXEC_CND_E1_Z0)->reuse_fence_target =
-      instr->reuse_fence_target;
+   pco_flush_p0(&b)->reuse_fence_id = instr->reuse_fence_id;
+   pco_br_next(&b, .exec_cnd = PCO_EXEC_CND_E1_Z1)->reuse_fence_id = instr->reuse_fence_id;
+   pco_br_next(&b, .exec_cnd = PCO_EXEC_CND_E1_Z0)->reuse_fence_id = instr->reuse_fence_id;
 
    pco_instr_delete(instr);
 
@@ -621,9 +619,10 @@ static bool try_legalize_ditr_fence(pco_instr *instr)
       pco_builder b =
          pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
       pco_instr *fence = pco_fence(&b);
-      if (instr->op == PCO_OP_ITRSMP && pco_instr_get_sched(instr) == PCO_SCHED_WDF &&
+      if (instr->op == PCO_OP_ITRSMP && instr->index < UINT16_MAX &&
+          pco_instr_get_sched(instr) == PCO_SCHED_WDF &&
           debug_get_bool_option("PCO_DITR_PREFENCE_OPT", true))
-         fence->reuse_fence_target = instr;
+         fence->reuse_fence_id = instr->reuse_fence_id = instr->index + 1;
       progress = true;
    }
 

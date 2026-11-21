@@ -211,11 +211,10 @@ static void pco_instr_to_igrp(pco_builder *b,
       instr->op = PCO_OP_MBYP;
       instr->num_srcs = instr->num_dests = 1;
    }
-   const pco_instr *flush_target =
-      instr->op == PCO_OP_FLUSH_P0 ? instr->reuse_fence_target : NULL;
+   unsigned flush_id = instr->op == PCO_OP_FLUSH_P0 ? instr->reuse_fence_id : 0;
    pco_map_igrp(igrp, instr);
-   if (flush_target)
-      igrp->instrs[PCO_OP_PHASE_0]->reuse_fence_target = flush_target;
+   if (flush_id)
+      igrp->instrs[PCO_OP_PHASE_0]->reuse_fence_id = flush_id;
    if (copy_pair) {
       assert(igrp->hdr.oporg == PCO_OPORG_P0 && !igrp->hdr.w1p);
       igrp->hdr.w1p = true;
@@ -10769,8 +10768,8 @@ static void rename_final_iterator_result(pco_block *block, unsigned *offset)
       return;
    pco_foreach_igrp_in_block (flush, block) {
       pco_instr *alu = flush->instrs[PCO_OP_PHASE_0];
-      const pco_instr *marked = alu ? alu->reuse_fence_target : NULL;
-      if (!marked || alu->op != PCO_OP_IMADD32) {
+      unsigned id = alu ? alu->reuse_fence_id : 0;
+      if (!id || alu->op != PCO_OP_IMADD32) {
          if (!iterator_prefix_group(flush, first))
             return;
          continue;
@@ -10778,14 +10777,13 @@ static void rename_final_iterator_result(pco_block *block, unsigned *offset)
       pco_igrp *yes = pco_next_igrp(flush), *no = pco_next_igrp(yes);
       pco_igrp *target = pco_next_igrp(no);
       if (!target || target->hdr.alutype != PCO_ALUTYPE_CONTROL ||
-          target->instrs[PCO_OP_PHASE_CTRL] != marked ||
           yes->hdr.alutype != PCO_ALUTYPE_CONTROL || no->hdr.alutype != PCO_ALUTYPE_CONTROL ||
           yes->hdr.cc != PCO_CC_E1_Z1 || no->hdr.cc != PCO_CC_E1_Z0)
          return;
       pco_instr *br1 = yes->instrs[PCO_OP_PHASE_CTRL], *br2 = no->instrs[PCO_OP_PHASE_CTRL];
       pco_instr *iter = target->instrs[PCO_OP_PHASE_CTRL];
       if (br1->op != PCO_OP_BR_NEXT || br2->op != PCO_OP_BR_NEXT ||
-          br1->reuse_fence_target != iter || br2->reuse_fence_target != iter ||
+          br1->reuse_fence_id != id || br2->reuse_fence_id != id || iter->reuse_fence_id != id ||
           iter->op != PCO_OP_ITRSMP || !pco_instr_has_default_exec(iter) ||
           !has_known_reuse_spans(iter) ||
           flush->hdr.alutype != PCO_ALUTYPE_MAIN || flush->hdr.oporg != PCO_OPORG_P0_P2 ||
