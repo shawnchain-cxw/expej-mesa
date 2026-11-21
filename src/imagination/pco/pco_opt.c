@@ -1153,6 +1153,69 @@ static bool pair_complementary_scmp(pco_instr *inverse, struct compare_zero_info
    return false;
 }
 
+static bool is_positive_float_boolean(pco_ref value, struct compare_zero_info *info)
+{
+   if (pco_refs_are_equal(value, pco_fone, true) ||
+       pco_refs_are_equal(value, pco_zero, true))
+      return true;
+   if (!pco_ref_is_ssa(value))
+      return false;
+   pco_instr *def = info[value.val].def;
+   return def && (def->op == PCO_OP_SCMP_COMPLEMENTS ||
+                  (def->op == PCO_OP_SCMP && compare_zero_motion_instr(def)));
+}
+
+static bool pair_scalar_extrema(pco_instr *first, struct compare_zero_info *info)
+{
+   if (!compare_zero_motion_instr(first))
+      return false;
+   enum pco_tst_type_main type = pco_instr_get_tst_type_main(first);
+   if (type != PCO_TST_TYPE_MAIN_F32 && type != PCO_TST_TYPE_MAIN_S32 &&
+       type != PCO_TST_TYPE_MAIN_U32)
+      return false;
+
+   /* min(a,b) and max(b,a) both test a < b, including on unordered
+    * inputs. Same-order floats choose b for BOTH results on a tie or NaN.
+    * Only swap that fallback when equal values must have identical bits
+    * and unordered comparisons are impossible.
+    */
+   bool same_order_safe = type != PCO_TST_TYPE_MAIN_F32 ||
+      (is_positive_float_boolean(first->src[0], info) &&
+       is_positive_float_boolean(first->src[1], info));
+   pco_instr *next = first;
+   for (unsigned distance = 0; distance < 16; ++distance) {
+      next = pco_next_instr(next);
+      if (!next || next->parent_block != first->parent_block)
+         break;
+      if (next->op == PCO_OP_MINMAX || next->op == PCO_OP_SCMP_COMPLEMENTS)
+         continue;
+      if (!compare_zero_motion_instr(next))
+         break;
+      if (next->op != (first->op == PCO_OP_MIN ? PCO_OP_MAX : PCO_OP_MIN) ||
+          pco_instr_get_tst_type_main(next) != type)
+         continue;
+
+      bool reversed = pco_refs_are_equal(first->src[0], next->src[1], true) &&
+                      pco_refs_are_equal(first->src[1], next->src[0], true);
+      bool same = pco_refs_are_equal(first->src[0], next->src[0], true) &&
+                  pco_refs_are_equal(first->src[1], next->src[1], true);
+      if (!reversed && !(same_order_safe && same))
+         continue;
+
+      pco_instr *lo = first->op == PCO_OP_MIN ? first : next;
+      pco_instr *hi = first->op == PCO_OP_MAX ? first : next;
+      pco_builder b = pco_builder_create(first->parent_func, pco_cursor_before_instr(first));
+      pco_instr *pair = pco_minmax(&b, lo->dest[0], hi->dest[0], lo->src[0], lo->src[1],
+                                   .tst_type_main = type);
+      info[lo->dest[0].val].def = pair;
+      info[hi->dest[0].val].def = pair;
+      pco_instr_delete(first);
+      pco_instr_delete(next);
+      return true;
+   }
+   return false;
+}
+
 static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and)
 {
    pco_func *func = block->parent_func;
@@ -1265,6 +1328,11 @@ static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and
       for (unsigned id = 0; id < func->next_ssa; id++) {
          if (info[id].def && info[id].def->op == PCO_OP_BCMP_ZSEL_TRUE)
             progress |= pair_complementary_scmp(info[id].def, info);
+      }
+      for (unsigned id = 0; id < func->next_ssa; id++) {
+         pco_instr *def = info[id].def;
+         if (def && (def->op == PCO_OP_MIN || def->op == PCO_OP_MAX))
+            progress |= pair_scalar_extrema(def, info);
       }
    }
 done:
