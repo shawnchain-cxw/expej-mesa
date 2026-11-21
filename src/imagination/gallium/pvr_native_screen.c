@@ -850,12 +850,21 @@ static size_t native_mip_layout(const struct pipe_resource *texture, unsigned le
 
 static size_t native_image_offset(const struct native_resource *res, unsigned level, unsigned layer)
 {
-   size_t offset = level ? native_mip_layout(&res->base, level, NULL) : 0;
-   /* Each complete twiddled level advances past its Morton payload and
-    * one eight-byte compression entry per 8x8 RGBA8 block. */
-   if (res->compression_header && res->base.last_level)
-      offset += offset / 32;
-   return layer * res->image_layer_stride + offset;
+   if (level && res->compression_header && res->base.last_level) {
+      unsigned w = util_next_power_of_two(res->base.width0);
+      unsigned h = util_next_power_of_two(res->base.height0);
+      size_t offset = 0;
+      for (unsigned i = 0; i < level; i++) {
+         size_t body = (size_t)w * h * 4;
+         /* The TPU advances using reserved dimensions, even for NPOT
+          * levels whose logical extent falls below a compression block. */
+         offset += MIN2(w, h) >= 8 ? body + MAX2(body / 32, 128) : align(body, 128);
+         w = u_minify(w, 1);
+         h = u_minify(h, 1);
+      }
+      return offset;
+   }
+   return layer * res->image_layer_stride + (level ? native_mip_layout(&res->base, level, NULL) : 0);
 }
 
 static enum pvr_native_fbc_layout native_fbc_layout(const struct native_resource *res)
@@ -869,16 +878,17 @@ static struct pvr_native_color_surface native_color_surface(struct native_resour
                                                             struct native_color_slice slice)
 {
    bool volume = res->base.target == PIPE_TEXTURE_3D;
+   unsigned width = u_minify(res->base.width0, slice.level);
+   unsigned height = u_minify(res->base.height0, slice.level);
    return (struct pvr_native_color_surface){
       .address = native_image_address(res) + native_image_offset(res, slice.level, slice.layer),
       .samples = MAX2(res->base.nr_samples, 1),
       .format = slice.format ? slice.format : res->base.format,
-      .width = u_minify(res->base.width0, slice.level),
-      .height = u_minify(res->base.height0, slice.level),
+      .width = width, .height = height,
       .pitch = res->stride,
       .depth = volume ? u_minify(res->base.depth0, slice.level) : 0,
       .slice = volume ? slice.layer : 0,
-      .fbc = native_fbc_layout(res),
+      .fbc = res->base.last_level && MIN2(width, height) < 8 ? PVR_NATIVE_FBC_NONE : native_fbc_layout(res),
    };
 }
 
@@ -1420,14 +1430,13 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
          util_logbase2(util_next_power_of_two(templ->width0)) + 1 : 1;
       size = align(native_mip_layout(templ, levels, NULL), page_size);
    }
-   /* Smaller tail levels use a distinct hardware packing. Keep chains
-    * whose last image still occupies a full set of compression blocks. */
+   /* The sampler switches to raw texels when either logical dimension
+    * falls below one complete block. Both layouts share one allocation. */
    bool compressed_mips = templ->target == PIPE_TEXTURE_2D && templ->last_level &&
       templ->format == PIPE_FORMAT_R8G8B8A8_UNORM && (bind & private_color) == private_color &&
       !(bind & (external | PIPE_BIND_SHADER_IMAGE)) && samples == 1 &&
       !(templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
-      u_minify(templ->width0, templ->last_level) >= 16 &&
-      u_minify(templ->height0, templ->last_level) >= 16 &&
+      MIN2(templ->width0, templ->height0) >= 8 &&
       pvr_get_packed_bvnc(&screen->info) == PVR_BVNC_PACK(36, 56, 104, 183);
    if (array || cube) {
       res->image_layer_stride = size;
@@ -10341,6 +10350,10 @@ static struct native_resource native_mip_color_view(struct native_resource *res,
    view.opaque_alpha_revision = 0;
    view.opaque_alpha_levels = 0;
    view.bo.address += native_image_offset(res, level, 0);
+   if (res->base.last_level && MIN2(view.base.width0, view.base.height0) < 8) {
+      view.bo.address += view.compression_header;
+      view.compression_header = 0;
+   }
    view.pending_clear = view.pristine_clear = false;
    return view;
 }
@@ -10449,6 +10462,14 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
          unsigned end_x = MIN2(w,DIV_ROUND_UP((box.maxx + 2) * w,sw) + 1);
          unsigned end_y = MIN2(h,DIV_ROUND_UP((box.maxy + 2) * h,sh) + 1);
          box = (struct pipe_scissor_state){x,y,end_x,end_y};
+         /* The PBE replaces a complete compressed block. Regenerate the
+          * unchanged neighbors at its edges using their actual samples. */
+         if (dst.compression_header) {
+            x &= ~7u;
+            y &= ~7u;
+            end_x = MIN2(w, ALIGN_POT(end_x, 8));
+            end_y = MIN2(h, ALIGN_POT(end_y, 8));
+         }
          w = end_x - x;
          h = end_y - y;
       }
