@@ -5494,6 +5494,61 @@ static unsigned native_index_repeated_vertices(uint8_t *packed, unsigned vertice
    return unique;
 }
 
+/* Limit the working set of a long indexed stream. When an old vertex is
+ * reused far from its original storage, emit an identical nearby copy.
+ * Index positions, primitive order, and provoking vertices are unchanged. */
+static unsigned
+native_localize_vertex_fetch(uint8_t *packed, unsigned unique, unsigned vertices,
+                             unsigned stride, uint32_t *indices)
+{
+   if (unique >= vertices || unique >= UINT16_MAX + 1u ||
+       (size_t)unique * stride < 256 * 1024 || unique > vertices / 2)
+      return unique;
+   uint32_t *last = malloc((size_t)unique * sizeof(*last));
+   if (!last)
+      return unique;
+   const unsigned limit = MIN2(unique * 2, UINT16_MAX + 1u);
+   unsigned distance = MAX2(64u, 96 * 1024 / stride);
+   unsigned total;
+   do {
+      memset(last, 0xff, (size_t)unique * sizeof(*last));
+      total = 0;
+      for (unsigned v = 0; v < vertices && total <= limit; v++) {
+         unsigned id = indices[v];
+         if (last[id] == UINT32_MAX || total - last[id] > distance)
+            last[id] = total++;
+      }
+      if (total <= limit)
+         break;
+      distance *= 2;
+   } while (distance < unique);
+   if (total > limit || total < unique + unique / 8) {
+      free(last);
+      return unique;
+   }
+
+   uint8_t *local = malloc((size_t)total * stride);
+   if (!local) {
+      free(last);
+      return unique;
+   }
+   memset(last, 0xff, (size_t)unique * sizeof(*last));
+   unsigned next = 0;
+   for (unsigned v = 0; v < vertices; v++) {
+      unsigned id = indices[v];
+      if (last[id] == UINT32_MAX || next - last[id] > distance) {
+         memcpy(local + (size_t)next * stride, packed + (size_t)id * stride, stride);
+         last[id] = next++;
+      }
+      indices[v] = last[id];
+   }
+   assert(next == total);
+   memcpy(packed, local, (size_t)total * stride);
+   free(local);
+   free(last);
+   return total;
+}
+
 /* A zero stride lets PDS fetch one value for every invocation. Prove
  * constant components across the entire deduplicated mesh, preserving raw
  * bits and the original register order for every vertex format. */
@@ -5584,6 +5639,7 @@ static bool native_upload_packed_vertices(struct native_screen *screen, unsigned
 
    uint32_t *indices = (uint32_t *)(packed + size);
    unsigned unique = native_index_repeated_vertices(packed, vertices, stride, indices);
+   unique = native_localize_vertex_fetch(packed, unique, vertices, stride, indices);
    cache->unique = unique;
    cache->split = (struct pvr_native_index_split){0};
    cache->invariant_words = 0;
