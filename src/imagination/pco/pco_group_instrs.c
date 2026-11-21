@@ -10759,6 +10759,73 @@ static bool rename_iterator_suffix(pco_igrp *target, pco_ref old, unsigned first
    return true;
 }
 
+/* The renamed destination is unused throughout the checked prefix. An
+ * ordinary pixel iterator only reads coefficients and shared descriptors.
+ * Move its issue between two drains of its counter and reuse the later
+ * drain, allowing at most one other request on that counter.
+ */
+static void schedule_renamed_iterator(pco_igrp *target)
+{
+   pco_instr *iter = target->instrs[PCO_OP_PHASE_CTRL];
+   const pco_shader *shader = target->parent_block->parent_func->parent_shader;
+   if (pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183) ||
+       pco_instr_get_persp(iter) != PCO_PERSP_ITER_MUL ||
+       iter->src[0].val > PCO_DRC_1)
+      return;
+
+   bool found_drain = false, shared_request = false;
+   for (pco_igrp *g = pco_prev_igrp(target); g; g = pco_prev_igrp(g)) {
+      if (g->parent_block != target->parent_block || g->hdr.cc != PCO_CC_E1_ZX ||
+          g->hdr.olchk)
+         return;
+      if (g->hdr.alutype == PCO_ALUTYPE_CONTROL) {
+         pco_instr *ctrl = g->instrs[PCO_OP_PHASE_CTRL];
+         if (ctrl->op != PCO_OP_WDF || !has_known_reuse_spans(ctrl))
+            return;
+         if (!pco_refs_are_equal(ctrl->src[0], iter->src[0], true))
+            continue;
+         if (found_drain) {
+            list_del(&target->link);
+            list_add(&target->link, &g->link);
+            pco_instr_set_sched(iter, PCO_SCHED_NONE);
+            target->variant.instr[PCO_OP_PHASE_CTRL].control = pco_itrsmp_variant(iter);
+            return;
+         }
+         found_drain = true;
+         continue;
+      }
+
+      if (g->hdr.end || g->hdr.atom || g->hdr.rpt != 1)
+         return;
+      for (unsigned w = 0; w < ARRAY_SIZE(g->dests.w); ++w)
+         if (!pco_ref_is_null(g->dests.w[w]) && !pco_ref_is_temp(g->dests.w[w]))
+            return;
+      /* The prefix check admits only the immediate move in a bitwise group. */
+      if (g->hdr.alutype == PCO_ALUTYPE_BITWISE && g->hdr.opcnt == PCO_OPCNT_P0 &&
+          g->instrs[PCO_OP_PHASE_0] && g->instrs[PCO_OP_PHASE_0]->op == PCO_OP_BBYP0BM_IMM32)
+         continue;
+      if (g->hdr.alutype != PCO_ALUTYPE_MAIN)
+         return;
+      pco_instr *be = g->instrs[PCO_OP_PHASE_BACKEND];
+      if (!be)
+         continue;
+      if (g->hdr.oporg != PCO_OPORG_BE || be->op != PCO_OP_SMP)
+         return;
+      pco_instr sample = *be;
+      pco_ref src[] = { be->src[0], g->srcs.s[0], g->srcs.s[1], g->srcs.s[2],
+                        g->srcs.s[3], be->src[5] };
+      sample.src = src;
+      sample.dest = &g->srcs.s[4];
+      if (!free_counter_sample(&sample))
+         return;
+      if (pco_refs_are_equal(be->src[0], iter->src[0], true)) {
+         if (!found_drain || shared_request)
+            return;
+         shared_request = true;
+      }
+   }
+}
+
 static void rename_final_iterator_result(pco_block *block, unsigned *offset)
 {
    pco_func *func = block->parent_func;
@@ -10812,6 +10879,7 @@ static void rename_final_iterator_result(pco_block *block, unsigned *offset)
          list_del(&fence[n]->link);
          ralloc_free(fence[n]);
       }
+      schedule_renamed_iterator(target);
       unsigned index = 0;
       pco_foreach_igrp_in_block (g, block)
          g->index = index++;
