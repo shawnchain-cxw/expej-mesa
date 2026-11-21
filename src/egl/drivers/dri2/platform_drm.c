@@ -44,6 +44,7 @@
 #include "egldevice.h"
 #include "eglglobals.h"
 #include "loader.h"
+#include "dri_screen.h"
 #include "dri_util.h"
 
 static struct gbm_bo *
@@ -346,6 +347,17 @@ dri2_drm_flush_front_buffer(struct dri_drawable *driDrawable, void *loaderPrivat
    (void)loaderPrivate;
 }
 
+static struct pipe_resource *
+dri2_drm_present_target(void *data)
+{
+   const struct dri2_egl_surface *surf = data;
+   if (!surf->back || !surf->back->bo)
+      return NULL;
+
+   const struct dri_image *image = gbm_dri_bo(surf->back->bo)->image;
+   return image ? image->texture : NULL;
+}
+
 static EGLBoolean
 dri2_drm_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
 {
@@ -367,7 +379,12 @@ dri2_drm_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
     * unmarshalling thread is idle otherwise it might concurrently
     * call get_back_bo (eg: through dri2_drm_image_get_buffers).
     */
-   dri2_flush_drawable_for_swapbuffers(disp, draw);
+   /* Publish the render completion fence to the back buffer's DMA-BUF.
+    * The helper finishes glthread before looking up the image and falls
+    * back to a regular flush if the driver cannot publish its fence. */
+   struct dri2_egl_context *ctx = dri2_egl_context(_eglGetCurrentContext());
+   dri_flush_for_implicit_present(ctx->dri_context, dri2_surf->dri_drawable,
+                                  dri2_drm_present_target, dri2_surf);
    dri_invalidate_drawable(dri2_surf->dri_drawable);
 
    /* Make sure we have a back buffer in case we're swapping without
