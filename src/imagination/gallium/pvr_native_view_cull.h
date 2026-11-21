@@ -16,12 +16,18 @@ struct native_projected_position {
    unsigned clip;
 };
 
+enum { native_projection_block = 64 };
+struct native_projection_bounds {
+   float lo[3], hi[3];
+};
+
 struct native_cull_mesh {
    unsigned offset, next_view, first_count, points;
    float extent[3];
+   struct native_projection_bounds *bounds;
    float (*position)[3];
    struct native_projected_position *window;
-   uint32_t *corners;
+   void *corners;
    uint16_t *indices;
    struct native_cull_view views[2];
 };
@@ -39,9 +45,12 @@ native_cull_mesh_create(const struct native_vertex_cache *cache, unsigned offset
        cache->index_offset + bytes > cache->bo.size || vertices > count)
       return NULL;
    size_t entries = util_next_power_of_two(2 * vertices);
+   size_t blocks = DIV_ROUND_UP(vertices, native_projection_block);
+   size_t corner_bytes = vertices <= UINT16_MAX + 1u ? 2 : 4;
    struct native_cull_mesh *mesh = calloc(1, sizeof(*mesh) +
+      blocks * sizeof(struct native_projection_bounds) +
       (size_t)vertices * (3 * sizeof(float) + sizeof(struct native_projected_position)) +
-      (size_t)count * sizeof(uint32_t) + 3 * bytes);
+      (size_t)count * corner_bytes + 3 * bytes);
    uint32_t *table = calloc(entries + vertices, sizeof(*table));
    if (!mesh || !table) {
       free(mesh);
@@ -51,12 +60,10 @@ native_cull_mesh_create(const struct native_vertex_cache *cache, unsigned offset
 
    mesh->offset = offset;
    mesh->first_count = cache->split.first_count ? cache->split.first_count : count;
-   mesh->position = (float (*)[3])(mesh + 1);
+   mesh->bounds = (struct native_projection_bounds *)(mesh + 1);
+   mesh->position = (float (*)[3])(mesh->bounds + blocks);
    mesh->window = (struct native_projected_position *)(mesh->position + vertices);
-   mesh->corners = (uint32_t *)(mesh->window + vertices);
-   mesh->indices = (uint16_t *)(mesh->corners + count);
-   for (unsigned k = 0; k < ARRAY_SIZE(mesh->views); k++)
-      mesh->views[k].indices = mesh->indices + (1 + k) * count;
+   mesh->corners = mesh->window + vertices;
    uint32_t *point_id = table + entries;
    const uint8_t *packed = cache->bo.map;
    for (unsigned i = 0; i < vertices; i++) {
@@ -66,22 +73,36 @@ native_cull_mesh_create(const struct native_vertex_cache *cache, unsigned offset
       while (table[slot] && memcmp(xyz, mesh->position[table[slot] - 1], sizeof(xyz)))
          slot = (slot + 1) & (entries - 1);
       if (!table[slot]) {
+         struct native_projection_bounds *b = mesh->bounds + mesh->points / native_projection_block;
          for (unsigned k = 0; k < 3; k++) {
             if (!(fabsf(xyz[k]) < 1e12f))
                goto fail;
             mesh->extent[k] = MAX2(mesh->extent[k], fabsf(xyz[k]));
+            if (!(mesh->points % native_projection_block))
+               b->lo[k] = b->hi[k] = xyz[k];
+            else {
+               b->lo[k] = MIN2(b->lo[k], xyz[k]);
+               b->hi[k] = MAX2(b->hi[k], xyz[k]);
+            }
          }
          memcpy(mesh->position[mesh->points], xyz, sizeof(xyz));
          table[slot] = ++mesh->points;
       }
       point_id[i] = table[slot] - 1;
    }
+   bool narrow = mesh->points <= UINT16_MAX + 1u;
+   mesh->indices = (uint16_t *)((uint8_t *)mesh->corners + (narrow ? 2u : 4u) * count);
+   for (unsigned k = 0; k < ARRAY_SIZE(mesh->views); k++)
+      mesh->views[k].indices = mesh->indices + (1 + k) * count;
    memcpy(mesh->indices, packed + cache->index_offset, bytes);
    for (unsigned i = 0; i < count; i++) {
       unsigned id = (i < mesh->first_count ? 0 : cache->split.second_base) + mesh->indices[i];
       if (id >= vertices)
          goto fail;
-      mesh->corners[i] = point_id[id];
+      if (narrow)
+         ((uint16_t *)mesh->corners)[i] = point_id[id];
+      else
+         ((uint32_t *)mesh->corners)[i] = point_id[id];
    }
    free(table);
    return mesh;
@@ -92,19 +113,11 @@ fail:
 }
 
 static void
-native_cull_build_view(struct native_cull_mesh *mesh, struct native_cull_view *view, unsigned count)
+native_project_clipped_block(struct native_cull_mesh *mesh, const struct native_cull_view *view,
+                             unsigned begin, unsigned end, const float e[4], float min_w)
 {
-   float e[4];
    const float (*m)[4] = view->matrix;
-   for (unsigned k = 0; k < 4; k++) {
-      float sum = fabsf(m[k][3]) + 1;
-      for (unsigned j = 0; j < 3; j++)
-         sum += mesh->extent[j] * fabsf(m[k][j]);
-      e[k] = 32 * FLT_EPSILON * sum;
-   }
-   float min_w = MAX2((e[0] + e[3]) * fabsf(view->scale[0]),
-                      (e[1] + e[3]) * fabsf(view->scale[1])) / .03f + e[3];
-   for (unsigned i = 0; i < mesh->points; i++) {
+   for (unsigned i = begin; i < end; i++) {
       const float *p = mesh->position[i];
       float v[4];
       for (unsigned k = 0; k < 4; k++)
@@ -124,14 +137,70 @@ native_cull_build_view(struct native_cull_mesh *mesh, struct native_cull_view *v
          v[0] * inv * view->scale[0], v[1] * inv * view->scale[1], outside | (interior << 6)
       };
    }
+}
+
+static void
+native_cull_build_view(struct native_cull_mesh *mesh, struct native_cull_view *view, unsigned count)
+{
+   const float (*m)[4] = view->matrix;
+   float e[4];
+   for (unsigned k = 0; k < 4; k++) {
+      float sum = fabsf(m[k][3]) + 1;
+      for (unsigned j = 0; j < 3; j++)
+         sum += mesh->extent[j] * fabsf(m[k][j]);
+      e[k] = 32 * FLT_EPSILON * sum;
+   }
+   float min_w = MAX2((e[0] + e[3]) * fabsf(view->scale[0]),
+                      (e[1] + e[3]) * fabsf(view->scale[1])) / .03f + e[3];
+   double plane[7][4];
+   for (unsigned j = 0; j < 4; j++) {
+      for (unsigned k = 0; k < 3; k++) {
+         plane[2*k][j] = (k == 2 && view->halfz ? 0.0 : (double)m[3][j]) + m[k][j];
+         plane[2*k+1][j] = (double)m[3][j] - m[k][j];
+      }
+      plane[6][j] = m[3][j];
+   }
+   for (unsigned begin = 0; begin < mesh->points; begin += native_projection_block) {
+      const struct native_projection_bounds *b = &mesh->bounds[begin / native_projection_block];
+      unsigned end = MIN2(begin + native_projection_block, mesh->points);
+      bool inside = true;
+      for (unsigned k = 0; k < 7; k++) {
+         double lower = plane[k][3];
+         for (unsigned j = 0; j < 3; j++)
+            lower += plane[k][j] * (plane[k][j] >= 0 ? b->lo[j] : b->hi[j]);
+         /* Leave the same rounding margin for every position in the box. */
+         if (lower <= (k == 6 ? min_w + e[3] : 2.0 * (e[k/2] + e[3]))) {
+            inside = false;
+            break;
+         }
+      }
+      if (!inside) {
+         native_project_clipped_block(mesh, view, begin, end, e, min_w);
+         continue;
+      }
+      for (unsigned i = begin; i < end; i++) {
+         const float *p = mesh->position[i];
+         float v[3];
+         for (unsigned k = 0; k < 3; k++) {
+            const float *row = m[k == 2 ? 3 : k];
+            v[k] = (row[0]*p[0] + row[1]*p[1]) + (row[2]*p[2] + row[3]);
+         }
+         float inv = 1.0f / v[2];
+         mesh->window[i] = (struct native_projected_position){
+            v[0] * inv * view->scale[0], v[1] * inv * view->scale[1], 64
+         };
+      }
+   }
    view->kept = view->first_kept = 0;
    for (unsigned i = 0; i < count; i += 3) {
       if (i == mesh->first_count)
          view->first_kept = view->kept;
-      const uint32_t *corner = mesh->corners + i;
-      const struct native_projected_position *a = &mesh->window[corner[0]];
-      const struct native_projected_position *b = &mesh->window[corner[1]];
-      const struct native_projected_position *c = &mesh->window[corner[2]];
+      const uint16_t *narrow = (const uint16_t *)mesh->corners + i;
+      const uint32_t *wide = (const uint32_t *)mesh->corners;
+      bool compact = mesh->points <= UINT16_MAX + 1u;
+      const struct native_projected_position *a = &mesh->window[compact ? narrow[0] : wide[i]];
+      const struct native_projected_position *b = &mesh->window[compact ? narrow[1] : wide[i+1]];
+      const struct native_projected_position *c = &mesh->window[compact ? narrow[2] : wide[i+2]];
       unsigned mask = a->clip & b->clip & c->clip;
       if (mask & 63)
          continue;
