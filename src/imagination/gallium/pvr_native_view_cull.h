@@ -23,6 +23,7 @@ struct native_projection_bounds {
 
 struct native_cull_mesh {
    unsigned offset, next_view, first_count, points;
+   uint64_t window_serial;
    float extent[3];
    struct native_projection_bounds *bounds;
    float (*position)[3];
@@ -217,6 +218,63 @@ native_cull_build_view(struct native_cull_mesh *mesh, struct native_cull_view *v
    }
 }
 
+/* The culling pass already projected the unique positions. At positive W
+ * a clipped triangle lies inside its projected vertices' rectangle. */
+static bool
+native_projected_damage(const struct native_cull_mesh *mesh, const struct native_cull_view *view,
+                        const struct pvr_native_viewport *vp, unsigned width, unsigned height,
+                        struct pipe_scissor_state *box)
+{
+   if (!view || mesh->window_serial != view->serial ||
+       memcmp(view->scale, vp->scale, sizeof(view->scale)))
+      return false;
+   double error[3];
+   for (unsigned k = 0; k < 3; k++) {
+      const float *row = view->matrix[k == 2 ? 3 : k];
+      double mag = fabs(row[3]) + 1;
+      for (unsigned j = 0; j < 3; j++)
+         mag += fabs(row[j]) * mesh->extent[j];
+      error[k] = 32 * FLT_EPSILON * mag;
+   }
+   float minx = FLT_MAX, miny = FLT_MAX, maxx = -FLT_MAX, maxy = -FLT_MAX;
+   for (unsigned i = 0; i < mesh->points; i++) {
+      const struct native_projected_position *p = mesh->window + i;
+      float x = p->x, y = p->y;
+      if (!(p->clip & 64)) {
+         const float *pos = mesh->position[i];
+         double v[3];
+         for (unsigned k = 0; k < 3; k++) {
+            const float *m = view->matrix[k == 2 ? 3 : k];
+            v[k] = m[3] + (double)m[0]*pos[0] + (double)m[1]*pos[1] + (double)m[2]*pos[2];
+         }
+         double w = v[2] - error[2];
+         if (w <= 0)
+            return false;
+         for (unsigned k = 0; k < 2; k++) {
+            double ratio = v[k] / v[2];
+            if (fabs(ratio) > 2 || (error[k] + fabs(ratio)*error[2]) * fabs(vp->scale[k]) > w)
+               return false;
+         }
+         x = v[0] / v[2] * vp->scale[0];
+         y = v[1] / v[2] * vp->scale[1];
+      }
+      minx = MIN2(minx,x);
+      maxx = MAX2(maxx,x);
+      miny = MIN2(miny,y);
+      maxy = MAX2(maxy,y);
+   }
+   struct pipe_scissor_state bounds = {
+      .minx = CLAMP(floor((double)minx + vp->translate[0] - 2), 0, width),
+      .miny = CLAMP(floor((double)miny + vp->translate[1] - 2), 0, height),
+      .maxx = CLAMP(ceil((double)maxx + vp->translate[0] + 2), 0, width),
+      .maxy = CLAMP(ceil((double)maxy + vp->translate[1] + 2), 0, height),
+   };
+   if (bounds.minx >= bounds.maxx || bounds.miny >= bounds.maxy)
+      return false;
+   *box = bounds;
+   return true;
+}
+
 static struct native_cull_view *
 native_prepare_packed_cull(struct native_screen *screen, const struct native_context *ctx,
                         unsigned count, uint64_t indices)
@@ -296,6 +354,7 @@ native_prepare_packed_cull(struct native_screen *screen, const struct native_con
       view->halfz = r->clip_halfz;
       view->serial = ++screen->cull_serial;
       native_cull_build_view(mesh, view, count);
+      mesh->window_serial = view->serial;
    }
    if (!view->kept || view->kept == count ||
        (cache->split.first_count && (!view->first_kept || view->first_kept == view->kept)))
