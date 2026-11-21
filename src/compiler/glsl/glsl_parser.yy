@@ -2902,14 +2902,25 @@ external_declaration:
    ;
 
 function_definition:
-   function_prototype compound_statement_no_new_scope
+   function_prototype
+   {
+      /* ESSL 1.00 section 4.2.2 gives the function body a scope nested
+       * inside its parameter scope. Later versions share the two scopes. */
+      if (state->language_version == 100)
+         state->symbols->push_scope();
+   }
+   compound_statement_no_new_scope
    {
       linear_ctx *ctx = state->linalloc;
       $$ = new(ctx) ast_function_definition();
-      $$->set_location_range(@1, @2);
+      $$->set_location_range(@1, @3);
       $$->prototype = $1;
-      $$->body = $2;
+      $$->body = $3;
 
+      if (state->language_version == 100) {
+         $3->new_scope = true;
+         state->symbols->pop_scope();
+      }
       state->symbols->pop_scope();
    }
    ;
