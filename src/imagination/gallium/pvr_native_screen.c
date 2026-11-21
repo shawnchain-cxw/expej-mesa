@@ -393,6 +393,7 @@ struct native_screen {
    struct renderonly *ro;
    struct list_head shared_bos;
 #endif
+   _Alignas(16) uint32_t mip_scratch[8192];
 };
 
 #ifdef HAVE_POWERVR
@@ -3464,18 +3465,33 @@ static void native_mipmap_mapped_level(const struct pipe_resource *texture, unsi
    }
 
    unsigned dw = u_minify(w, 1), dh = u_minify(h, 1);
-   for (unsigned y = 0; y < dh; y++) {
-      unsigned sy = native_mipmap_coordinate(y, h, dh);
-      unsigned top = sy >> 8, bottom = MIN2(top + 1, h - 1);
-      for (unsigned x = 0; x < dw; x++) {
+   /* The X and Y bits of a rectangular Morton address are disjoint.
+    * Reuse the same horizontal filter positions across all rows.
+    */
+   struct { unsigned left, right, dst, weight; } columns[32];
+   for (unsigned first = 0; first < dw; first += ARRAY_SIZE(columns)) {
+      unsigned count = MIN2(dw - first, ARRAY_SIZE(columns));
+      for (unsigned i = 0; i < count; i++) {
+         unsigned x = first + i;
          unsigned sx = native_mipmap_coordinate(x, w, dw);
          unsigned left = sx >> 8, right = MIN2(left + 1, w - 1);
-         native_filter_rgba8(dst + 4 * native_twiddled_index(x, y, dst_side),
-                             src + 4 * native_twiddled_index(left, top, src_side),
-                             src + 4 * native_twiddled_index(right, top, src_side),
-                             src + 4 * native_twiddled_index(left, bottom, src_side),
-                             src + 4 * native_twiddled_index(right, bottom, src_side),
-                             sx & 255, sy & 255);
+         columns[i].left = native_twiddled_index(left, 0, src_side);
+         columns[i].right = native_twiddled_index(right, 0, src_side);
+         columns[i].dst = native_twiddled_index(x, 0, dst_side);
+         columns[i].weight = sx & 255;
+      }
+      for (unsigned y = 0; y < dh; y++) {
+         unsigned sy = native_mipmap_coordinate(y, h, dh);
+         unsigned top = sy >> 8, bottom = MIN2(top + 1, h - 1);
+         const uint8_t *row0 = src + 4 * native_twiddled_index(0, top, src_side);
+         const uint8_t *row1 = src + 4 * native_twiddled_index(0, bottom, src_side);
+         uint8_t *out = dst + 4 * native_twiddled_index(0, y, dst_side);
+         for (unsigned i = 0; i < count; i++) {
+            native_filter_rgba8(out + 4 * columns[i].dst,
+                                row0 + 4 * columns[i].left, row0 + 4 * columns[i].right,
+                                row1 + 4 * columns[i].left, row1 + 4 * columns[i].right,
+                                columns[i].weight, sy & 255);
+         }
       }
    }
 }
@@ -3483,25 +3499,26 @@ static void native_mipmap_mapped_level(const struct pipe_resource *texture, unsi
 /* Keep intermediate levels in cacheable CPU memory. Copying the whole
  * bounded span also preserves the padding in irregular twiddled layouts.
  */
-static void native_mipmap_mapped_tail(struct native_resource *res, unsigned base,
-                                      unsigned last, unsigned layer)
+static void native_mipmap_mapped_tail(struct native_screen *screen, struct native_resource *res,
+                                      unsigned base, unsigned last, unsigned layer)
 {
    const struct pipe_resource *texture = &res->base;
    uint8_t *image = (uint8_t *)res->bo.map + layer * res->image_layer_stride;
    size_t start = native_mip_layout(texture, base, NULL);
    size_t end = native_mip_layout(texture, last + 1, NULL);
-   _Alignas(16) uint32_t scratch[2048];
    uint8_t *range = image + start;
-   if (end - start <= sizeof(scratch)) {
-      memcpy(scratch, range, end - start);
-      range = (uint8_t *)scratch;
+   size_t dest = native_mip_layout(texture, base + 1, NULL);
+   if (end - start <= sizeof(screen->mip_scratch)) {
+      /* Full power-of-two levels have no Morton padding to preserve. */
+      bool dense = util_is_power_of_two_nonzero(texture->width0) &&
+                   util_is_power_of_two_nonzero(texture->height0);
+      memcpy(screen->mip_scratch, range, (dense ? dest : end) - start);
+      range = (uint8_t *)screen->mip_scratch;
    }
    for (unsigned level = base + 1; level <= last; level++)
       native_mipmap_mapped_level(texture, level, range, start);
-   if (range == (uint8_t *)scratch) {
-      size_t dest = native_mip_layout(texture, base + 1, NULL);
+   if (range == (uint8_t *)screen->mip_scratch)
       memcpy(image + dest, range + (dest - start), end - dest);
-   }
 }
 
 static bool native_generate_layer_mipmap(struct pipe_context *ctx, struct pipe_resource *texture,
@@ -3600,11 +3617,21 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
 #ifdef HAVE_POWERVR
       mapped_private = mapped_private && !res->shared && !res->scanout;
 #endif
+      struct native_screen *screen = (struct native_screen *)ctx->screen;
+      size_t tail_end = mapped_private ? native_mip_layout(texture, last + 1, NULL) : 0;
       while (mapped_private && transfer_last > base) {
          unsigned w = u_minify(texture->width0, transfer_last - 1);
          unsigned h = u_minify(texture->height0, transfer_last - 1);
-         if (MAX2(w, h) > 32)
-            break;
+         if (MAX2(w, h) > 32) {
+            /* Keep hardware rounding for exact 2x2 reductions above the
+             * small-tail cutoff. Batch bounded fractional reductions.
+             */
+            if (!((w | h) & 1))
+               break;
+            size_t start = native_mip_layout(texture, transfer_last - 1, NULL);
+            if (tail_end - start > sizeof(screen->mip_scratch))
+               break;
+         }
          transfer_last--;
       }
       for (unsigned level = base + 1; level <= transfer_last; level++) {
@@ -3620,11 +3647,10 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
          base = gpu_last;
       }
       if (base == transfer_last && base < last) {
-         struct native_screen *screen = (struct native_screen *)ctx->screen;
          mtx_lock(&screen->mutex);
          bool ready = native_finish_draws_locked(screen) && native_materialize_clear(screen, res);
          if (ready) {
-            native_mipmap_mapped_tail(res, base, last, first_layer);
+            native_mipmap_mapped_tail(screen, res, base, last, first_layer);
             native_record_alpha_mips(screen, res, base, last, true);
             res->pristine_clear = false;
          }
