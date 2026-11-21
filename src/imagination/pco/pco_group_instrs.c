@@ -1087,9 +1087,11 @@ static bool independent_sample_pair(const pco_instr *first, const pco_instr *sec
 
 static void pack_sample_coord_copies(pco_block *block, bool forward_only);
 
-static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired)
+static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired,
+                                        pco_block **locally_paired)
 {
    *paired = false;
+   *locally_paired = NULL;
    pco_block *block = checked_sample_wait_block(shader, CHECK_WAITS);
    bool local = !block && shader->stage == MESA_SHADER_FRAGMENT &&
                 shader->data.common.native_texture_fetch;
@@ -1141,6 +1143,8 @@ static pco_block *schedule_sample_waits(pco_shader *shader, bool *paired)
          list_add(&wait->link, &next->link);
          /* Later whole-block packing needs the full register-span proof. */
          *paired = !local;
+         if (local)
+            *locally_paired = block;
          /* Both counters are drained before processing another candidate.
           * Skipping the paired SMP also avoids treating the newly inserted
           * first wait as its original matching wait.
@@ -3473,7 +3477,7 @@ static void share_sample_wait(pco_block *block)
    }
 }
 
-/* Independent adjacent requests can use one counter and one wait. */
+/* Independent requests with adjacent waits can share a completion counter. */
 static void merge_adjacent_sample_waits(pco_block *block)
 {
    const pco_shader *shader = block->parent_func->parent_shader;
@@ -3506,6 +3510,9 @@ static void merge_adjacent_sample_waits(pco_block *block)
          continue;
 
       pco_instr *second = pco_next_instr(first);
+      while (second && second->parent_block == block &&
+             is_sample_schedswap_prep(second) && independent_of_sample(second, first))
+         second = pco_next_instr(second);
       if (!second || second->parent_block != block || second->op != PCO_OP_SMP ||
           !has_known_reuse_spans(second) || !is_sample_schedswap_mode(second) ||
           !pco_instr_has_default_exec(second) || pco_instr_get_atom(second) ||
@@ -10629,7 +10636,9 @@ bool pco_group_instrs(pco_shader *shader)
 
    pco_block *alpha_block = mark_unread_sample_alpha(shader);
    bool paired_sample_waits;
-   pco_block *sample_waits_block = schedule_sample_waits(shader, &paired_sample_waits);
+   pco_block *locally_paired;
+   pco_block *sample_waits_block = schedule_sample_waits(shader, &paired_sample_waits,
+                                                       &locally_paired);
 
    pco_foreach_func_in_shader (func, shader) {
       /* TODO: double check that *start* alignment is satisfied by
@@ -10718,6 +10727,13 @@ bool pco_group_instrs(pco_shader *shader)
                hoist_native_iterated_sample(block);
             }
          }
+
+         /* The local scheduler proved that both counters were drained at
+          * each pair it issued. Recheck the final physical dependencies
+          * after the passes that still expect one request on each counter.
+          */
+         if (block == locally_paired)
+            merge_adjacent_sample_waits(block);
 
          b = pco_builder_create(func, pco_cursor_before_block(block));
          pco_foreach_instr_in_block_safe (instr, block) {
