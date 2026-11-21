@@ -41,6 +41,10 @@
 struct gbm_dri_surface;
 struct gbm_dri_bo;
 
+/* Private allocation hint between the Mesa GBM EGL platform and DRI backend.
+ * A surface back buffer has a defined flush point before external use. */
+#define GBM_DRI_USE_BACKBUFFER (UINT32_C(1) << 31)
+
 struct gbm_dri_visual {
    uint32_t gbm_format;
    int pipe_format;

@@ -276,17 +276,21 @@ get_back_bo(struct dri2_egl_surface *dri2_surf)
    if (dri2_surf->back == NULL)
       return -1;
    if (dri2_surf->back->bo == NULL) {
+      unsigned flags = surf->base.v0.flags;
+      if (!dri2_dpy->gbm_dri->software && !dri2_dpy->gbm_dri->swrast &&
+          !(flags & (GBM_BO_USE_FRONT_RENDERING | GBM_BO_USE_WRITE)))
+         flags |= GBM_DRI_USE_BACKBUFFER;
+
       if (surf->base.v0.modifiers && surf->base.v0.flags)
          dri2_surf->back->bo = gbm_bo_create_with_modifiers2(
             &dri2_dpy->gbm_dri->base, surf->base.v0.width, surf->base.v0.height,
             surf->base.v0.format, surf->base.v0.modifiers, surf->base.v0.count,
-            surf->base.v0.flags);
+            flags);
       else if (surf->base.v0.modifiers)
          dri2_surf->back->bo = gbm_bo_create_with_modifiers(
             &dri2_dpy->gbm_dri->base, surf->base.v0.width, surf->base.v0.height,
             surf->base.v0.format, surf->base.v0.modifiers, surf->base.v0.count);
       else {
-         unsigned flags = surf->base.v0.flags;
          if (dri2_surf->base.ProtectedContent)
             flags |= GBM_BO_USE_PROTECTED;
          dri2_surf->back->bo =
