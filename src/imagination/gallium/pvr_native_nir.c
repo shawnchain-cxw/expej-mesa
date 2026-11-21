@@ -170,7 +170,8 @@ pvr_native_pack_sample_channels(const nir_shader *source, uint32_t opaque_views,
                                 unsigned *rgb_slot, unsigned *red_slot, bool *needs_opaque)
 {
    if (source->info.stage != MESA_SHADER_FRAGMENT || source->info.writes_memory ||
-       source->info.num_textures < 2)
+       source->info.fs.uses_discard || source->info.uses_memory_barrier ||
+       source->info.uses_control_barrier || source->info.num_textures < 2)
       return NULL;
 
    nir_shader *shader = nir_shader_clone(NULL, source);

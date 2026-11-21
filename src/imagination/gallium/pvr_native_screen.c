@@ -8490,9 +8490,10 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    unsigned depth_height = zs_test ? u_minify(depth->base.height0, ctx->depth_level) : 0;
    unsigned min[2] = {0, 0};
    unsigned max[2] = {width, height};
-   if (!discard && ctx->has_viewport && (!pvr_native_is_line(raster_topology) || !rast || rast->line_width <= 1.0f)) {
-      /* Clip coverage to the viewport even when the TA uses a wider guard
-       * band. Wider lines can cover adjacent pixels.
+   if (!discard && ctx->has_viewport) {
+      /* Clip rasterized coverage to the viewport. The TA may keep line
+       * endpoints in its guard band so a wide line can still cover pixels
+       * inside the viewport when its centerline lies outside.
        */
       for (unsigned i = 0; i < ARRAY_SIZE(min); ++i) {
          float extent = fabsf(ctx->viewport.scale[i]);
@@ -9575,9 +9576,6 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    return (!pair->has_loops && !snapshot_copy) || native_submit_draws_locked(screen);
 }
 
-/* Bin the tiles whose physical contents still differ from the snapshot.
- * The coverage draw has no color writes. The normal attachment background
- * program loads the cached pixels before any application fragments run. */
 static bool native_draw_locked(struct native_screen *screen, struct native_context *ctx,
                                const uint64_t *scratch,
                                const struct pipe_draw_start_count_bias *draw,
@@ -9633,6 +9631,9 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
    return ok;
 }
 
+/* Bin the tiles whose physical contents still differ from the snapshot.
+ * The coverage draw has no color writes. The normal attachment background
+ * program loads the cached pixels before any application fragments run. */
 static bool
 native_add_snapshot_coverage(struct native_screen *screen, struct native_context *ctx)
 {
