@@ -127,6 +127,7 @@ enum {
    large_usc_offset = 0x5000000,
    large_usc_slot_size = 1024 * 1024,
    scissor_offset = render_draws * render_command_stride,
+   batch_draw_limit = page_size / (2 * sizeof(uint32_t)),
    rt_slot_size = 8 * 1024 * 1024,
    render_va_size = 216 * 1024 * 1024,
 };
@@ -134,10 +135,8 @@ enum {
 static_assert(render_usc + usc_cache_offset + usc_cache_slots * shader_slot <= large_usc_offset,
               "The draw USC arena must end before the large shader arena.");
 
-static_assert(client_slot_draws <= full_render_draws,
-              "Client scissors must fit in the existing table.");
-static_assert(full_render_draws * 2 * sizeof(uint32_t) <= page_size,
-              "Scissor table must fit in a render slot page.");
+static_assert(batch_draw_limit <= render_draws, "A batch must fit in the command ring.");
+static_assert(render_slots <= UINT8_MAX, "Command owners are byte-sized render slot IDs.");
 
 struct native_render_target {
    struct pvr_native_rt rt;
@@ -223,7 +222,7 @@ static const int32_t native_priority_value[NATIVE_PRIORITY_COUNT] = {
 
 struct native_render_slot {
    uint32_t geometry_sync, fragment_sync;
-   unsigned large_usc_used;
+   unsigned large_usc_used, first_command, command_count;
    enum native_priority priority;
    bool busy, geometry_pending, fragment_accesses_buffers, external_shader_writes;
 };
@@ -248,7 +247,8 @@ struct native_render {
       struct pvr_native_eot_template program;
    } mrt_eot[PVR_NATIVE_COLOR_ATTACHMENTS + 1][PVR_NATIVE_TILE_BUFFERS + 1];
    uint64_t va, contexts_va, rt_start, rt_sequence;
-   unsigned next_slot, slot_count, short_slot_draws;
+   unsigned next_slot, slot_count, command_cursor;
+   uint8_t command_owner[render_draws];
    struct native_render_target overlap_target;
 };
 
@@ -4301,16 +4301,12 @@ static bool native_render_init(struct native_screen *screen)
    if (render->contexts[NATIVE_PRIORITY_NORMAL].handle)
       return true;
 
-   /* Render-node clients can use the same command arena for fewer, longer
-    * batches. Display screens keep the full set of short fence lifetimes.
-    */
+   /* Submission fences and scissor tables have independent lifetimes from
+    * the variable-size command ranges assigned to them. */
    render->slot_count = render_slots;
-   render->short_slot_draws = short_render_draws;
 #ifdef HAVE_POWERVR
-   if (!screen->ro) {
+   if (!screen->ro)
       render->slot_count = client_slot_count;
-      render->short_slot_draws = client_slot_draws;
-   }
 #endif
    render->va = util_vma_heap_alloc(&screen->general, render_va_size, page_size);
    if (!render->va)
@@ -6876,6 +6872,12 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    native_clear_timestamp_tail(screen);
    screen->order_next_render_after_tail = false;
    screen->copy_is_tail = false;
+   slot->first_command = render->command_cursor;
+   slot->command_count = draw_count;
+   unsigned before_wrap = MIN2(draw_count, render_draws - slot->first_command);
+   memset(render->command_owner + slot->first_command, render->next_slot, before_wrap);
+   memset(render->command_owner, render->next_slot, draw_count - before_wrap);
+   render->command_cursor = (slot->first_command + draw_count) % render_draws;
    slot->busy = slot->geometry_pending = true;
    slot->priority = priority;
    slot->fragment_accesses_buffers = batch->fragment_accesses_buffers;
@@ -8771,8 +8773,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
                         (depth_bias_enabled && (!batch->depth_bias_enabled ||
                          memcmp(&batch->depth_bias, &depth_bias, sizeof(depth_bias)))) ||
                         (depth_test && batch->samples_depth) ||
-                        batch->count == (render->next_slot < full_render_slots ?
-                                         full_render_draws : render->short_slot_draws) ||
+                        batch->count == batch_draw_limit ||
                         native_samples_attachment(&ctx->vertex_samplers, batch) ||
                         native_samples_attachment(&ctx->geometry_samplers, batch) ||
                         native_samples_attachment(&ctx->fragment_samplers, batch)) &&
@@ -9160,10 +9161,15 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    bool new_scissor = !batch->count || memcmp(batch->scissor, scissor, sizeof(scissor));
    unsigned scissor_index = batch->count ? batch->scissor_index + new_scissor : 0;
    unsigned table_offset = scissor_offset + render->next_slot * page_size;
-   unsigned slot = (render->next_slot < full_render_slots ?
-      render->next_slot * full_render_draws :
-      full_render_slots * full_render_draws + (render->next_slot - full_render_slots) * render->short_slot_draws)
-      + batch->count;
+   /* The VDM links command records by address, including across the end of
+    * the arena. Reuse a record only after its previous fragment job finished.
+    * An owner ID may outlive its old range when a fence slot is recycled.
+    */
+   unsigned slot = (render->command_cursor + batch->count) % render_draws;
+   struct native_render_slot *owner = &render->slots[render->command_owner[slot]];
+   if (owner->busy && (slot + render_draws - owner->first_command) % render_draws < owner->command_count &&
+       !native_wait_render_slot(screen, owner))
+      return false;
    uint64_t state = render->commands.address + slot * render_command_stride;
    uint8_t *code = (uint8_t *)render->usc.map + slot * usc_slot_size;
    uint8_t *mem = (uint8_t *)render->commands.map + slot * render_command_stride;
