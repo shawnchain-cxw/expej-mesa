@@ -9110,13 +9110,16 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        !native_submit_draws_locked(screen))
       return false;
 #endif
+   /* Prepare in host memory while the GPU still owns the render slot. */
+   struct native_cull_view *cull = can_cull && !batch->count ?
+      native_prepare_packed_cull(screen, ctx, draw->count, indices) : NULL;
    if (!native_wait_render_slot(screen, &render->slots[render->next_slot]))
       return false;
    if (!batch->count)
       render->slots[render->next_slot].large_usc_used = 0;
    const uint64_t packed_indices = indices;
-   unsigned submitted_vertices = can_cull && !batch->count ?
-      native_cull_packed_mesh(screen, ctx, draw->count, &indices, &split) : draw->count;
+   unsigned submitted_vertices = cull ?
+      native_upload_packed_cull(screen, cull, draw->count, &indices, &split) : draw->count;
    /* Each fragment stream points at its slot's scissor table. The draw's
     * PPP state selects its entry while adjacent equal rectangles share one.
     */
