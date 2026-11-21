@@ -178,6 +178,8 @@ struct native_render_batch {
    struct native_depth_slice *depth_slice;
    uint32_t *tail;
    struct pipe_scissor_state color_writeback, snapshot_damage;
+   /* Valid only for a private mip base initialized by a full color clear. */
+   struct pipe_scissor_state mip_draw;
    struct native_damage_regions snapshot_regions;
    bool snapshot_initializes, snapshot_copy, defines_opaque_alpha;
    uint32_t scissor[2];
@@ -258,6 +260,11 @@ struct native_vertex_cache {
    size_t index_offset;
    struct pvr_native_index_split split;
    unsigned count, vertices, index_size, output_count;
+   unsigned unique, bounds_word;
+   bool bounds_ready;
+   struct native_position_box {
+      float lo[3], hi[3];
+   } bounds[64];
    bool packed, allow_split;
 };
 
@@ -422,6 +429,10 @@ struct native_resource {
    size_t compression_header;
    struct native_depth_slice depth_zero, *depth_slices;
    struct pipe_scissor_state damage;
+   struct pipe_scissor_state mip_base_box, mip_chain_box;
+   uint64_t mip_base_revision, mip_chain_revision;
+   uint32_t mip_chain_clear;
+   unsigned mip_chain_last, mip_chain_fixed_from;
    uint64_t revision, opaque_alpha_revision;
    uint32_t opaque_alpha_levels;
    uint32_t clear_color[PVR_NATIVE_COLOR_OUTPUT_DWORDS];
@@ -3653,7 +3664,15 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
          if (transfer != -ENOTSUP) {
             if (transfer)
                screen->lost = true;
+            bool bounded = !transfer && !base && res->mip_base_revision == res->revision;
             native_record_alpha_mips(screen, res, base, last, !transfer);
+            if (bounded) {
+               res->mip_base_revision = res->mip_chain_revision = res->revision;
+               res->mip_chain_box = res->mip_base_box;
+               res->mip_chain_clear = res->clear_color[0];
+               res->mip_chain_last = last;
+               res->mip_chain_fixed_from = transfer_last;
+            }
             res->pristine_clear = false;
          }
          mtx_unlock(&screen->mutex);
@@ -5565,6 +5584,7 @@ static bool native_upload_packed_vertices(struct native_screen *screen, unsigned
 
    uint32_t *indices = (uint32_t *)(packed + size);
    unsigned unique = native_index_repeated_vertices(packed, vertices, stride, indices);
+   cache->unique = unique;
    cache->split = (struct pvr_native_index_split){0};
    cache->invariant_words = 0;
    if (count == 1 && unique == vertices) {
@@ -5707,6 +5727,7 @@ static unsigned native_pack_vertex_streams(struct native_screen *screen, unsigne
                cache->streams[i].dwords == streams[i].dwords;
    }
    if (!match) {
+      cache->bounds_ready = false;
       cache->count = count;
       cache->vertices = vertices;
       cache->allow_split = !!split;
@@ -6748,7 +6769,14 @@ static bool native_submit_draws_locked(struct native_screen *screen)
          }
          color->pristine_clear = false;
          color->pending_clear = false;
+         bool keep_chain = color->mip_chain_revision == color->revision;
          color->revision = ++screen->resource_revision;
+         if (!i && batch->mip_draw.maxx && !batch->external_shader_writes) {
+            color->mip_base_box = batch->mip_draw;
+            color->mip_base_revision = color->revision;
+            if (keep_chain)
+               color->mip_chain_revision = color->revision;
+         }
          if (!i && batch->defines_opaque_alpha && !batch->external_shader_writes) {
             color->opaque_alpha_revision = color->revision;
             color->opaque_alpha_levels = BITFIELD_BIT(0);
@@ -8465,6 +8493,8 @@ native_channel_image_locked(struct native_screen *screen, struct native_context 
    return image;
 }
 
+#include "pvr_native_mesh_bounds.h"
+
 static bool native_emit_draw_locked(struct native_screen *screen, struct native_context *ctx,
                                const uint64_t *scratch,
                                const struct pipe_draw_start_count_bias *draw,
@@ -9502,6 +9532,18 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       flags |= DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE;
    if (info.visibility)
       flags |= DRM_PVR_SUBMIT_JOB_FRAG_CMD_GET_VIS_RESULTS | DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE;
+   batch->mip_draw = (struct pipe_scissor_state){0};
+   if (!batch->count && !load_color && !restore_snapshot && !snapshot_copy && !scratch &&
+       color_count == 1 && !primary && color->pending_clear && color->base.last_level &&
+       native_tracks_uploaded_alpha(color) && ctx->color_slice[0].level == 0 &&
+       ctx->color_slice[0].format == color->base.format && !discard && !capture &&
+       samples == 1 && !ctx->gs && !ctx->tes && !ctx->tcs && instances == 1 &&
+       topology == PVR_NATIVE_TRI_LIST && !indexed && !split.first_count &&
+       !ctx->elements->has_instance_attributes && !fs->common.uses.side_effects &&
+       !fs->common.uses.atomics && width == color->base.width0 && height == color->base.height0) {
+      native_mesh_pixel_bounds(&screen->vertex_cache,ctx,&viewport,indices,draw->count,
+                               width,height,&batch->mip_draw);
+   }
    if (batch->count) {
       /* Depth comparison and writes are per draw. The fragment job only
        * needs the attachment once a draw in the batch enables depth. */
@@ -10216,6 +10258,16 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
       descriptor_bo = &screen->mip_pds;
    }
    struct native_mip_transfer_data *data = (void *)((uint8_t *)descriptor_bo->map + descriptor_offset);
+   if (!native_submit_draws_locked(screen) || !native_materialize_clear(screen, res))
+      return -EIO;
+   /* Outside the union of both draw bounds, successive full clears leave
+    * identical texels throughout the previous chain. Restrict the transfer
+    * only while the entire recorded generation and filtering rules match. */
+   bool bounded = async && !first && native_tracks_uploaded_alpha(res) &&
+      res->mip_base_revision == res->revision && res->mip_chain_revision == res->revision &&
+      res->mip_chain_last >= last && res->mip_chain_fixed_from == fixed_from &&
+      res->mip_chain_clear == res->clear_color[0];
+   struct pipe_scissor_state box = native_damage_union(res->mip_base_box,res->mip_chain_box);
    _Alignas(8) uint32_t streams[max_mip_transfers][PVR_NATIVE_TRANSFER_WORDS];
    struct drm_pvr_sync_op sync[2];
    struct drm_pvr_job jobs[max_mip_transfers];
@@ -10225,6 +10277,18 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
       struct native_resource src = native_mip_color_view(res, first + i);
       bool fixed = first + i >= fixed_from;
       struct native_resource dst = native_mip_color_view(res, first + i + 1);
+      unsigned x = 0, y = 0, w = dst.base.width0, h = dst.base.height0;
+      if (bounded) {
+         /* Expand for both bilinear taps and conservatively round outward. */
+         unsigned sw = src.base.width0, sh = src.base.height0;
+         x = box.minx > 2 ? (box.minx - 2) * w / sw : 0;
+         y = box.miny > 2 ? (box.miny - 2) * h / sh : 0;
+         unsigned end_x = MIN2(w,DIV_ROUND_UP((box.maxx + 2) * w,sw) + 1);
+         unsigned end_y = MIN2(h,DIV_ROUND_UP((box.maxy + 2) * h,sh) + 1);
+         box = (struct pipe_scissor_state){x,y,end_x,end_y};
+         w = end_x - x;
+         h = end_y - y;
+      }
       struct pvr_native_color_surface surface = native_color_surface(&dst, (struct native_color_slice){0});
       unsigned offset = descriptor_offset + i * sizeof(*data);
       unsigned pds = pds_base + offset;
@@ -10241,7 +10305,7 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
           !pvr_native_encode_pixel_program(&data[i].pixel, shader_offset[fixed],
                                           screen->mip_shader_temps[fixed], shared,
                                           PVR_NATIVE_TEXTURE_STATE_DWORDS + (fixed ? 4 : 2)) ||
-          !pvr_native_encode_clear(stream, data[i].eot, &surface, NULL, 0, 0, surface.width, surface.height,
+          !pvr_native_encode_clear(stream, data[i].eot, &surface, NULL, x, y, w, h,
                                    pds + offsetof(struct native_mip_transfer_data, eot),
                                    program_offset, program_offset))
          return -ENOTSUP;
@@ -10268,8 +10332,6 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
       };
    }
 
-   if (!native_submit_draws_locked(screen) || !native_materialize_clear(screen, res))
-      return -EIO;
    /* Firmware synchronizes transfer kicks on a single context in submission
     * order. Only the first mip needs the preceding render, and the last mip
     * completes all writes before the CPU reads the mapped tail.
@@ -11626,6 +11688,7 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
                screen->snapshot.storage_revision == target->revision;
             const bool copy_storage_known = screen->snapshot_copy.target == target &&
                screen->snapshot_copy.storage_revision == target->revision;
+            const bool known_mips = target->mip_chain_revision == target->revision;
             target->revision = ++screen->resource_revision;
             if (screen->snapshot.owner == target && !clipped)
                screen->snapshot.active = false;
@@ -11704,6 +11767,9 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
             }
             memcpy(target->clear_color, rgba, sizeof(rgba));
             target->pending_clear = target->pristine_clear = true;
+            if (known_mips && !slice.level && !clipped && !scissor &&
+                target->mip_chain_clear == rgba[0])
+               target->mip_chain_revision = target->revision;
             if (snapshot_storage_known)
                screen->snapshot.storage_revision = target->revision;
             if (copy_storage_known)
