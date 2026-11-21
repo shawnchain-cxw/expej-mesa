@@ -176,7 +176,8 @@ struct native_render_batch {
    struct native_resource *colors[PVR_NATIVE_COLOR_ATTACHMENTS], *depth;
    struct native_depth_slice *depth_slice;
    uint32_t *tail;
-   unsigned index_room;
+   unsigned index_room, inherited_draws, inherited_vertex_limit;
+   uint64_t inherited_state, inherited_resources;
    struct pipe_scissor_state color_writeback, snapshot_damage;
    /* Valid only for a private mip base initialized by a full color clear. */
    struct pipe_scissor_state mip_draw;
@@ -569,6 +570,7 @@ struct native_context {
 #ifdef HAVE_POWERVR
    struct primconvert_context *primconvert, *gs_primconvert;
 #endif
+   uint64_t draw_generation;
    bool unfilled_back_face, smooth_line;
    bool present_flush_exported;
    struct native_query *query, *primitives_generated, *primitives_emitted;
@@ -3768,6 +3770,7 @@ static bool native_color_attachment_supported(struct pipe_screen *screen,
 
 static void native_set_framebuffer(struct pipe_context *base, const struct pipe_framebuffer_state *fb)
 {
+   ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
    struct pipe_resource *colors[PVR_NATIVE_COLOR_ATTACHMENTS] = {0};
    struct native_color_slice slices[PVR_NATIVE_COLOR_ATTACHMENTS] = {{0}};
@@ -4566,6 +4569,7 @@ static void native_set_stream_output_targets(struct pipe_context *base, unsigned
                                               struct pipe_stream_output_target **targets,
                                               const unsigned *offsets, enum mesa_prim mode)
 {
+   ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
    struct native_screen *screen = (struct native_screen *)base->screen;
    assert(count <= ARRAY_SIZE(ctx->xfb_targets));
@@ -4651,11 +4655,13 @@ static void *native_create_shader(struct pipe_context *base, const struct pipe_s
 
 static void native_bind_vs(struct pipe_context *base, void *shader)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->vs = shader;
 }
 
 static void native_bind_gs(struct pipe_context *base, void *shader)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->gs = shader;
 }
 
@@ -4675,6 +4681,7 @@ static void *native_create_fs(struct pipe_context *base, const struct pipe_shade
 
 static void native_bind_fs(struct pipe_context *base, void *state)
 {
+   ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
    struct native_fragment_state *fs = state;
    ctx->fragment_state = fs;
@@ -4683,16 +4690,19 @@ static void native_bind_fs(struct pipe_context *base, void *state)
 
 static void native_bind_tcs(struct pipe_context *base, void *shader)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->tcs = shader;
 }
 
 static void native_bind_tes(struct pipe_context *base, void *shader)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->tes = shader;
 }
 
 static void native_set_patch_vertices(struct pipe_context *base, uint8_t vertices)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->patch_vertices = vertices;
 }
 
@@ -4756,6 +4766,7 @@ static void *native_create_elements(struct pipe_context *base, unsigned count, c
 
 static void native_bind_elements(struct pipe_context *base, void *elements)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->elements = elements;
 }
 
@@ -4770,6 +4781,7 @@ static void native_delete_elements(struct pipe_context *base, void *elements)
 
 static void native_set_vertex_buffers(struct pipe_context *base, unsigned count, const struct pipe_vertex_buffer *vb)
 {
+   ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
    for (unsigned i = 0; i < PVR_NATIVE_VERTEX_STREAMS; i++) {
       struct pipe_resource *vertices = count <= PVR_NATIVE_VERTEX_STREAMS && i < count &&
@@ -4793,6 +4805,7 @@ static void *native_create_dsa(struct pipe_context *base, const struct pipe_dept
 
 static void native_bind_dsa(struct pipe_context *base, void *dsa)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->dsa = dsa;
 }
 
@@ -4823,6 +4836,7 @@ static bool native_halfz(const struct pipe_rasterizer_state *rasterizer)
 
 static void native_bind_rasterizer(struct pipe_context *base, void *state)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->rasterizer = state;
 }
 
@@ -4837,6 +4851,7 @@ static void native_delete_rasterizer(struct pipe_context *base, void *state)
 static void native_set_viewport(struct pipe_context *base, unsigned start, unsigned count,
                                  const struct pipe_viewport_state *viewport)
 {
+   ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
    ctx->invalid_viewport = start || count != 1 ||
       viewport->swizzle_x != PIPE_VIEWPORT_SWIZZLE_POSITIVE_X ||
@@ -4851,6 +4866,7 @@ static void native_set_viewport(struct pipe_context *base, unsigned start, unsig
 static void native_set_scissor(struct pipe_context *base, unsigned start, unsigned count,
                                const struct pipe_scissor_state *scissor)
 {
+   ((struct native_context *)base)->draw_generation++;
    if (!start && count == 1)
       ((struct native_context *)base)->scissor = *scissor;
 }
@@ -4865,6 +4881,7 @@ static void *native_create_blend(struct pipe_context *base, const struct pipe_bl
 
 static void native_bind_blend(struct pipe_context *base, void *state)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->blend = state;
 }
 
@@ -4879,16 +4896,19 @@ static void native_delete_blend(struct pipe_context *base, void *state)
 
 static void native_set_blend_color(struct pipe_context *base, const struct pipe_blend_color *color)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->blend_color = *color;
 }
 
 static void native_set_stencil_ref(struct pipe_context *base, const struct pipe_stencil_ref ref)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->stencil_ref = ref;
 }
 
 static void native_set_polygon_stipple(struct pipe_context *base, const struct pipe_poly_stipple *stipple)
 {
+   ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
    if (memcmp(&ctx->polygon_stipple, stipple, sizeof(*stipple))) {
       ctx->polygon_stipple = *stipple;
@@ -4908,11 +4928,13 @@ native_get_sample_position(struct pipe_context *base, unsigned samples, unsigned
 
 static void native_set_sample_mask(struct pipe_context *base, unsigned mask)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->sample_mask = mask;
 }
 
 static void native_set_min_samples(struct pipe_context *base, unsigned min_samples)
 {
+   ((struct native_context *)base)->draw_generation++;
    ((struct native_context *)base)->min_samples = min_samples;
 }
 
@@ -4931,6 +4953,7 @@ native_bind_buffer(struct pipe_context *base, struct native_uniform_buffer *bind
 static void native_set_constants(struct pipe_context *base, mesa_shader_stage shader, unsigned index,
                                   const struct pipe_constant_buffer *buf)
 {
+   ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
    if (index > PVR_NATIVE_UBO_COUNT)
       return;
@@ -5103,6 +5126,7 @@ native_samplers_for_stage(struct native_context *ctx, mesa_shader_stage stage)
 static void native_bind_samplers(struct pipe_context *base, mesa_shader_stage stage,
                                  unsigned start, unsigned count, void **samplers)
 {
+   ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
    struct native_sampler_bindings *bindings = native_samplers_for_stage(ctx, stage);
    if (!bindings || start > PVR_NATIVE_SAMPLERS || count > PVR_NATIVE_SAMPLERS - start)
@@ -5226,6 +5250,7 @@ static void native_set_sampler_views(struct pipe_context *base, mesa_shader_stag
                                       unsigned start, unsigned count, unsigned trailing,
                                       struct pipe_sampler_view **views)
 {
+   ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
    struct native_sampler_bindings *bindings = native_samplers_for_stage(ctx, stage);
    if (!bindings || start > PVR_NATIVE_SAMPLERS || count > PVR_NATIVE_SAMPLERS - start)
@@ -6853,7 +6878,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
          dependency = 0;
       }
    }
-   struct native_render_target *target = native_overlapping_render_target(screen, draw_count, dependency);
+   struct native_render_target *target = native_overlapping_render_target(screen, draw_count + batch->inherited_draws, dependency);
    ready = ready && native_priority_render_init(screen, priority);
    int ret = ready ? pvr_native_render_submit_after(screen->fd, render->contexts[priority].handle,
       (struct drm_pvr_hwrt_data_ref){.set_handle = target->rt.handle,
@@ -7893,6 +7918,7 @@ static bool native_get_query_result(struct pipe_context *base, struct pipe_query
 
 static void native_set_active_query_state(struct pipe_context *base, bool enable)
 {
+   ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
    struct native_screen *screen = (struct native_screen *)base->screen;
    mtx_lock(&screen->mutex);
@@ -7905,6 +7931,7 @@ static void native_set_active_query_state(struct pipe_context *base, bool enable
 static void native_set_render_condition(struct pipe_context *base, struct pipe_query *query,
                                         bool inverted, enum pipe_render_cond_flag mode)
 {
+   ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
    ctx->render_predicate = (struct native_query *)query;
    ctx->render_predicate_inverted = inverted;
@@ -8681,6 +8708,28 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    const struct pipe_blend_state *blend = ctx->blend;
    struct native_render *render = &screen->render;
    struct native_render_batch *batch = &render->batch;
+   /* A run of indexed draws can reuse the last fully validated fetch, PPP
+    * and shader state. Append to its owned command range under the same
+    * lock. Resource revisions and graphics bindings invalidate the proof. */
+   if (indexed && batch->count && batch->ctx == ctx && !scratch && draw_info &&
+       indexed->vertex_count <= batch->inherited_vertex_limit &&
+       ctx->draw_generation == batch->inherited_state &&
+       screen->resource_revision == batch->inherited_resources &&
+       batch->index_room >= 8 && batch->count + batch->inherited_draws < batch_draw_limit &&
+       topology == batch->draw_state.key.topology && !indexed->primitive_restart &&
+       draw_info->instance_count == 1 && !draw_info->start_instance && !draw_instance &&
+       !(ctx->queries_enabled && (ctx->query || ctx->primitives_generated || ctx->primitives_emitted))) {
+      unsigned words;
+      if (!pvr_native_encode_vdm_indices(batch->tail, batch->draw_state.terminate_ppp,
+                                         draw->count, indexed->address, indexed->size, indexed->bias,
+                                         topology, 1, &words))
+         return false;
+      batch->tail += words;
+      batch->index_room -= words;
+      batch->inherited_draws++;
+      return true;
+   }
+   batch->inherited_vertex_limit = 0;
    const struct pipe_rasterizer_state *rast = ctx->rasterizer;
    struct native_resource *targets[PVR_NATIVE_COLOR_ATTACHMENTS] = {0};
    struct pvr_native_color_surface surfaces[PVR_NATIVE_COLOR_ATTACHMENTS] = {{0}};
@@ -8779,7 +8828,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
                         (depth_bias_enabled && (!batch->depth_bias_enabled ||
                          memcmp(&batch->depth_bias, &depth_bias, sizeof(depth_bias)))) ||
                         (depth_test && batch->samples_depth) ||
-                        batch->count == batch_draw_limit ||
+                        batch->count + batch->inherited_draws == batch_draw_limit ||
                         native_samples_attachment(&ctx->vertex_samplers, batch) ||
                         native_samples_attachment(&ctx->geometry_samplers, batch) ||
                         native_samples_attachment(&ctx->fragment_samplers, batch)) &&
@@ -9771,6 +9820,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->samples_depth |= samples_depth;
    } else {
       batch->index_room = 0;
+      batch->inherited_draws = 0;
       batch->streams = commands;
       batch->snapshot_initializes = restore_snapshot;
       batch->snapshot_copy = snapshot_copy;
@@ -9870,6 +9920,40 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       topology == PVR_NATIVE_TRI_FAN && !min[0] && !min[1] &&
       max[0] == color->base.width0 && max[1] == color->base.height0 &&
       native_draw_defines_opaque_alpha(ctx, color, draw, fragment, fragment_dwords);
+   /* Limit inheritance to direct, private fetch streams with inline shader
+    * state. The bound is derived from the full resident attribute ranges,
+    * so every index still receives the ordinary bounds and bias checks. */
+   if (index_words && indexed && !indexed->primitive_restart && !scratch &&
+       !robust_vertex_fetch && stream_count && !ve->has_instance_attributes &&
+       !pre_raster_work && !ctx->gs && !ctx->tcs && !ctx->tes && !ctx->framebuffer_layer &&
+       instances == 1 && !start_instance && !draw_instance && !pair->has_loops &&
+       !pair->dynamic_filter && !filter.varying && !ctx->fs->info.num_textures &&
+       !ctx->vs->info.num_textures && !resources->textures.vertex && !resources->textures.fragment &&
+       !resources->vertex_ubos && !resources->fragment_ubos && !batch->external_shader_writes &&
+       !ctx->vertex_uniforms.buffer && !ctx->fragment_uniforms.buffer &&
+       !info.visibility && !discard && !capture_snapshot && !snapshot_copy &&
+       !snapshot->valid && !needs_vertex_id &&
+       color_count == 1 && !primary && !color->damage.maxx && !batch->mip_draw.maxx &&
+       pvr_native_is_triangle(topology) && !batch->defines_opaque_alpha &&
+       !screen->lost) {
+      unsigned limit = UINT_MAX;
+      for (unsigned i = 0; i < stream_count; i++) {
+         const struct pvr_native_vertex_stream *stream = &vertex_streams[i];
+         if (!native_stable_buffer(owners[i]) || stream->size < stream->dwords * 4) {
+            limit = 0;
+            break;
+         }
+         if (stream->stride)
+            limit = MIN2(limit, 1 + (stream->size - stream->dwords * 4) / stream->stride);
+      }
+#ifdef HAVE_POWERVR
+      if ((color->shared && !native_shared_color_writer(color)) || (depth && depth->shared))
+         limit = 0;
+#endif
+      batch->inherited_vertex_limit = limit;
+      batch->inherited_state = ctx->draw_generation;
+      batch->inherited_resources = screen->resource_revision;
+   }
    batch->count++;
    if (capture) {
       u_foreach_bit(i, xfb_output->xfb_info->buffers_written) {
