@@ -65,6 +65,14 @@ lower_algebraic.extend([
    (('ult', 0x7f800000, ('iand', 'a@32(is_a_number)', 0x7fffffff)), False),
 ])
 
+# An FP32 bit pattern has magnitude above infinity exactly when it compares
+# unordered with itself. Use the USC floating comparison after generic NIR
+# optimization, preserving NaNs even in an otherwise relaxed shader.
+lower_algebraic_late.extend([
+   (('ult', 0x7f800000, ('iand', 'a@32', 0x7fffffff)),
+    ('fneu(preserve_nan_inf)', a, a)),
+])
+
 # Keep a physical address increment as one unsigned two-register add.
 addr_lo = 'lo@32'
 addr_hi = 'hi@32'
