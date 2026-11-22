@@ -185,7 +185,7 @@ struct native_render_batch {
    struct pipe_scissor_state color_writeback, snapshot_damage;
    /* Valid only for a private mip base initialized by a full color clear. */
    struct pipe_scissor_state mip_draw;
-   uint32_t *mip_terminate;
+   uint32_t *mip_terminate, *color_terminate;
    struct native_damage_regions snapshot_regions;
    bool snapshot_initializes, snapshot_copy, defines_opaque_alpha;
    uint32_t scissor[2];
@@ -344,7 +344,6 @@ struct native_color_snapshot {
 };
 
 struct native_snapshot_copy {
-   struct native_resource *target;
    struct native_color_snapshot_key key;
    struct pipe_scissor_state source_dirty;
    uint64_t storage_revision;
@@ -360,7 +359,6 @@ struct native_screen {
    struct util_vma_heap general, visibility;
    struct pvr_native_bo pds, usc, copy_pds, copy_usc, mip_pds, mip_usc, color_scratch;
    struct native_color_snapshot snapshot;
-   struct native_snapshot_copy snapshot_copy;
    struct {
       struct pvr_native_bo bo;
       int fence_fd;
@@ -454,6 +452,7 @@ struct native_depth_slice {
 
 struct native_resource {
    struct pipe_resource base;
+   struct native_snapshot_copy *snapshot_copy;
    struct pvr_native_bo scalar_image;
    uint64_t scalar_revision;
    struct pvr_native_bo bo;
@@ -1744,8 +1743,7 @@ static void native_resource_destroy(struct pipe_screen *base, struct pipe_resour
       if (!native_compute_free_buffer(screen, &res->scalar_image))
          screen->lost = true;
    }
-   if (screen->snapshot_copy.target == res)
-      screen->snapshot_copy.target = NULL;
+   free(res->snapshot_copy);
    if (screen->snapshot.owner == res) {
       screen->snapshot.owner = NULL;
       screen->snapshot.active = screen->snapshot.valid = false;
@@ -4061,8 +4059,8 @@ static bool native_materialize_clear(struct native_screen *screen, struct native
    }
    if (snapshot->owner == target)
       snapshot->storage_revision = 0;
-   if (screen->snapshot_copy.target == target)
-      screen->snapshot_copy.storage_revision = 0;
+   if (target->snapshot_copy)
+      target->snapshot_copy->storage_revision = 0;
    screen->lost = native_clear_locked(screen, target, (struct native_color_slice){0},
                                      target->clear_color, target->base.width0, target->base.height0) != 0;
    target->pending_clear = false;
@@ -6996,11 +6994,22 @@ static bool native_submit_draws_locked(struct native_screen *screen)
       if (!zs || prior_depth_clear)
          tiler_clip = zs ? native_damage_union(store, zs->stored_draw) : store;
    }
+   uint32_t *terminate = batch->mip_terminate;
+   if (!tiler_clip.maxx && batch->color_terminate && !batch->depth && !batch->external_shader_writes &&
+       !(batch->streams.fragment[88] & BITFIELD_BIT(17)) &&
+       !(batch->streams.partial_fragment[88] & BITFIELD_BIT(17))) {
+      /* Empty tiles already have their final contents. Include the old
+       * footprint when this batch also restores the source snapshot. */
+      if (batch->snapshot_copy)
+         tiler_clip = store;
+      else if (snapshot->valid && snapshot->owner == first_color && batch->snapshot_damage.maxx)
+         tiler_clip = batch->snapshot_initializes ?
+            native_damage_union(snapshot->dirty, batch->snapshot_damage) : batch->snapshot_damage;
+      terminate = batch->color_terminate;
+   }
    if (tiler_clip.maxx) {
-      /* All attachments already have their clear value outside the old and
-       * new footprints. The tiler termination coordinates are in 32px blocks. */
-      uint32_t *terminate = batch->mip_terminate;
-      assert(draw_count == 1 && terminate && terminate[0] == BITFIELD_BIT(25));
+      /* The TA termination coordinates are in 32px blocks. */
+      assert(terminate && terminate[0] == BITFIELD_BIT(25));
       terminate[1] = (((tiler_clip.maxx - 1u) / 32) << 18) | ((tiler_clip.miny / 32u) << 9) |
                      ((tiler_clip.maxy - 1u) / 32);
       terminate[2] = (tiler_clip.minx / 32u) << 23;
@@ -7168,7 +7177,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
          if (track)
             snapshot->storage_revision = color->revision;
          if (batch->snapshot_copy && i == 0)
-            screen->snapshot_copy.storage_revision = color->revision;
+            color->snapshot_copy->storage_revision = color->revision;
       }
    }
    if (batch->depth_slice) {
@@ -8641,7 +8650,9 @@ native_overwrites_color(const struct native_context *ctx,
        blend->logicop_enable || blend->advanced_blend_func || blend->alpha_to_coverage ||
        (ctx->dsa && ctx->dsa->alpha_enabled) || ctx->gs || ctx->tes || ctx->tcs ||
        ctx->vs->info.vs.window_space_position || ctx->vs->info.clip_distance_array_size ||
-       ctx->vs->info.cull_distance_array_size || rast->clip_plane_enable ||
+       ctx->vs->info.cull_distance_array_size ||
+       (ctx->vs->info.outputs_written & (VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER)) ||
+       rast->clip_plane_enable ||
        rast->poly_smooth || rast->poly_stipple_enable || rast->conservative_raster_mode ||
        rast->fill_front != PIPE_POLYGON_MODE_FILL || rast->fill_back != PIPE_POLYGON_MODE_FILL ||
        (ctx->fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
@@ -8829,7 +8840,7 @@ native_snapshot_copy_key(struct native_screen *screen, struct native_context *ct
                          struct native_resource *target, const struct pipe_draw_start_count_bias *draw,
                          const struct native_shader_pair *pair, struct pvr_native_filter_draw_key filter,
                          const uint32_t texture[PVR_NATIVE_TEXTURE_STATE_DWORDS],
-                         struct native_color_snapshot_key *key)
+                         struct native_color_snapshot_key *key, bool flipped[2])
 {
    const struct native_color_snapshot *snapshot = &screen->snapshot;
    const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[0];
@@ -8841,8 +8852,8 @@ native_snapshot_copy_key(struct native_screen *screen, struct native_context *ct
        source->pending_clear || source->texture_maps || target->texture_maps ||
        view->format != source->base.format || view->u.tex.first_level || view->u.tex.first_layer ||
        view->target != PIPE_TEXTURE_2D || target->base.target != PIPE_TEXTURE_2D ||
-       target->base.last_level || target->base.bind != private_bind ||
-       target->base.format != source->base.format ||
+       target->base.last_level || target->base.array_size != 1 ||
+       (target->base.bind != private_bind && !target->legacy_linear_scanout) ||
        !native_blit_rgba8(target->base.format) ||
        (ctx->blend && ctx->blend->rt[0].blend_enable) ||
        filter.extent[0] != target->base.width0 || filter.extent[1] != target->base.height0)
@@ -8853,12 +8864,15 @@ native_snapshot_copy_key(struct native_screen *screen, struct native_context *ct
 #endif
    if (!native_full_color_key(ctx, draw, pair, filter, texture, key))
       return false;
-   /* The original screen-space interpolation is retained. Only identity
-    * orientation gives this damage rectangle the same axes in both images. */
+   /* Keep the original sampler and channel conversion. Map the damage to
+    * the destination in the same orientation as the actual full quad. */
    for (unsigned axis = 0; axis < 2; axis++) {
       for (unsigned v = 0; v < 4; v++) {
          float xy = key->clip[axis][v] * ctx->viewport.scale[axis] + ctx->viewport.translate[axis];
-         if (xy != key->uv[axis][v] * filter.extent[axis])
+         float uv = key->uv[axis][v];
+         if (!v)
+            flipped[axis] = xy != uv * filter.extent[axis];
+         if (xy != (flipped[axis] ? 1.0f - uv : uv) * filter.extent[axis])
             return false;
       }
    }
@@ -9908,12 +9922,29 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
             capture_snapshot = true;
          }
       }
-      struct native_snapshot_copy *copy = &screen->snapshot_copy;
-      if (!capture_snapshot && !pair->dynamic_filter &&
-          native_snapshot_copy_key(screen, ctx, color, draw, pair, filter, textures[0], &key)) {
-         if (copy->target == color && copy->storage_revision == color->revision &&
+      bool flipped[2];
+      bool track_copy = !capture_snapshot && !pair->dynamic_filter &&
+         native_snapshot_copy_key(screen, ctx, color, draw, pair, filter, textures[0], &key, flipped);
+      if (track_copy && !color->snapshot_copy)
+         color->snapshot_copy = calloc(1, sizeof(*color->snapshot_copy));
+      if (track_copy && color->snapshot_copy) {
+         struct native_snapshot_copy *copy = color->snapshot_copy;
+         struct pipe_scissor_state dirty = snapshot->dirty;
+         if (dirty.maxx) {
+            if (flipped[0]) {
+               unsigned old_min = dirty.minx;
+               dirty.minx = width - dirty.maxx;
+               dirty.maxx = width - old_min;
+            }
+            if (flipped[1]) {
+               unsigned old_min = dirty.miny;
+               dirty.miny = height - dirty.maxy;
+               dirty.maxy = height - old_min;
+            }
+         }
+         if (copy->storage_revision == color->revision &&
              !memcmp(&key, &copy->key, sizeof(key))) {
-            struct pipe_scissor_state box = native_damage_union(copy->source_dirty, snapshot->dirty);
+            struct pipe_scissor_state box = native_damage_union(copy->source_dirty, dirty);
             if (box.maxx) {
                /* A one-to-one linear sampler can reach a neighboring texel.
                 * Add a margin, then align the store to whole ISP/FBC blocks. */
@@ -9938,9 +9969,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
             color->pristine_clear = true;
          }
          snapshot_copy = true;
-         copy->target = color;
          copy->key = key;
-         copy->source_dirty = snapshot->dirty;
+         copy->source_dirty = dirty;
          copy->storage_revision = 0;
       }
       restore_snapshot = snapshot->active && snapshot->owner == color && !capture_snapshot;
@@ -10708,6 +10738,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    batch->punch_through = punch_through;
    batch->isp_user_pass = info.isp_user_pass;
    batch->tail = commands.vdm_tail;
+   batch->color_terminate = !indexed && !index_words ?
+      ((struct pvr_native_draw_memory *)mem)->ppp.terminate : NULL;
    batch->vertex_constant_dwords = vertex_dwords;
    batch->vertex_texture_slots = vertex_texture_slots;
    batch->vertex_ubo_dwords = vertex_ubo_dwords;
@@ -13004,8 +13036,8 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
                            height != u_minify(target->base.height0, slice.level);
             const bool snapshot_storage_known = screen->snapshot.owner == target &&
                screen->snapshot.storage_revision == target->revision;
-            const bool copy_storage_known = screen->snapshot_copy.target == target &&
-               screen->snapshot_copy.storage_revision == target->revision;
+            const bool copy_storage_known = target->snapshot_copy &&
+               target->snapshot_copy->storage_revision == target->revision;
             const bool known_mips = target->mip_chain_revision == target->revision;
             const bool known_base = target->mip_base_revision &&
                                     target->mip_base_revision == target->revision;
@@ -13096,7 +13128,7 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
             if (snapshot_storage_known)
                screen->snapshot.storage_revision = target->revision;
             if (copy_storage_known)
-               screen->snapshot_copy.storage_revision = target->revision;
+               target->snapshot_copy->storage_revision = target->revision;
          }
       }
       const unsigned zs_bits = PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL;
