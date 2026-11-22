@@ -1499,7 +1499,7 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       res->compression_header = align(base_body / 32, page_size);
       size = align(res->compression_header + native_image_offset(res, templ->last_level + 1, 0), page_size);
       res->pending_clear = res->pristine_clear = true;
-   } else if (depth_texture && templ->target == PIPE_TEXTURE_2D && !templ->last_level &&
+   } else if (templ->target == PIPE_TEXTURE_2D && !templ->last_level &&
               templ->format == PIPE_FORMAT_Z24X8_UNORM && samples == 1 &&
               (bind & PIPE_BIND_DEPTH_STENCIL) && !(bind & (external | PIPE_BIND_SHADER_IMAGE)) &&
               MIN2(templ->width0, templ->height0) >= 32 &&
@@ -12972,7 +12972,7 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
                native_depth_clear_bits(zs->base.format, depth) : stencil & 0xff;
             depth_slice->pending_clear = true;
             if (zs->depth_header && !zs->depth_compressed && !zs->texture_maps &&
-                ctx->color[0] == ctx->depth_only_color && !ctx->color[1]) {
+                (!zs->depth_texture || (ctx->color[0] == ctx->depth_only_color && !ctx->color[1]))) {
                depth_slice->stored_revision = 0;
                zs->depth_compressed = true;
             }
