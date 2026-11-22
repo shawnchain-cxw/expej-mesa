@@ -449,6 +449,7 @@ struct native_resource {
    unsigned stride;
    size_t image_layer_stride;
    size_t compression_header;
+   size_t depth_header;
    struct native_depth_slice depth_zero, *depth_slices;
    struct pipe_scissor_state damage;
    struct pipe_scissor_state mip_base_box, mip_chain_box;
@@ -460,7 +461,7 @@ struct native_resource {
    uint32_t clear_color[PVR_NATIVE_COLOR_OUTPUT_DWORDS];
    unsigned write_maps, texture_maps;
    bool pristine_clear, pending_clear, stream_upload, twiddled, depth_texture, scanout_fbc;
-   bool gpu_accessed;
+   bool gpu_accessed, depth_compressed;
 #ifdef HAVE_POWERVR
    struct renderonly_scanout *scanout;
    bool creating_scanout;
@@ -652,6 +653,7 @@ static bool native_compute_free_buffer(struct native_screen *screen, struct pvr_
 static bool native_copy_color_region(struct native_screen *screen, struct native_resource *dst,
                                        struct native_resource *src, const struct pipe_box *box);
 static bool native_compute_decompress(struct pipe_context *base, struct native_resource *image);
+static bool native_make_depth_plain_locked(struct native_screen *screen, struct native_resource *res);
 static struct native_resource native_mip_color_view(struct native_resource *res, unsigned level);
 static int native_transfer_mips_locked(struct native_screen *screen, struct native_resource *res,
                                        unsigned first, unsigned last, unsigned fixed_from);
@@ -680,7 +682,7 @@ static bool native_upload_ready(int fence_fd)
 static uint64_t native_image_address(struct native_resource *res)
 {
    res->gpu_accessed = true;
-   return res->bo.address + res->compression_header;
+   return res->bo.address + (res->depth_compressed ? res->depth_header : res->compression_header);
 }
 
 static bool native_owns_resource(const struct pipe_screen *screen, const struct pipe_resource *resource)
@@ -890,7 +892,7 @@ static enum pvr_native_fbc_layout native_fbc_layout(const struct native_resource
 {
    if (res->scanout_fbc)
       return PVR_NATIVE_FBC_16X4;
-   return res->compression_header ? PVR_NATIVE_FBC_8X8 : PVR_NATIVE_FBC_NONE;
+   return res->compression_header || res->depth_compressed ? PVR_NATIVE_FBC_8X8 : PVR_NATIVE_FBC_NONE;
 }
 
 static struct pvr_native_color_surface native_color_surface(struct native_resource *res,
@@ -974,6 +976,11 @@ static bool native_resolve_depth_slice(struct native_screen *screen, struct nati
    if (!native_finish_draws_locked(screen))
       return false;
    if (slice->pending_clear) {
+      /* A full pending clear supersedes every pixel of a compressed image. */
+      if (res->depth_compressed) {
+         res->depth_compressed = false;
+         slice->stored_revision = 0;
+      }
       size_t offset = native_image_offset(res, level, layer);
       uint8_t *map = (uint8_t *)res->bo.map + offset;
       size_t bytes = res->depth_texture ?
@@ -1479,6 +1486,15 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       res->compression_header = align(base_body / 32, page_size);
       size = align(res->compression_header + native_image_offset(res, templ->last_level + 1, 0), page_size);
       res->pending_clear = res->pristine_clear = true;
+   } else if (depth_texture && templ->target == PIPE_TEXTURE_2D && !templ->last_level &&
+              templ->format == PIPE_FORMAT_Z24X8_UNORM && samples == 1 &&
+              (bind & PIPE_BIND_DEPTH_STENCIL) && !(bind & (external | PIPE_BIND_SHADER_IMAGE)) &&
+              MIN2(templ->width0, templ->height0) >= 32 &&
+              pvr_get_packed_bvnc(&screen->info) == PVR_BVNC_PACK(36, 56, 104, 183)) {
+      /* Keep ordinary storage until a full clear makes the previous
+       * contents disposable. Both layouts live in the same private BO. */
+      res->depth_header = align(size / 32, page_size);
+      size += res->depth_header;
    } else if (!scanout_fbc && !volume &&
        (compress_rgbx || templ->format == PIPE_FORMAT_R8G8B8A8_UNORM || templ->format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
        (!(templ->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) || compress_sampled_color) &&
@@ -2161,6 +2177,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
 #endif
    if (ready && screen->snapshot.active && screen->snapshot.owner == res)
       ready = native_materialize_clear(screen, res);
+   ready = ready && (!depth || native_make_depth_plain_locked(screen, res));
    ready = ready && (depth ? native_resolve_depth_range(screen, res, level, level,
                                                         box->z, box->z + box->depth - 1) :
                      res->compression_header || native_materialize_clear(screen, res));
@@ -3355,6 +3372,7 @@ static bool native_blit_multisample_zs(struct pipe_context *ctx, const struct pi
 
    mtx_lock(&screen->mutex);
    bool ready = source->bo.map && target->bo.map && native_finish_draws_locked(screen) &&
+                native_make_depth_plain_locked(screen, source) && native_make_depth_plain_locked(screen, target) &&
                 native_resolve_depth_range(screen, source, src_level, src_level,
                                            from->z, from->z + from->depth - 1) &&
                 native_resolve_depth_range(screen, target, dst_level, dst_level,
@@ -5430,6 +5448,13 @@ static bool native_texture_state(struct native_screen *screen, const struct nati
       if (!compute && view->texture == ctx->color[i])
          return false;
    struct native_resource *tex = (struct native_resource *)view->texture;
+   if (tex->depth_compressed && (view->format != tex->base.format || view->target != PIPE_TEXTURE_2D) &&
+       !native_make_depth_plain_locked(screen, tex))
+      return false;
+   if (util_format_is_depth_or_stencil(view->format) &&
+       !native_resolve_depth_range(screen, tex, view->u.tex.first_level, view->u.tex.last_level,
+                                  view->u.tex.first_layer, view->u.tex.last_layer))
+      return false;
    bool snapshot = screen->snapshot.active && screen->snapshot.owner == tex && !compute;
    unsigned compression_header = snapshot ? screen->snapshot.compression_header : 0;
    if (compression_header && (view->format != tex->base.format || view->target != PIPE_TEXTURE_2D)) {
@@ -5517,10 +5542,7 @@ static bool native_texture_state(struct native_screen *screen, const struct nati
    if (weighted && !snapshot && view->format == tex->base.format)
       native_filtered_texture_locked(screen, tex, &info);
    return pvr_native_encode_texture(state, &info) &&
-          (util_format_is_depth_or_stencil(view->format) ?
-             native_resolve_depth_range(screen, tex, view->u.tex.first_level, view->u.tex.last_level,
-                                         view->u.tex.first_layer, view->u.tex.last_layer) :
-             snapshot || native_materialize_clear(screen, tex));
+          (util_format_is_depth_or_stencil(view->format) || snapshot || native_materialize_clear(screen, tex));
 }
 
 static void native_gather_sampler(uint32_t *out, const uint32_t *texture_state)
@@ -7201,6 +7223,42 @@ native_compute_free_buffer(struct native_screen *screen, struct pvr_native_bo *b
    if (address)
       util_vma_heap_free(&screen->general, address, size);
    return true;
+}
+
+/* Materialize the original bytes before CPU access. An RGBA8 fetch of the
+ * four stored bytes avoids converting X8U24 to float and rounding it back.
+ * Only publish the replacement after its transfer fence has signalled. */
+static bool
+native_make_depth_plain_locked(struct native_screen *screen, struct native_resource *res)
+{
+   if (!res->depth_compressed)
+      return true;
+   if (!native_finish_draws_locked(screen))
+      return false;
+   if (res->depth_zero.pending_clear)
+      return native_resolve_depth_slice(screen, res, 0, 0);
+
+   struct native_resource plain = { .base = res->base, .twiddled = true };
+   plain.base.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   size_t size = res->bo.size - res->depth_header;
+   if (native_create_resource_bo_locked(screen, &plain.bo, size, DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
+      return false;
+   const struct pipe_box box = {
+      .width = res->base.width0, .height = res->base.height0, .depth = 1,
+   };
+   bool ok = !native_transfer_copy_locked(screen, &plain, res, &box, &box, &box,
+                                          false, false, false, plain.base.format, plain.base.format, NULL) &&
+             native_finish_draws_locked(screen);
+   if (ok) {
+      struct pvr_native_bo old = res->bo;
+      res->bo = plain.bo;
+      plain.bo = old;
+      res->depth_compressed = false;
+      res->depth_header = 0;
+      res->depth_zero.stored_revision = 0;
+      res->revision = ++screen->resource_revision;
+   }
+   return native_compute_free_buffer(screen, &plain.bo) && ok;
 }
 
 static void
@@ -9975,7 +10033,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       .vertex_constants = state + const_offset,
       .colors = surfaces, .color_layout = &color_layout, .mrt_eot = mrt_eot,
       .tile_addresses = (const void *)tile_addresses,
-      .depth = depth_slice ? depth->bo.address + depth_offset : 0,
+      .depth = depth_slice ? native_image_address(depth) + depth_offset : 0,
+      .compressed_depth = depth_slice && depth->depth_compressed,
       .depth_format = zs_test ? depth->base.format : PIPE_FORMAT_NONE,
       .clear_depth = depth_slice ? depth_slice->clear_value : 0,
       .depth_state = depth_test || (zs_test && packed_zs) ? &depth_state : NULL,
@@ -10142,9 +10201,11 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        * needs the attachment once a draw in the batch enables depth. */
       if (zs_test && !batch->depth) {
          if (!pvr_native_encode_fragment_zs(batch->streams.fragment, info.depth, depth_width,
-                                            depth_height, samples, info.depth_format, info.clear_depth, info.load_depth) ||
+                                            depth_height, samples, info.depth_format, info.clear_depth, info.load_depth,
+                                            info.compressed_depth) ||
              !pvr_native_encode_fragment_zs(batch->streams.partial_fragment, info.depth, depth_width,
-                                            depth_height, samples, info.depth_format, info.clear_depth, info.load_depth))
+                                            depth_height, samples, info.depth_format, info.clear_depth, info.load_depth,
+                                            info.compressed_depth))
             return native_draw_failure("depth/stencil attachment promotion");
          batch->depth = depth;
          batch->depth_slice = depth_slice;
@@ -12541,7 +12602,7 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
          bool clipped = width != u_minify(zs->base.width0, depth_level) ||
                         height != u_minify(zs->base.height0, depth_level);
          if (clipped || scissor || (packed_zs && ((buffers & zs_bits) != zs_bits || stencil_mask != 0xff))) {
-            if (native_finish_draws_locked(screen) &&
+            if (native_finish_draws_locked(screen) && native_make_depth_plain_locked(screen, zs) &&
                 (!depth_slice->pending_clear || native_resolve_depth_slice(screen, zs, depth_level, depth_layer)))
                native_clear_zs_region(zs, depth_level, depth_layer, width, height, buffers, stencil_mask,
                                       scissor, depth, stencil);
@@ -12557,6 +12618,11 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
             depth_slice->clear_value = buffers & PIPE_CLEAR_DEPTH ?
                native_depth_clear_bits(zs->base.format, depth) : stencil & 0xff;
             depth_slice->pending_clear = true;
+            if (zs->depth_header && !zs->depth_compressed && !zs->texture_maps &&
+                ctx->color[0] == ctx->depth_only_color && !ctx->color[1]) {
+               depth_slice->stored_revision = 0;
+               zs->depth_compressed = true;
+            }
          }
       }
    }

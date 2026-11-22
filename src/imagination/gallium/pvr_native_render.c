@@ -744,7 +744,7 @@ uint32_t pvr_native_depth_size(enum pipe_format format, unsigned width, unsigned
 
 bool pvr_native_encode_fragment_zs(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
                                    uint64_t address, unsigned width, unsigned height, unsigned samples,
-                                   enum pipe_format format, uint64_t clear, bool load)
+                                   enum pipe_format format, uint64_t clear, bool load, bool compressed)
 {
    bool separate_stencil = format == PIPE_FORMAT_S8_UINT;
    bool packed = pvr_native_zs_packed(format);
@@ -758,6 +758,13 @@ bool pvr_native_encode_fragment_zs(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
    uint64_t y = depth_extent(height) / 16 * (samples > 1 ? 2 : 1) - 1;
    /* A clear initializes the background. Subsequent jobs load the surface. */
    uint64_t zls = (y << 27) | (1u << 17) | (1u << 13) | (x << 3) | force_z_store;
+   if (compressed) {
+      if (format != PIPE_FORMAT_Z24X8_UNORM || samples != 1 || (address & 255))
+         return false;
+      /* FB_STOREEN and FB_LOADEN select the encoding for enabled transfers,
+       * including depth loads following a partial render. */
+      zls |= BITFIELD_BIT(22) | BITFIELD_BIT(21);
+   }
    if (separate_stencil || packed) {
       zls |= s_store_enable;
       if (load)
@@ -848,7 +855,7 @@ bool pvr_native_encode_fragment(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
       stream[88] |= 1u << 31;
    if (info->depth && !pvr_native_encode_fragment_zs(stream, info->depth, info->depth_width,
                                                      info->depth_height, samples, info->depth_format,
-                                                     info->depth_clear, info->load_depth))
+                                                     info->depth_clear, info->load_depth, info->compressed_depth))
       return false;
    stream[89] = 0x201; /* CR_EVENT_PIXEL_PDS_INFO: one constant and shared unit. */
    stream[91] = info->eot_data_offset;
@@ -1319,6 +1326,7 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
       .depth_format = info->depth_format,
       .visibility = info->visibility,
       .load_depth = info->load_depth,
+      .compressed_depth = info->compressed_depth,
       .preserve_empty_tiles = info->background_texture && !info->depth,
       .depth_only = info->depth_only,
       .colors = info->colors,

@@ -308,7 +308,7 @@ struct pvr_native_fragment_info {
    unsigned color_dwords;
    uint64_t depth_clear;
    enum pipe_format depth_format;
-   bool load_depth, preserve_empty_tiles, depth_only;
+   bool load_depth, compressed_depth, preserve_empty_tiles, depth_only;
    unsigned eot_data_offset;
    /* Packed CR_PDS_BGRND{0,1,3} register values for the two load programs. */
    uint32_t background[6];
@@ -409,7 +409,7 @@ struct pvr_native_draw_info {
    uint32_t clear_color[PVR_NATIVE_COLOR_OUTPUT_DWORDS];
    uint64_t clear_depth;
    enum pipe_format depth_format;
-   bool triangle_merge, load_depth, packed_zs, reads_color;
+   bool triangle_merge, load_depth, compressed_depth, packed_zs, reads_color;
    const float *depth_range;
    uint8_t isp_user_pass;
    bool punch_through, depth_feedback, skip_fragment, depth_only, z_only_render, sample_rate_full;
@@ -466,7 +466,7 @@ static inline bool pvr_native_zs_float(enum pipe_format format)
 uint32_t pvr_native_depth_size(enum pipe_format format, unsigned width, unsigned height);
 bool pvr_native_encode_fragment_zs(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
                                    uint64_t address, unsigned width, unsigned height, unsigned samples,
-                                   enum pipe_format format, uint64_t clear, bool load);
+                                   enum pipe_format format, uint64_t clear, bool load, bool compressed);
 
 /* BXM-4-64 geometry firmware header for a single completed render. */
 bool pvr_native_encode_geometry(uint32_t stream[PVR_NATIVE_GEOMETRY_WORDS],
