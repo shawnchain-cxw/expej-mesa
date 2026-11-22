@@ -443,7 +443,7 @@ static bool native_link_affine_components(nir_shader *vs, nir_shader *fs)
                 d->var->data.location < VARYING_SLOT_VAR0 || d->var->data.location_frac ||
                 d->var->data.interpolation != INTERP_MODE_SMOOTH || d->var->data.invariant ||
                 d->var->data.centroid || d->var->data.sample || d->var->data.patch ||
-                d->var->data.per_primitive || d->var->data.explicit_interpolation ||
+                d->var->data.per_primitive ||
                 (precision && precision != d->var->data.precision)) {
                valid = false;
                break;
