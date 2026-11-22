@@ -152,7 +152,7 @@ native_classify_snapshot_locked(struct native_screen *screen, struct native_colo
    classifier->valid = true;
 }
 
-enum { native_constant_draw_block = 16, native_constant_max_rects = 24 };
+enum { native_constant_draw_block = 8, native_constant_max_rects = 32 };
 
 struct native_constant_filter_rect {
    struct pipe_scissor_state box;
@@ -275,11 +275,11 @@ native_constant_filter_rects(const struct native_color_snapshot *snapshot,
                              struct native_constant_filter_rect rects[native_constant_max_rects])
 {
    unsigned count = 0, filled = 0;
-   const unsigned step = native_constant_draw_block;
-   const unsigned ncols = DIV_ROUND_UP(box->maxx - box->minx, step);
    unsigned left[64], right[64];
-   if (ncols > ARRAY_SIZE(left))
-      return 0;
+   unsigned step = native_constant_draw_block;
+   while (DIV_ROUND_UP(box->maxx - box->minx, step) > ARRAY_SIZE(left))
+      step *= 2;
+   const unsigned ncols = DIV_ROUND_UP(box->maxx - box->minx, step);
    for (unsigned col = 0; col < ncols; col++) {
       const unsigned x0 = box->minx + col * step, x1 = MIN2(box->maxx, x0 + step);
       const double a = origin[0] + direction[0] * (double)x0;
@@ -304,7 +304,6 @@ native_constant_filter_rects(const struct native_color_snapshot *snapshot,
             col++;
 
          unsigned x0 = box->minx + start * step, x1 = MIN2(box->maxx, box->minx + col * step);
-         filled += color ? (x1 - x0) * (y1 - y0) : 0;
          if (!color)
             continue;
          unsigned match = 0;
@@ -317,9 +316,10 @@ native_constant_filter_rects(const struct native_color_snapshot *snapshot,
             rects[match].box.maxy = y1;
          } else {
             if (count == native_constant_max_rects)
-               return 0;
+               continue;
             rects[count++] = (struct native_constant_filter_rect){{x0, y0, x1, y1}, color};
          }
+         filled += (x1 - x0) * (y1 - y0);
       }
    }
    const unsigned area = (box->maxx - box->minx) * (box->maxy - box->miny);
