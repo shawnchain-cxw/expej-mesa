@@ -336,7 +336,7 @@ static bool native_textures(nir_shader *shader, uint32_t *mask, uint32_t *arrays
             *mask |= BITFIELD_BIT(tex->texture_index);
             if (tex->is_array || buffer)
                *arrays |= BITFIELD_BIT(tex->texture_index);
-            if (gather)
+            if (gather || (tex->backend_flags & PCO_TEX_USE_LINEAR_SAMPLER))
                *gathers |= BITFIELD_BIT(tex->sampler_index);
          }
       }

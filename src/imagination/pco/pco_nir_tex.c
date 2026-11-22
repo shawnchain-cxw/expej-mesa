@@ -595,7 +595,8 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
                              smp_elem,
                              .desc_set = smp_desc_set,
                              .binding = smp_binding,
-                             .flags = tex->op == nir_texop_tg4);
+                             .flags = tex->op == nir_texop_tg4 ||
+                                      (tex->backend_flags & PCO_TEX_USE_LINEAR_SAMPLER));
 
    if (native_fetch) {
       /* GL texel fetch ignores sampler bias, LOD clamps and filtering.

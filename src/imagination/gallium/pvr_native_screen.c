@@ -28,6 +28,7 @@
 #include "pvr_native_drm.h"
 #include "pvr_native_nir.h"
 #include "pvr_native_filter_draw.h"
+#include "pvr_native_point_filter.h"
 #include "pvr_native_tess_nir.h"
 #include "pvr_native_render.h"
 #include "pvr_native_xfb.h"
@@ -447,7 +448,7 @@ struct native_resource {
    uint64_t mip_base_revision, mip_chain_revision, mip_store_revision;
    uint32_t mip_chain_clear;
    unsigned mip_chain_last, mip_chain_fixed_from;
-   uint64_t revision, opaque_alpha_revision;
+   uint64_t revision, opaque_alpha_revision, cpu_vertex_revision;
    uint32_t opaque_alpha_levels;
    uint32_t clear_color[PVR_NATIVE_COLOR_OUTPUT_DWORDS];
    unsigned write_maps, texture_maps;
@@ -564,6 +565,7 @@ struct native_stream_output_target {
 struct native_fragment_state {
    nir_shader *original, *packed;
    unsigned rgb, red;
+   unsigned point_unit;
    bool attempted, needs_opaque;
 };
 
@@ -1402,6 +1404,15 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    pipe_reference_init(&res->base.reference, 1);
    unsigned external = PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
    unsigned private_color = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+   /* The PBE and TPU support lossless 8x8 compression for both channel
+    * orders of four-byte RGBX. The view supplies one for the unused X byte. */
+   bool upload_rgbx = templ->target == PIPE_TEXTURE_2D && samples == 1 && !templ->last_level &&
+      (templ->format == PIPE_FORMAT_R8G8B8X8_UNORM || templ->format == PIPE_FORMAT_B8G8R8X8_UNORM) &&
+      (templ->usage == PIPE_USAGE_DEFAULT || templ->usage == PIPE_USAGE_IMMUTABLE) &&
+      templ->flags == PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY && bind == private_color &&
+      MIN2(templ->width0, templ->height0) >= 8 &&
+      PVR_HAS_FEATURE(&screen->info, tpu_image_state_v2) &&
+      PVR_GET_FEATURE_VALUE(&screen->info, fbcdc_algorithm, 0) == 50;
    res->twiddled = samples > 1 || depth_texture || cube || array || volume || line || templ->last_level ||
                   (!depth && !buffer && (bind & private_color) == private_color &&
                    !(bind & external));
@@ -1416,7 +1427,8 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
        */
       size_t tiled_size = native_mip_layout(templ, 1, NULL);
       size_t linear_size = align((size_t)linear_stride * templ->height0, page_size);
-      if (linear_size + MAX2(tiled_size / 4, 1024 * 1024) <= tiled_size)
+      upload_rgbx &= linear_size >= 256 * 1024 && tiled_size <= linear_size + 4 * 1024 * 1024;
+      if (!upload_rgbx && linear_size + MAX2(tiled_size / 4, 1024 * 1024) <= tiled_size)
          res->twiddled = false;
    }
    res->stride = depth || stencil || packed_zs || res->twiddled ? 0 : linear_stride;
@@ -1461,10 +1473,10 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       size = align(res->compression_header + native_image_offset(res, templ->last_level + 1, 0), page_size);
       res->pending_clear = res->pristine_clear = true;
    } else if (!scanout_fbc && !volume &&
-       (templ->format == PIPE_FORMAT_R8G8B8A8_UNORM || templ->format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
+       (upload_rgbx || templ->format == PIPE_FORMAT_R8G8B8A8_UNORM || templ->format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
        /* Texture uploads would stage and copy the entire compressed image
         * even when the CPU updates only a small rectangle. */
-       !(templ->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) &&
+       (upload_rgbx || !(templ->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY)) &&
        !(bind & PIPE_BIND_SHADER_IMAGE) &&
        samples == 1 && res->twiddled && !templ->last_level &&
        pvr_native_fbc_extent_supported(templ->width0, templ->height0) &&
@@ -2248,6 +2260,8 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    if (resource->target == PIPE_BUFFER && (usage & PIPE_MAP_WRITE)) {
       mtx_lock(&screen->mutex);
       res->revision = ++screen->resource_revision;
+      if (!box->x && box->width == resource->width0 && !(usage & PIPE_MAP_FLUSH_EXPLICIT))
+         res->cpu_vertex_revision = res->revision;
       res->write_maps++;
       mtx_unlock(&screen->mutex);
    }
@@ -4679,6 +4693,7 @@ static void *native_create_fs(struct pipe_context *base, const struct pipe_shade
       return NULL;
    }
    fs->original = nir;
+   fs->point_unit = pvr_point_sampler(nir);
    return fs;
 }
 
@@ -6068,6 +6083,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
           variant->flip_point_coord == flip_point_coord && variant->stippled == stippled &&
           variant->fixed_point_size == fixed_point_size &&
           variant->filter.varying == filter.varying &&
+          variant->filter.point_unit == filter.point_unit &&
           variant->filter.extent[0] == filter.extent[0] &&
           variant->filter.extent[1] == filter.extent[1]))
          break;
@@ -6249,6 +6265,23 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
          if (!variant->compiled.dynamic_filter)
             native_free_shader_pair(&variant->compiled);
       }
+      ralloc_free(packed);
+   }
+   if (!variant->compiled.vs && filter.point_unit) {
+      nir_shader *packed = nir_shader_clone(NULL, ctx->fs);
+      nir_opt_constant_folding(packed);
+      nir_opt_copy_prop(packed);
+      nir_opt_cse(packed);
+      nir_opt_dce(packed);
+      if (pvr_point_filter(packed, filter.extent) &&
+          (!pvr_native_compile_graphics(screen->compiler, ctx->vs, ctx->gs, packed, geometry_query,
+                                       ordered_xfb, layered, depth_clamp, ve->formats, vd, fd, ctx->blend,
+                                       color, texture_alpha, normalized_samples, lod_crossover,
+                                       single_level_filter, &shadow, halfz, points, flip_point_coord,
+                                       fixed_point_size, stipple, NULL, true, NULL, &variant->compiled.vs,
+                                       &variant->compiled.gs, &variant->compiled.fs, &variant->compiled.resources) ||
+           !native_shader_layout(&variant->compiled, ve, inline_vd, inline_fd)))
+         native_free_shader_pair(&variant->compiled);
       ralloc_free(packed);
    }
    if (!variant->compiled.vs &&
@@ -8132,6 +8165,137 @@ native_write_private_buffer(uint32_t *words, const struct native_spill_buffer *b
    words[2] = enabled ? buffer->stride : 0;
 }
 
+/* Evaluate the limited set of float vertex expressions needed for a
+ * sampling-grid proof. Only read bytes from private, fully CPU-written
+ * buffers at the same revision. Unknown producers fall back immediately. */
+static bool
+native_grid_value(const struct native_context *ctx, nir_scalar s, uint64_t vertex,
+                  unsigned depth, float *value)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!depth || s.def->bit_size != 32)
+      return false;
+   if (nir_scalar_is_const(s)) {
+      *value = nir_scalar_as_float(s);
+      return isfinite(*value);
+   }
+   if (nir_scalar_is_alu(s)) {
+      nir_alu_instr *alu = nir_scalar_as_alu(s);
+      if (alu->op != nir_op_fadd && alu->op != nir_op_fmul && alu->op != nir_op_ffma)
+         return false;
+      float a, b, c;
+      if (!native_grid_value(ctx, nir_scalar_chase_alu_src(s, 0), vertex, depth - 1, &a) ||
+          !native_grid_value(ctx, nir_scalar_chase_alu_src(s, 1), vertex, depth - 1, &b))
+         return false;
+      if (alu->op == nir_op_ffma) {
+         if (!native_grid_value(ctx, nir_scalar_chase_alu_src(s, 2), vertex, depth - 1, &c))
+            return false;
+         *value = fmaf(a, b, c);
+      } else {
+         *value = alu->op == nir_op_fadd ? a + b : a * b;
+      }
+      return fabsf(*value) <= 2.0f;
+   }
+   const nir_variable *input = pvr_native_filter_input(s, s.comp);
+   const struct native_vertex_elements *ve = ctx->elements;
+   if (!input || input->data.location < VERT_ATTRIB_GENERIC0 ||
+       input->data.location >= VERT_ATTRIB_GENERIC0 + ve->count)
+      return false;
+   unsigned elem = input->data.location - VERT_ATTRIB_GENERIC0;
+   enum pipe_format fmt = ve->formats[input->data.location];
+   if ((fmt != PIPE_FORMAT_R32G32_FLOAT && fmt != PIPE_FORMAT_R32G32B32_FLOAT &&
+        fmt != PIPE_FORMAT_R32G32B32A32_FLOAT) || s.comp >= util_format_get_nr_components(fmt) ||
+       ve->attrs[elem].divisor)
+      return false;
+   unsigned vb = ve->attrs[elem].buffer;
+   const struct native_resource *res = (const struct native_resource *)ctx->vertices[vb];
+   if (!res || !native_stable_buffer(res) || !res->bo.map ||
+       !res->cpu_vertex_revision || res->cpu_vertex_revision != res->revision ||
+       (res->base.bind & ~(PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER)))
+      return false;
+#ifdef HAVE_POWERVR
+   if (res->shared || res->scanout)
+      return false;
+#endif
+   uint64_t offset = (uint64_t)ctx->vertex_offset[vb] + ve->attrs[elem].offset +
+                     vertex * ve->attrs[elem].stride + s.comp * sizeof(float);
+   if (offset + sizeof(float) > res->base.width0)
+      return false;
+   memcpy(value, (const uint8_t *)res->bo.map + offset, sizeof(*value));
+   return fabsf(*value) <= 2.0f;
+}
+
+/* If each triangle maps whole screen pixels to whole texels at unit slope
+ * and constant W, the fragment texcoords land on centers throughout it.
+ * Bound the triangle conditioning and require integral vertex positions so
+ * subpixel rasterization cannot shift the interpolation across a texel. */
+static bool
+native_point_centers(const struct native_context *ctx, const struct pipe_draw_start_count_bias *draw,
+                     enum pvr_native_topology topology, const struct pipe_draw_info *info,
+                     const struct native_indexed_draw *indexed, const unsigned extent[2])
+{
+   if (indexed || !info || info->instance_count != 1 || !ctx->elements || !ctx->has_viewport ||
+       !ctx->rasterizer || !ctx->rasterizer->half_pixel_center || ctx->rasterizer->force_persample_interp ||
+       ctx->rasterizer->poly_smooth || ctx->rasterizer->conservative_raster_mode ||
+       ctx->rasterizer->fill_front != PIPE_POLYGON_MODE_FILL || ctx->rasterizer->fill_back != PIPE_POLYGON_MODE_FILL ||
+       topology != PVR_NATIVE_TRI_LIST || !draw->count || draw->count > 48 || draw->count % 3 ||
+       ctx->vs->info.vs.window_space_position || ctx->vs->info.clip_distance_array_size ||
+       ctx->vs->info.cull_distance_array_size || ctx->vs->info.writes_memory)
+      return false;
+   const nir_variable *varying = NULL;
+   nir_foreach_shader_in_variable(var, ctx->fs) {
+      if (varying || var->data.location < VARYING_SLOT_VAR0 || var->data.location_frac ||
+          var->data.compact || var->data.sample || var->data.centroid || var->data.interpolation == INTERP_MODE_FLAT)
+         return false;
+      varying = var;
+   }
+   const nir_intrinsic_instr *pos = pvr_native_filter_output(ctx->vs, VARYING_SLOT_POS);
+   const nir_intrinsic_instr *uv = varying ? pvr_native_filter_output(ctx->vs, varying->data.location) : NULL;
+   if (!pos || !uv || pos->src[1].ssa->num_components != 4 || uv->src[1].ssa->num_components < 2)
+      return false;
+   nir_scalar w = nir_scalar_resolved(pos->src[1].ssa, 3);
+   if (!nir_scalar_is_const(w) || nir_scalar_as_float(w) != 1.0)
+      return false;
+   for (unsigned tri = 0; tri < draw->count; tri += 3) {
+      double win[2][3], texel[2][3];
+      for (unsigned v = 0; v < 3; v++) {
+         uint64_t index = (uint64_t)draw->start + tri + v;
+         float z;
+         if (!native_grid_value(ctx, nir_get_scalar(pos->src[1].ssa, 2), index, 5, &z) || z < 0 || z > 1)
+            return false;
+         for (unsigned axis = 0; axis < 2; axis++) {
+            float clip, tex;
+            if (!native_grid_value(ctx, nir_get_scalar(pos->src[1].ssa, axis), index, 5, &clip) ||
+                !native_grid_value(ctx, nir_get_scalar(uv->src[1].ssa, axis), index, 5, &tex) ||
+                fabsf(clip) > 1 || tex < 0 || tex > 1)
+               return false;
+            win[axis][v] = (double)clip * ctx->viewport.scale[axis] + ctx->viewport.translate[axis];
+            texel[axis][v] = (double)tex * extent[axis];
+            if (win[axis][v] != nearbyint(win[axis][v]) || fabs(win[axis][v]) > 2048)
+               return false;
+         }
+      }
+      double ax = win[0][1] - win[0][0], ay = win[1][1] - win[1][0];
+      double bx = win[0][2] - win[0][0], by = win[1][2] - win[1][0];
+      double span = MAX4(fabs(ax), fabs(ay), fabs(bx), fabs(by));
+      if (span < 1 || 16 * fabs(ax * by - ay * bx) < span * span)
+         return false;
+      for (unsigned axis = 0; axis < 2; axis++) {
+         bool match = false;
+         for (int direction = -1; direction <= 1; direction += 2) {
+            double bias = nearbyint(texel[axis][0] - direction * win[axis][0]);
+            bool aligned = true;
+            for (unsigned v = 0; v < 3; v++)
+               aligned &= fabs(texel[axis][v] - (direction * win[axis][v] + bias)) <= 1.0 / 4096.0;
+            match |= aligned;
+         }
+         if (!match)
+            return false;
+      }
+   }
+   return true;
+}
+
 static bool
 native_filter_read_vec2(const struct native_context *ctx, const struct pipe_draw_start_count_bias *draw,
                         unsigned location, float vec[2][4])
@@ -8941,9 +9105,35 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    double phase[2] = {0};
    const struct pvr_native_filter_draw_key filter =
       native_filter_key(ctx, draw, topology, draw_info, indexed, samples, phase);
+   struct pvr_native_filter_draw_key shader_filter = filter;
+   if (!filter.varying && ctx->fragment_state && ctx->fs == ctx->fragment_state->original &&
+       ctx->fragment_state->point_unit && ctx->fragment_state->point_unit <= PVR_NATIVE_SAMPLERS &&
+       !ctx->gs && !ctx->tcs && !ctx->tes && samples == 1 &&
+       pvr_get_packed_bvnc(&screen->info) == PVR_BVNC_PACK(36, 56, 104, 183)) {
+      unsigned slot = ctx->fragment_state->point_unit - 1;
+      const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[slot];
+      const struct pipe_sampler_state *s = ctx->fragment_samplers.samplers[slot];
+      if (view && s && view->target == PIPE_TEXTURE_2D && view->texture->target == PIPE_TEXTURE_2D &&
+          !view->is_tex2d_from_buf && !view->u.tex.first_level && !view->u.tex.last_level &&
+          view->texture->nr_samples <= 1 &&
+          (view->format == PIPE_FORMAT_R8G8B8A8_UNORM || view->format == PIPE_FORMAT_R8G8B8X8_UNORM ||
+           view->format == PIPE_FORMAT_B8G8R8A8_UNORM || view->format == PIPE_FORMAT_B8G8R8X8_UNORM) &&
+          MAX2(view->texture->width0, view->texture->height0) <= 2048 &&
+          s->min_img_filter == PIPE_TEX_FILTER_NEAREST && s->mag_img_filter == PIPE_TEX_FILTER_NEAREST &&
+          s->min_mip_filter == PIPE_TEX_MIPFILTER_NONE && !s->compare_mode && !s->unnormalized_coords &&
+          s->max_anisotropy <= 1 && s->reduction_mode == PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE &&
+          (s->wrap_s == PIPE_TEX_WRAP_REPEAT || s->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_EDGE) &&
+          (s->wrap_t == PIPE_TEX_WRAP_REPEAT || s->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_EDGE)) {
+         const unsigned extent[] = {view->texture->width0, view->texture->height0};
+         if (native_point_centers(ctx, draw, topology, draw_info, indexed, extent)) {
+            shader_filter.point_unit = slot + 1;
+            memcpy(shader_filter.extent, extent, sizeof(extent));
+         }
+      }
+   }
    struct native_shader_pair *pair = native_select_shader_pair(screen, ctx, halfz, raster_topology,
                                                               depth_clamp, &color_layout,
-                                                              vertex, fragment, filter);
+                                                              vertex, fragment, shader_filter);
    if (pair && pair->dynamic_filter) {
       const struct pvr_native_dynamic_filter *dynamic = pair->dynamic_filter;
       struct pvr_native_filter_tap taps[PVR_NATIVE_DYNAMIC_FILTER_TAPS];
