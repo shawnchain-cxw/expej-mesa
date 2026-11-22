@@ -394,6 +394,15 @@ struct native_screen {
    struct native_index_range index_ranges[256];
    uint64_t resource_revision;
    struct native_channel_cache channel_cache;
+   struct native_box_cache {
+      struct pvr_native_bo bo;
+      struct native_box_key {
+         uint64_t revision;
+         struct pvr_point_box box;
+         uint8_t wrap[2], swizzle[4];
+      } key, observed;
+      unsigned uses;
+   } box_cache;
    struct native_filter_cache {
       struct pvr_native_bo bo;
       uint64_t revision, address, observed;
@@ -508,6 +517,8 @@ struct native_shader_pair {
    uint32_t vs_hash, fs_hash;
    uint32_t vs_cached_usc, fs_cached_usc;
    bool has_loops;
+   struct pvr_point_box box;
+   bool samples_box_sums;
    const struct pvr_native_dynamic_filter *dynamic_filter;
    struct pvr_native_shader_resources resources;
 };
@@ -6160,6 +6171,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
           variant->fixed_point_size == fixed_point_size &&
           variant->filter.varying == filter.varying &&
           variant->filter.point_unit == filter.point_unit &&
+          variant->filter.box_sums == filter.box_sums &&
           variant->filter.extent[0] == filter.extent[0] &&
           variant->filter.extent[1] == filter.extent[1]))
          break;
@@ -6358,15 +6370,17 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
       nir_opt_copy_prop(packed);
       nir_opt_cse(packed);
       nir_opt_dce(packed);
-      if (pvr_point_filter(packed, filter.extent) &&
+      if (pvr_point_filter(packed, filter.extent, filter.box_sums, &variant->compiled.box) &&
           (!pvr_native_compile_graphics(screen->compiler, ctx->vs, ctx->gs, packed, geometry_query,
                                        ordered_xfb, layered, depth_clamp, ve->formats, vd, fd, ctx->blend,
-                                       color, texture_alpha, normalized_samples, lod_crossover,
+                                       color, filter.box_sums ? -1 : texture_alpha,
+                                       !filter.box_sums && normalized_samples, lod_crossover,
                                        single_level_filter, &shadow, halfz, points, flip_point_coord,
                                        fixed_point_size, stipple, NULL, true, NULL, &variant->compiled.vs,
                                        &variant->compiled.gs, &variant->compiled.fs, &variant->compiled.resources) ||
            !native_shader_layout(&variant->compiled, ve, inline_vd, inline_fd)))
          native_free_shader_pair(&variant->compiled);
+      variant->compiled.samples_box_sums = variant->compiled.vs && filter.box_sums;
       ralloc_free(packed);
    }
    if (!variant->compiled.vs &&
@@ -6379,7 +6393,7 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
       native_free_shader_pair(&variant->compiled);
       return NULL;
    }
-   if (ctx->gs || depth_clamp || (!inline_vd && !inline_fd))
+   if (variant->compiled.samples_box_sums || ctx->gs || depth_clamp || (!inline_vd && !inline_fd))
       return &variant->compiled;
 
    /* Large fragment programs can hide constant arithmetic and branches
@@ -8934,6 +8948,136 @@ native_filtered_texture_locked(struct native_screen *screen, struct native_resou
    info->fbc = PVR_NATIVE_FBC_8X8;
 }
 
+/* Integer box sums are separable. Keep one row of vertical sums and slide
+ * the horizontal window over it. This also handles kernels wider than a
+ * dimension and arbitrary signed origins without reading outside the image. */
+static unsigned box_index(int i, int size, unsigned wrap)
+{
+   if ((unsigned)i < (unsigned)size)
+      return i;
+   if (wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE)
+      return CLAMP(i, 0, size - 1);
+   return ((i % size) + size) % size;
+}
+
+static bool native_fill_box_sums(const struct native_resource *src, const struct native_box_key *key,
+                                 uint16_t *destination, unsigned pitch)
+{
+   const struct pvr_point_box *box = &key->box;
+   const unsigned width = src->base.width0, height = src->base.height0;
+   const uint8_t *pixels = src->bo.map;
+   uint16_t (*columns)[4] = calloc(width, sizeof(*columns));
+   if (!columns)
+      return false;
+   for (unsigned j = 0; j < box->height; ++j) {
+      unsigned row = box_index(box->top + (int)j, height, key->wrap[1]);
+      const uint8_t *add = pixels + row * src->stride;
+      for (unsigned x = 0; x < width; ++x)
+         for (unsigned c = 0; c < 4; ++c)
+            columns[x][c] += add[4 * x + c];
+   }
+   for (unsigned y = 0; y < height; ++y) {
+      unsigned sum[6] = {0, 0, 0, 0, 0, 255 * box->width * box->height};
+      for (unsigned j = 0; j < box->width; ++j) {
+         unsigned x = box_index(box->left + (int)j, width, key->wrap[0]);
+         for (unsigned c = 0; c < 4; ++c)
+            sum[c] += columns[x][c];
+      }
+      for (unsigned x = 0; x < width; ++x) {
+         unsigned left = box_index((int)x + box->left, width, key->wrap[0]);
+         unsigned right = box_index((int)(x + box->width) + box->left, width, key->wrap[0]);
+         for (unsigned c = 0; c < 4; ++c)
+            destination[4 * x + c] = sum[key->swizzle[c]];
+         for (unsigned c = 0; c < 4; ++c)
+            sum[c] = sum[c] - columns[left][c] + columns[right][c];
+      }
+      destination += pitch / sizeof(*destination);
+      unsigned top = box_index((int)y + box->top, height, key->wrap[1]);
+      unsigned bottom = box_index((int)(y + box->height) + box->top, height, key->wrap[1]);
+      const uint8_t *drop = pixels + top * src->stride, *add = pixels + bottom * src->stride;
+      for (unsigned x = 0; x < width; ++x)
+         for (unsigned c = 0; c < 4; ++c)
+            columns[x][c] += (int)add[4 * x + c] - drop[4 * x + c];
+   }
+   free(columns);
+   return true;
+}
+
+static bool native_same_box_key(const struct native_box_key *a, const struct native_box_key *b)
+{
+   return a->revision == b->revision && !memcmp(&a->box, &b->box, sizeof(a->box)) &&
+          !memcmp(a->wrap, b->wrap, sizeof(a->wrap)) &&
+          !memcmp(a->swizzle, b->swizzle, sizeof(a->swizzle));
+}
+
+static bool native_box_texture_locked(struct native_screen *screen, const struct native_context *ctx,
+                                      unsigned slot, const struct pvr_point_box *box, uint32_t *texture)
+{
+   const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[slot];
+   const struct pipe_sampler_state *sampler = ctx->fragment_samplers.samplers[slot];
+   const struct native_resource *src = (const struct native_resource *)view->texture;
+   if (!native_owns_resource(&screen->base, &src->base) || src->twiddled || src->compression_header ||
+       !src->revision || src->pending_clear || src->texture_maps || src->write_maps || !src->bo.map ||
+       ctx->vs->info.writes_memory || view->format != src->base.format || src->base.last_level ||
+       src->base.depth0 != 1 || src->base.array_size != 1 || src->base.nr_storage_samples > 1 ||
+       (src->base.bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)) ||
+       (src->base.flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) ||
+       (screen->snapshot.active && screen->snapshot.owner == src) || ctx->depth == &src->base)
+      return false;
+#ifdef HAVE_POWERVR
+   if (src->shared || src->scanout)
+      return false;
+#endif
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->color); ++i)
+      if (ctx->color[i] == &src->base || (screen->render.batch.count && screen->render.batch.colors[i] == src))
+         return false;
+   unsigned width = src->base.width0, height = src->base.height0;
+   unsigned pitch = align(width * 8, 64);
+   size_t bytes = (size_t)pitch * height;
+   if (bytes > 8 * 1024 * 1024 || src->stride < width * 4 ||
+       (size_t)src->stride * height > src->bo.size)
+      return false;
+   const struct native_box_key key = {
+      .revision = src->revision, .box = *box, .wrap = {sampler->wrap_s, sampler->wrap_t},
+      .swizzle = {native_sampler_swizzle(view->format, view->swizzle_r),
+                  native_sampler_swizzle(view->format, view->swizzle_g),
+                  native_sampler_swizzle(view->format, view->swizzle_b),
+                  native_sampler_swizzle(view->format, view->swizzle_a)},
+   };
+   struct native_box_cache *cache = &screen->box_cache;
+   if (!native_same_box_key(&cache->key, &key)) {
+      if (!native_same_box_key(&cache->observed, &key)) {
+         cache->observed = key;
+         cache->uses = 0;
+      }
+      if (cache->uses < 3) {
+         ++cache->uses;
+         return false;
+      }
+      if (screen->render.batch.count || !native_finish_draws_locked(screen))
+         return false;
+      cache->key.revision = 0;
+      if (cache->bo.size < bytes) {
+         struct pvr_native_bo next = {0};
+         if (native_create_resource_bo_locked(screen, &next, align(bytes, page_size),
+                                              DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
+            return false;
+         if (!native_compute_free_buffer(screen, &cache->bo))
+            screen->lost = true;
+         cache->bo = next;
+      }
+      if (!cache->bo.map || !native_fill_box_sums(src, &key, cache->bo.map, pitch))
+         return false;
+      cache->key = key;
+   }
+   const struct pvr_native_texture_info info = {
+      .address = cache->bo.address, .width = width, .height = height, .pitch = pitch,
+      .levels = 1, .samples = 1, .format = PIPE_FORMAT_R16G16B16A16_UINT,
+      .swizzle = {0, 1, 2, 3}, .wrap_s = native_wrap(sampler->wrap_s), .wrap_t = native_wrap(sampler->wrap_t),
+   };
+   return pvr_native_encode_texture(texture, &info);
+}
+
 static bool channel_wrap(unsigned wrap)
 {
    return wrap == PIPE_TEX_WRAP_REPEAT || wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
@@ -9324,6 +9468,23 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    struct native_shader_pair *pair = native_select_shader_pair(screen, ctx, halfz, raster_topology,
                                                               depth_clamp, &color_layout,
                                                               vertex, fragment, shader_filter);
+   uint32_t summed_texture[PVR_NATIVE_TEXTURE_STATE_DWORDS];
+   bool use_box = false;
+   if (pair && shader_filter.point_unit && pair->box.width &&
+       native_box_texture_locked(screen, ctx, shader_filter.point_unit - 1, &pair->box, summed_texture)) {
+      struct pvr_native_filter_draw_key summed = shader_filter;
+      summed.box_sums = true;
+      struct native_shader_pair *alternate = native_select_shader_pair(screen, ctx, halfz, raster_topology,
+                                                                       depth_clamp, &color_layout,
+                                                                       vertex, fragment, summed);
+      if (alternate && alternate->samples_box_sums) {
+         pair = alternate;
+         use_box = true;
+      } else {
+         pair = native_select_shader_pair(screen, ctx, halfz, raster_topology, depth_clamp,
+                                          &color_layout, vertex, fragment, shader_filter);
+      }
+   }
    if (pair && pair->dynamic_filter) {
       const struct pvr_native_dynamic_filter *dynamic = pair->dynamic_filter;
       struct pvr_native_filter_tap taps[PVR_NATIVE_DYNAMIC_FILTER_TAPS];
@@ -9346,7 +9507,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       *compile_failed = true;
       return native_draw_failure("shader compilation or layout");
    }
-   if (!indexed && !robust_vertex_fetch && !batch->count && stream_count && !needs_vertex_id &&
+   if (!use_box && !indexed && !robust_vertex_fetch && !batch->count && stream_count && !needs_vertex_id &&
        !ctx->gs && !ctx->tcs && !ctx->tes && !ve->has_instance_attributes && !ctx->xfb_count &&
        !ctx->vs->info.writes_memory && !depth_clamp && !ctx->variants[0]->stippled &&
        !ctx->variants[0]->layered && topology == PVR_NATIVE_TRI_LIST && raster_topology == topology) {
@@ -9440,7 +9601,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
                                     resources->fragment_image_end ||
                                     ctx->fragment_uniforms.dwords > PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS;
    u_foreach_bit(slot, resources->textures.fragment) {
-      if (!native_texture_state(screen, ctx, &ctx->fragment_samplers, slot, textures[slot],
+      if (use_box && shader_filter.point_unit == slot + 1)
+         memcpy(textures[slot], summed_texture, sizeof(summed_texture));
+      else if (!native_texture_state(screen, ctx, &ctx->fragment_samplers, slot, textures[slot],
                                 shader_filter.point_unit == slot + 1))
          return native_draw_failure("texture view or sampler state");
       const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[slot];
@@ -12824,6 +12987,7 @@ static void native_screen_destroy(struct pipe_screen *base)
    struct native_screen *screen = (struct native_screen *)base;
    native_finish_draws_locked(screen);
    native_compute_fini(screen);
+   native_compute_free_buffer(screen, &screen->box_cache.bo);
    native_compute_free_buffer(screen, &screen->filter_cache.bo);
    if (screen->channel_cache.image) {
       native_compute_free_buffer(screen, &screen->channel_cache.image->bo);

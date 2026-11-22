@@ -10,6 +10,11 @@
  * weighted sum. The fallback retains the original nearest lookups. */
 enum { PVR_POINT_MAX_READS = 32 };
 
+struct pvr_point_box {
+   int left, top;
+   unsigned width, height;
+};
+
 struct pvr_point_read {
    nir_tex_instr *tex;
    int x, y;
@@ -117,7 +122,7 @@ pvr_point_sampler(const nir_shader *fs)
 }
 
 static inline bool
-pvr_point_filter(nir_shader *fs, const unsigned extent[2])
+pvr_point_filter(nir_shader *fs, const unsigned extent[2], bool cached, struct pvr_point_box *box)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(fs);
    nir_block *block = nir_start_block(impl);
@@ -189,9 +194,22 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2])
       if (weights[i] != weights[0])
          return false;
 
+   int left = reads[0].x, right = left, top = reads[0].y, bottom = top;
+   for (unsigned i = 1; i < count; ++i) {
+      left = MIN2(left, reads[i].x);
+      right = MAX2(right, reads[i].x);
+      top = MIN2(top, reads[i].y);
+      bottom = MAX2(bottom, reads[i].y);
+   }
+   /* Duplicate offsets were rejected above, so area proves full coverage. */
+   if ((right - left + 1) * (bottom - top + 1) == (int)count)
+      *box = (struct pvr_point_box){left, top, right - left + 1, bottom - top + 1};
+   if (cached && !box->width)
+      return false;
+
    struct pvr_point_group groups[PVR_POINT_MAX_READS];
    unsigned group_count = 0, saved = 0;
-   for (;;) {
+   while (!cached) {
       unsigned best = 0;
       int best_x = 0, best_y = 0;
       bool best_pair_x = false, best_pair_y = false;
@@ -227,7 +245,7 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2])
       saved += util_bitcount(best) - 1;
       group_count++;
    }
-   if (saved < 3)
+   if (!cached && saved < 3)
       return false;
 
    /* The draw proof places UV on the texel-center lattice. A small
@@ -238,36 +256,45 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2])
 
    nir_intrinsic_instr *output = (nir_intrinsic_instr *)store;
    b.cursor = nir_before_instr(&output->instr);
-   const float bias = 12582912.0f;
-   nir_def *acc[2] = {nir_imm_float(&b, bias), nir_imm_float(&b, -bias)};
-   unsigned emitted = 0;
-   b.fp_math_ctrl = nir_fp_no_fast_math;
-   for (unsigned i = 0; i < count; i++) {
-      nir_def *result = &reads[i].tex->def;
-      unsigned texels = 1;
-      if (reads[i].group != UINT_MAX) {
-         const struct pvr_point_group *group = &groups[reads[i].group];
-         if (i != (unsigned)(ffs(group->members) - 1))
-            continue;
-         float dx = group->x + 0.5f * group->pair_x, dy = group->y + 0.5f * group->pair_y;
-         const float phase = 1.0f / 512.0f;
-         nir_def *coord = nir_fadd(&b, nir_imm_vec2(&b, (dx + phase) / extent[0],
-                                                     (dy + phase) / extent[1]), uv);
-         nir_tex_instr *tex = nir_instr_as_tex(nir_instr_clone(fs, &reads[i].tex->instr));
-         tex->backend_flags |= PCO_TEX_USE_LINEAR_SAMPLER;
-         tex->src[0].src = nir_src_for_ssa(coord);
-         nir_builder_instr_insert(&b, &tex->instr);
-         result = &tex->def;
-         texels = util_bitcount(group->members);
+   nir_def *sum;
+   if (cached) {
+      nir_tex_instr *tex = nir_instr_as_tex(nir_instr_clone(fs, &reads[0].tex->instr));
+      tex->dest_type = nir_type_uint32;
+      tex->src[0].src = nir_src_for_ssa(uv);
+      nir_builder_instr_insert(&b, &tex->instr);
+      sum = nir_u2f32(&b, &tex->def);
+   } else {
+      const float bias = 12582912.0f;
+      nir_def *acc[2] = {nir_imm_float(&b, bias), nir_imm_float(&b, -bias)};
+      unsigned emitted = 0;
+      b.fp_math_ctrl = nir_fp_no_fast_math;
+      for (unsigned i = 0; i < count; i++) {
+         nir_def *result = &reads[i].tex->def;
+         unsigned texels = 1;
+         if (reads[i].group != UINT_MAX) {
+            const struct pvr_point_group *group = &groups[reads[i].group];
+            if (i != (unsigned)(ffs(group->members) - 1))
+               continue;
+            float dx = group->x + 0.5f * group->pair_x, dy = group->y + 0.5f * group->pair_y;
+            const float phase = 1.0f / 512.0f;
+            nir_def *coord = nir_fadd(&b, nir_imm_vec2(&b, (dx + phase) / extent[0],
+                                                        (dy + phase) / extent[1]), uv);
+            nir_tex_instr *tex = nir_instr_as_tex(nir_instr_clone(fs, &reads[i].tex->instr));
+            tex->backend_flags |= PCO_TEX_USE_LINEAR_SAMPLER;
+            tex->src[0].src = nir_src_for_ssa(coord);
+            nir_builder_instr_insert(&b, &tex->instr);
+            result = &tex->def;
+            texels = util_bitcount(group->members);
+         }
+         /* FP32 spacing remains one throughout both accumulator ranges.
+          * Fusing each product with the previous integer rounds just once,
+          * recovering the UNORM8 texel sum while accumulating it. The
+          * opposite offsets cancel exactly after the two independent chains. */
+         unsigned chain = emitted++ & 1;
+         acc[chain] = nir_ffma(&b, nir_imm_float(&b, 255.0f * texels), result, acc[chain]);
       }
-      /* FP32 spacing remains one throughout both accumulator ranges.
-       * Fusing each product with the previous integer rounds just once,
-       * recovering the UNORM8 texel sum while accumulating it. The
-       * opposite offsets cancel exactly after the two independent chains. */
-      unsigned chain = emitted++ & 1;
-      acc[chain] = nir_ffma(&b, nir_imm_float(&b, 255.0f * texels), result, acc[chain]);
+      sum = nir_fadd(&b, acc[0], acc[1]);
    }
-   nir_def *sum = nir_fadd(&b, acc[0], acc[1]);
    sum = nir_fmul(&b, nir_imm_float(&b, weights[0] / 255.0f), sum);
    nir_def *outputs[4];
    for (unsigned c = 0; c < 4; c++)
