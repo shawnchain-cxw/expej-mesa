@@ -466,6 +466,8 @@ pco_precomp_data pco_get_precomp_data(pco_shader *shader)
 struct pvr_stats pco_get_pvr_stats(pco_shader *shader)
 {
    assert(shader->is_grouped);
+   if (shader->binary_stats.rogue.code_size)
+      return shader->binary_stats;
 
    unsigned shader_size = pco_shader_binary_size(shader);
    assert(shader_size > 0);
@@ -517,6 +519,20 @@ struct pvr_stats pco_get_pvr_stats(pco_shader *shader)
          .control_inst_group_count = control_count,
       },
    };
+}
+
+/* Keep the compiled binary and layout for draw-time queries. Once a driver
+ * has selected its final variant the allocation trees for its functions,
+ * instructions, and separate uniform program are no longer needed. */
+void pco_discard_encoded_ir(pco_shader *shader)
+{
+   shader->binary_stats = pco_get_pvr_stats(shader);
+   list_for_each_entry_safe (pco_func, func, &shader->funcs, link) {
+      list_del(&func->link);
+      ralloc_free(func);
+   }
+   ralloc_free(shader->uniform_preamble);
+   shader->uniform_preamble = NULL;
 }
 
 /* Fragment task temps are allocated in groups of four. Trading extra

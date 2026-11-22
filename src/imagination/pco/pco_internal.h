@@ -27,6 +27,7 @@
 #include "pco.h"
 #include "pco_common.h"
 #include "pco_data.h"
+#include "util/shader_stats.h"
 #include "pco_ops.h"
 #include "spirv/nir_spirv.h"
 #include "util/compiler.h"
@@ -401,6 +402,7 @@ typedef struct _pco_shader {
 
    pco_data data; /** Shader data. */
    struct util_dynarray binary; /** Shader binary. */
+   struct pvr_stats binary_stats; /** Preserved when the encoded IR is discarded. */
    pco_shader *uniform_preamble; /** Optional draw-uniform USC program. */
 } pco_shader;
 

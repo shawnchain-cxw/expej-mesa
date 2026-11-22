@@ -3054,10 +3054,13 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
          ralloc_steal(*vs, v.vs.xfb_info);
       ralloc_steal(*vs, vert);
       ralloc_steal(*fs, frag);
+      pco_discard_encoded_ir(*vs);
+      pco_discard_encoded_ir(*fs);
       if (geom) {
          if (g.vs.xfb_info)
             ralloc_steal(*gs, g.vs.xfb_info);
          ralloc_steal(*gs, geom);
+         pco_discard_encoded_ir(*gs);
          ralloc_steal(mem_ctx, *gs);
       }
       ralloc_steal(mem_ctx, *vs);
