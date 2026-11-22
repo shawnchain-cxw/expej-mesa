@@ -330,6 +330,28 @@ struct native_color_snapshot_key {
    uint8_t vs[384], fs[384];
 };
 
+enum { native_constant_source_block = 4 };
+
+struct native_constant_tile {
+   uint32_t rgba, uniform;
+};
+
+struct native_constant_run {
+   uint32_t rgba;
+   unsigned right;
+};
+
+struct native_snapshot_classifier {
+   pco_shader *shader;
+   struct pvr_native_compute_resources resources;
+   struct pvr_native_bo map;
+   struct native_constant_run *runs;
+   unsigned width, height;
+   uint64_t generation;
+   bool valid;
+};
+
+
 struct native_color_snapshot {
    struct native_resource *owner;
    struct pvr_native_bo bo;
@@ -339,6 +361,8 @@ struct native_color_snapshot {
    struct pipe_scissor_state dirty;
    struct native_damage_regions regions;
    uint64_t storage_revision, generation;
+   struct native_snapshot_classifier classifier;
+   struct native_constant_filter_pass *constant_pass;
    struct native_snapshot_coverage *coverage;
    bool active, valid;
 };
@@ -9420,6 +9444,132 @@ native_channel_image_locked(struct native_screen *screen, struct native_context 
 static void native_render_filter_locked(struct native_screen *screen, struct native_context *ctx,
                                         unsigned slot, const struct native_box_key *key);
 
+static bool native_draw_locked(struct native_screen *screen, struct native_context *ctx,
+                               const uint64_t *scratch,
+                               const struct pipe_draw_start_count_bias *draw,
+                               enum pvr_native_topology topology,
+                               const struct native_indexed_draw *indexed, const struct pipe_draw_info *draw_info,
+                               unsigned gs_primitive_base, unsigned gs_invocation, unsigned gs_first_vertex,
+                               unsigned draw_instance);
+
+#include "pvr_native_constant_filter.h"
+
+static bool
+native_cover_constant_filter(struct native_screen *screen, struct native_context *ctx,
+                             const struct pipe_draw_start_count_bias *draw,
+                             struct pvr_native_filter_draw_key filter, const uint32_t *fragment, unsigned words,
+                             const unsigned min[2], const unsigned max[2],
+                             unsigned width, unsigned height, const struct native_resource *target)
+{
+   struct native_color_snapshot *snapshot = &screen->snapshot;
+   const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[0];
+   const struct pipe_rasterizer_state *rast = ctx->rasterizer;
+   const struct pipe_blend_state *blend = ctx->blend;
+   if (!view || !rast || !words || words % 2 || !snapshot->valid || !snapshot->owner ||
+       target == snapshot->owner ||
+       view->texture != &snapshot->owner->base || view->format != view->texture->format ||
+       view->u.tex.first_level || view->u.tex.first_layer || view->u.tex.last_layer ||
+       view->swizzle_r != PIPE_SWIZZLE_X || view->swizzle_g != PIPE_SWIZZLE_Y ||
+       view->swizzle_b != PIPE_SWIZZLE_Z ||
+       (!snapshot->active && (snapshot->regions.full ||
+                              snapshot->storage_revision != snapshot->owner->revision)) ||
+       rast->poly_smooth || rast->poly_stipple_enable ||
+       rast->clip_plane_enable || rast->conservative_raster_mode ||
+       rast->fill_front != PIPE_POLYGON_MODE_FILL || rast->fill_back != PIPE_POLYGON_MODE_FILL ||
+       ctx->vs->info.writes_memory || ctx->vs->info.vs.window_space_position ||
+       ctx->vs->info.clip_distance_array_size || ctx->vs->info.cull_distance_array_size ||
+       ctx->fs->info.writes_memory || ctx->fs->info.fs.uses_discard ||
+       util_bitcount64(ctx->fs->info.outputs_written) != 1 ||
+       (ctx->dsa && ctx->dsa->alpha_enabled) ||
+       (ctx->queries_enabled && (ctx->query || ctx->primitives_generated || ctx->primitives_emitted)) ||
+       (blend && (blend->logicop_enable || blend->advanced_blend_func || blend->alpha_to_coverage ||
+                  blend->rt[0].blend_enable || blend->rt[0].colormask != PIPE_MASK_RGBA)))
+      return true;
+
+   const nir_intrinsic_instr *output = pvr_native_filter_output(ctx->fs, FRAG_RESULT_DATA0);
+   if (!output)
+      output = pvr_native_filter_output(ctx->fs, FRAG_RESULT_COLOR);
+   if (!output || output->src[1].ssa->num_components != 4)
+      return true;
+   nir_def *color = output->src[1].ssa;
+   for (unsigned c = 0; c < 3; c++) {
+      if (nir_scalar_is_const(nir_scalar_resolved(color, c)))
+         return true;
+   }
+   nir_scalar alpha = nir_scalar_resolved(color, 3);
+   if (!nir_scalar_is_const(alpha) || nir_scalar_as_float(alpha) != 1.0f)
+      return true;
+
+   /* Only take the fast path when all weights are nonnegative, all taps
+    * fit in the classified halo, and constant RGBA8 survives rounding. */
+   double weight = 0;
+   unsigned halo = 2;
+   for (unsigned i = 0; i < words; i += 2) {
+      double offset = uif(fragment[i]) * filter.extent[0];
+      float tap = uif(fragment[i + 1]);
+      if (!(fabs(offset) <= MAX2(filter.extent[0], filter.extent[1]) && tap >= 0))
+         return true;
+      halo = MAX2(halo, (unsigned)ceil(fabs(offset)) + 2);
+      weight += tap;
+   }
+   if (fabs(weight - 1.0) > 1.0 / 1024)
+      return true;
+
+   double origin[2];
+   int direction[2];
+   struct pipe_scissor_state box;
+   if (!native_constant_filter_geometry(ctx, draw, filter, min, max, origin, direction, &box))
+      return true;
+
+   native_classify_snapshot_locked(screen, snapshot);
+   if (screen->lost)
+      return false;
+   if (!snapshot->classifier.valid || screen->render.batch.count != 1)
+      return true;
+
+   struct native_constant_filter_rect rects[native_constant_max_rects];
+   unsigned count = native_constant_filter_rects(snapshot, &box, origin, direction, halo, rects);
+   if (!count)
+      return true;
+
+   struct native_constant_filter_pass *pass = snapshot->constant_pass;
+   if (!pass)
+      snapshot->constant_pass = pass = native_constant_filter_pass_create(screen);
+   if (!pass)
+      return true;
+
+   struct native_render *render = &screen->render;
+   unsigned slot = render->next_slot;
+   if (!native_wait_render_slot(screen, &render->slots[slot]))
+      return false;
+   struct native_context *fill = &pass->ctx;
+   fill->color[0] = ctx->color[0];
+   fill->color_slice[0] = ctx->color_slice[0];
+   fill->framebuffer_width = width;
+   fill->framebuffer_height = height;
+   fill->priority = ctx->priority;
+   fill->blend = blend;
+   fill->viewport = (struct pipe_viewport_state){
+      .scale = {width * 0.5f, height * 0.5f, 1},
+      .translate = {width * 0.5f, height * 0.5f, 0},
+   };
+   fill->vertex_offset[0] = slot * native_constant_vertex_stride;
+   struct native_constant_filter_vertex *vertices =
+      (void *)((uint8_t *)pass->vertex.bo.map + fill->vertex_offset[0]);
+   const struct pipe_draw_start_count_bias mesh = {
+      .count = native_constant_filter_vertices(vertices, rects, count, width, height),
+   };
+
+   /* The ISP removes hidden opaque fragments within one user pass. The
+    * original geometry still supplies all interpolation along boundaries. */
+   render->batch.ctx = fill;
+   bool drawn = native_draw_locked(screen, fill, NULL, &mesh, PVR_NATIVE_TRI_LIST,
+                                   NULL, NULL, 0, 0, 0, 0);
+   if (render->batch.ctx == fill)
+      render->batch.ctx = ctx;
+   return drawn;
+}
+
 static bool native_emit_draw_locked(struct native_screen *screen, struct native_context *ctx,
                                const uint64_t *scratch,
                                const struct pipe_draw_start_count_bias *draw,
@@ -10835,6 +10985,20 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       native_render_filter_locked(screen, ctx, shader_filter.point_unit - 1, &prepare);
    uint64_t map_hint = screen->next_vertex_map;
    screen->next_vertex_map = screen->submitted_vertex_map = 0;
+   if (batch->count == 1 && pair->dynamic_filter && pair->dynamic_filter->axis == 0 &&
+       !indexed && draw->count == 4 && topology == PVR_NATIVE_TRI_STRIP && instances == 1 &&
+       !start_instance && !draw_instance && !ctx->gs && !ctx->tcs && !ctx->tes &&
+       filter.extent[0] && filter.extent[1] && !pair->has_loops && !reads_color &&
+       !pre_raster_work && !zs_test && !discard && !scratch && !ctx->depth &&
+       !ctx->framebuffer_layer && ctx->framebuffer_layers <= 1 && !info.visibility &&
+       color_count == 1 && !primary && samples == 1 && !ctx->color_slice[0].level &&
+       !ctx->color_slice[0].layer && surface->width == width && surface->height == height &&
+       !batch->external_shader_writes && !color->damage.maxx &&
+       !(color->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
+       (surface->format == PIPE_FORMAT_R8G8B8A8_UNORM || surface->format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
+       !native_cover_constant_filter(screen, ctx, draw, filter, fragment, fragment_dwords,
+                                     min, max, width, height, color))
+      return false;
    if (map_hint && batch->count == 1 && !capture_snapshot && !snapshot_copy && !prepare.program) {
       for (unsigned i = 0; i < input_stream_count; ++i) {
          if (owners[i] && owners[i]->bo.address == map_hint) {
@@ -13374,6 +13538,18 @@ static void native_screen_destroy(struct pipe_screen *base)
    native_compute_free_buffer(screen, &screen->geometry_scratch.bo);
    native_compute_free_buffer(screen, &screen->fragment_scratch.bo);
    native_render_fini(screen);
+   struct native_snapshot_classifier *classifier = &screen->snapshot.classifier;
+   native_compute_free_buffer(screen, &classifier->map);
+   ralloc_free(classifier->shader);
+   free(classifier->runs);
+   struct native_constant_filter_pass *pass = screen->snapshot.constant_pass;
+   if (pass) {
+      native_discard_shader_variants(&pass->ctx, NULL);
+      ralloc_free((void *)pass->ctx.vs);
+      ralloc_free((void *)pass->ctx.fs);
+      pvr_native_bo_destroy(screen->fd, screen->vm, &pass->vertex.bo);
+      free(pass);
+   }
    struct native_snapshot_coverage *coverage = screen->snapshot.coverage;
    if (coverage) {
       native_discard_shader_variants(&coverage->ctx, NULL);
