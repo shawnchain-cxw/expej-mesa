@@ -178,6 +178,8 @@ struct wsi_image {
     * on the CPU side via acquire_next_image.
     */
    bool acquired;
+   /* Acquire already observed completion of this image's last present. */
+   bool present_fence_complete;
    uint64_t present_serial;
 
    struct wsi_image_explicit_sync_timeline explicit_sync[WSI_ES_COUNT];

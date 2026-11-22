@@ -2161,11 +2161,15 @@ wsi_common_queue_present(const struct wsi_device *wsi,
             continue;
       } else {
          MESA_TRACE_SCOPE("throttle");
-         results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
-                                         1, &swapchain->fences[image_index],
-                                         true, ~0ull);
-         if (results[i] != VK_SUCCESS)
-            continue;
+         struct wsi_image *image = swapchain->get_wsi_image(swapchain, image_index);
+         if (!image->present_fence_complete) {
+            results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
+                                            1, &swapchain->fences[image_index],
+                                            true, ~0ull);
+            if (results[i] != VK_SUCCESS)
+               continue;
+         }
+         image->present_fence_complete = false;
 
          results[i] = wsi->ResetFences(vk_device_to_handle(dev),
                                        1, &swapchain->fences[image_index]);

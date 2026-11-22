@@ -317,6 +317,7 @@ struct wsi_headless_image {
 
 struct wsi_headless_swapchain {
    struct wsi_swapchain base;
+   uint32_t next_private_image;
    struct wsi_headless_image images[0];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_headless_swapchain, base.base, VkSwapchainKHR,
@@ -367,7 +368,9 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
 
    while (1) {
       /* Try to find a free image. */
-      for (uint32_t i = 0; i < chain->base.image_count; i++) {
+      uint32_t i = private_images ? chain->next_private_image : 0;
+      for (uint32_t n = 0; n < chain->base.image_count;
+           n++, i = i + 1 == chain->base.image_count ? 0 : i + 1) {
          if (!chain->images[i].busy_on_host) {
             if (chain->images[i].busy_on_device) {
                if (private_images) {
@@ -378,6 +381,7 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
                      continue;
                   if (status != VK_SUCCESS)
                      return status;
+                  chain->images[i].base.present_fence_complete = true;
                } else {
                   chain->images[i].busy_on_device = false;
                   continue;
@@ -388,6 +392,10 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
             *image_index = i;
             chain->images[i].busy_on_host = true;
             chain->images[i].busy_on_device = !private_images;
+            /* Prefer the least recently acquired slot before polling an
+             * image that was just returned to the presentation engine. */
+            if (private_images)
+               chain->next_private_image = i + 1 == chain->base.image_count ? 0 : i + 1;
             return VK_SUCCESS;
          }
       }
