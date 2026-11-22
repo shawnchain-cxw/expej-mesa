@@ -10094,7 +10094,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
                         !fs->common.uses.atomics && !fs->common.uses.ia_sampler;
    bool load_color = !batch->count && !depth_only &&
                      (color_count > 1 || !color->pristine_clear || pvr_native_color_uses_half(surface->format));
-   if (load_color && !reads_color && !zs_test && !discard && !pre_raster_work &&
+   bool overwrite_color = load_color && !reads_color && !zs_test && !discard && !pre_raster_work &&
        !fs->fs.uses.discard && !fs->fs.uses.depth_feedback && !fs->common.uses.side_effects &&
        !fs->common.uses.atomics && !fs->common.uses.ia_sampler && !restore_snapshot &&
        !scratch && !indexed && !robust_vertex_fetch && draw_info && draw_info->instance_count == 1 &&
@@ -10102,7 +10102,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        primary == 0 && color_count == 1 && native_blit_rgba8(surface->format) &&
        !color->damage.maxx && width == surface->width && height == surface->height &&
        scissor[0] == width && scissor[1] == height &&
-       native_overwrites_color(ctx, draw, width, height))
+       native_overwrites_color(ctx, draw, width, height);
+   if (overwrite_color)
       load_color = false;
    const struct pvr_native_eot_template *mrt_eot = NULL;
    if (!batch->count && color_count > 1) {
@@ -10527,6 +10528,12 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    if (!native_prepare_draw(batch, (void *)mem, (void *)pds, code + background_usc,
                              code + eot_usc, &commands, &info, index_list, &index_words))
       return native_draw_failure("command encoding");
+   /* Both paths initialize the same tile registers. A full overwrite
+    * makes the initial color unobservable, so retain the ordinary partial
+    * render program for the final kick as well. The KMD can then share
+    * the command while preserving the distinct completion signals. */
+   if (overwrite_color)
+      memcpy(commands.fragment, commands.partial_fragment, sizeof(commands.fragment));
    if (copy_store.maxx) {
       commands.fragment[88] &= ~BITFIELD_BIT(17);
       commands.partial_fragment[88] &= ~BITFIELD_BIT(17);
