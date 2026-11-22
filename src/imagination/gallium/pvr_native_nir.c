@@ -1244,6 +1244,20 @@ static bool setup_io(nir_shader *vs, nir_shader *raster, nir_shader *fs,
    return true;
 }
 
+static void native_finish_graphics_stage(pco_shader *compiled, void *owner)
+{
+   /* Descriptor arrays are allocated under the lowered NIR. Keep only
+    * the metadata that the binary references after the compile scratch
+    * context and all of its cloned shaders are released. */
+   pco_data *data = pco_shader_data(compiled);
+   for (unsigned i = 0; i < ARRAY_SIZE(data->common.desc_sets); i++) {
+      if (data->common.desc_sets[i].bindings)
+         ralloc_steal(compiled, data->common.desc_sets[i].bindings);
+   }
+   pco_discard_encoded_ir(compiled);
+   ralloc_steal(owner, compiled);
+}
+
 static pco_shader *encode_internal_fragment(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    pco_preprocess_nir(ctx, nir);
@@ -3042,19 +3056,13 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       }
       if (v.vs.xfb_info)
          ralloc_steal(*vs, v.vs.xfb_info);
-      ralloc_steal(*vs, vert);
-      ralloc_steal(*fs, frag);
-      pco_discard_encoded_ir(*vs);
-      pco_discard_encoded_ir(*fs);
+      native_finish_graphics_stage(*vs, mem_ctx);
+      native_finish_graphics_stage(*fs, mem_ctx);
       if (geom) {
          if (g.vs.xfb_info)
             ralloc_steal(*gs, g.vs.xfb_info);
-         ralloc_steal(*gs, geom);
-         pco_discard_encoded_ir(*gs);
-         ralloc_steal(mem_ctx, *gs);
+         native_finish_graphics_stage(*gs, mem_ctx);
       }
-      ralloc_steal(mem_ctx, *vs);
-      ralloc_steal(mem_ctx, *fs);
    } else {
       dump_failed_pair(vert, frag, vertex_constant_dwords, "shader layout or code generation");
       *vs = *fs = NULL;

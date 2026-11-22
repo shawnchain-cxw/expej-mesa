@@ -594,6 +594,7 @@ void pco_discard_encoded_ir(pco_shader *shader)
    }
    ralloc_free(shader->uniform_preamble);
    shader->uniform_preamble = NULL;
+   shader->nir = NULL;
 }
 
 /* Fragment task temps are allocated in groups of four. Trading extra
