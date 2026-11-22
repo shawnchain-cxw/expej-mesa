@@ -375,6 +375,7 @@ struct native_screen {
    pco_ctx *compiler;
    struct disk_cache *disk_cache;
    struct native_render render;
+   uint64_t next_vertex_map, submitted_vertex_map;
    struct pvr_native_cdm cdm[NATIVE_PRIORITY_COUNT];
    uint64_t compute_context_va[NATIVE_PRIORITY_COUNT];
    struct pvr_native_bo compute_commands, compute_shader, compute_shared_spill;
@@ -2182,9 +2183,18 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       !res->texture_maps && !res->write_maps &&
       native_replace_resource_storage_locked(screen, res);
    bool ready = !screen->lost;
-   if (ready && !concurrent_buffer_map && !first_texture_upload && !replaced)
+   if (ready && !concurrent_buffer_map && !first_texture_upload && !replaced) {
+      if (vertex_buffer && (usage & PIPE_MAP_WRITE) &&
+          (screen->render.batch.count == 1 ||
+           (!screen->render.batch.count && screen->submitted_vertex_map == res->bo.address))) {
+         /* A synchronous map ended the last single-draw batch, or confirmed
+          * a previously predicted boundary. Let its next reader start early. */
+         screen->next_vertex_map = res->bo.address;
+         screen->submitted_vertex_map = 0;
+      }
       ready = vertex_buffer && (usage & PIPE_MAP_WRITE) ?
          native_wait_vertex_buffers_locked(screen) : native_finish_draws_locked(screen);
+   }
 #ifdef HAVE_POWERVR
    ready = ready && native_wait_shared(res, usage & PIPE_MAP_WRITE ? POLLOUT : POLLIN);
 #endif
@@ -9466,6 +9476,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    unsigned stream_count = ve->count ?
       native_vertex_streams(ctx, &range, instances, start_instance, draw_instance, 0, &robust_vertex_fetch,
                             vertex_streams, owners) : 0;
+   const unsigned input_stream_count = stream_count;
    unsigned tiling_width = width, tiling_height = height;
    if (!discard && ctx->has_viewport && PVR_HAS_QUIRK(&screen->info, 70165) &&
        PVR_HAS_FEATURE(&screen->info, screen_size8K)) {
@@ -10643,7 +10654,18 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    }
    if (prepare.program)
       native_render_filter_locked(screen, ctx, shader_filter.point_unit - 1, &prepare);
-   return !screen->lost && ((!pair->has_loops && !snapshot_copy) || native_submit_draws_locked(screen));
+   uint64_t map_hint = screen->next_vertex_map;
+   screen->next_vertex_map = screen->submitted_vertex_map = 0;
+   if (map_hint && batch->count == 1 && !capture_snapshot && !snapshot_copy && !prepare.program) {
+      for (unsigned i = 0; i < input_stream_count; ++i) {
+         if (owners[i] && owners[i]->bo.address == map_hint) {
+            screen->submitted_vertex_map = map_hint;
+            break;
+         }
+      }
+   }
+   return !screen->lost && ((!pair->has_loops && !snapshot_copy && !screen->submitted_vertex_map) ||
+                            native_submit_draws_locked(screen));
 }
 
 static bool native_draw_locked(struct native_screen *screen, struct native_context *ctx,
