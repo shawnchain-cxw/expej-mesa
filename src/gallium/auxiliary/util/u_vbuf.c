@@ -161,6 +161,8 @@ struct u_vbuf_client_cache {
    unsigned allocated;
    struct u_vbuf_client_slot {
       unsigned observed_size, sample[3], cooldown;
+      unsigned retry_delay, skip;
+      bool pending;
       unsigned offset, size;
       uint8_t *snapshot;
       struct pipe_resource *buffer;
@@ -1167,6 +1169,10 @@ u_vbuf_match_client_array(struct u_vbuf *mgr, unsigned index, const uint8_t *dat
       return false;
 
    struct u_vbuf_client_slot *slot = &cache->slots[index];
+   if (slot->skip) {
+      --slot->skip;
+      return false;
+   }
    unsigned sample[3];
    memcpy(&sample[0], data, 4);
    memcpy(&sample[1], data + size / 2, 4);
@@ -1177,9 +1183,20 @@ u_vbuf_match_client_array(struct u_vbuf *mgr, unsigned index, const uint8_t *dat
       return false;
    }
 
-   if (!slot->buffer || slot->size != size || slot->offset != offset ||
-       memcmp(slot->snapshot, data, size)) {
-      if (slot->cooldown) {
+   bool same_range = slot->buffer && slot->size == size && slot->offset == offset;
+   if (same_range && memcmp(slot->snapshot, data, size)) {
+      /* The quick samples missed an edit. Use the CPU copy as a candidate
+       * until its contents repeat. Previously submitted storage stays intact.
+       * Space out full scans while interior bytes keep changing. */
+      memcpy(slot->snapshot, data, size);
+      slot->pending = true;
+      slot->retry_delay = MIN2(2 * slot->retry_delay + 1, 63);
+      slot->skip = slot->retry_delay;
+      return false;
+   }
+
+   if (!same_range || slot->pending) {
+      if (!same_range && slot->cooldown) {
          --slot->cooldown;
          return false;
       }
@@ -1209,6 +1226,8 @@ u_vbuf_match_client_array(struct u_vbuf *mgr, unsigned index, const uint8_t *dat
       slot->buffer = next;
       slot->size = size;
       slot->offset = offset;
+      slot->pending = false;
+      slot->retry_delay = 0;
       cache->allocated = remaining + size + offset;
    }
    vb->buffer.resource = slot->buffer;
