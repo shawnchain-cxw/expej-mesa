@@ -24,6 +24,7 @@
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/shader_stats.h"
+#include "util/u_thread.h"
 
 #include <assert.h>
 #include <stdbool.h>
@@ -84,7 +85,7 @@ struct pco_compile_job {
    pco_shader *result;
 };
 
-static void pco_run_compile_job(void *arg, void *unused, int thread_index)
+static void pco_run_compile_job(void *arg)
 {
    struct pco_compile_job *job = arg;
    job->result = pco_trans_nir(job->ctx, job->nir, job->data, job->mem_ctx);
@@ -94,20 +95,38 @@ static void pco_run_compile_job(void *arg, void *unused, int thread_index)
    }
 }
 
-/* Keep the compiler's temporary allocation traffic on a persistent worker.
- * The caller waits under the native context's usual lock. */
+struct pco_worker_call {
+   void (*execute)(void *);
+   void *data;
+};
+
+static void pco_worker_execute(void *arg, void *unused, int thread_index)
+{
+   struct pco_worker_call *call = arg;
+   call->execute(call->data);
+}
+
+/* Lowering and code generation share one allocation arena and stay ordered
+ * with the caller. A nested stage already owns the compiler thread. */
+void pco_run_on_compiler(pco_ctx *ctx, void (*execute)(void *), void *data)
+{
+   if (!util_queue_is_initialized(&ctx->compile_queue) ||
+       u_thread_is_self(ctx->compile_queue.threads[0])) {
+      execute(data);
+      return;
+   }
+   struct pco_worker_call call = { execute, data };
+   struct util_queue_fence fence;
+   util_queue_fence_init(&fence);
+   util_queue_add_job(&ctx->compile_queue, &call, &fence, pco_worker_execute, NULL, 0);
+   util_queue_fence_wait(&fence);
+   util_queue_fence_destroy(&fence);
+}
+
 pco_shader *pco_compile_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
 {
    struct pco_compile_job job = { .ctx = ctx, .nir = nir, .data = data, .mem_ctx = mem_ctx };
-   if (util_queue_is_initialized(&ctx->compile_queue)) {
-      struct util_queue_fence fence;
-      util_queue_fence_init(&fence);
-      util_queue_add_job(&ctx->compile_queue, &job, &fence, pco_run_compile_job, NULL, 0);
-      util_queue_fence_wait(&fence);
-      util_queue_fence_destroy(&fence);
-   } else {
-      pco_run_compile_job(&job, NULL, 0);
-   }
+   pco_run_on_compiler(ctx, pco_run_compile_job, &job);
    return job.result;
 }
 

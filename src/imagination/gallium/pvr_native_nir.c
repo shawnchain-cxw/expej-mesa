@@ -2460,7 +2460,7 @@ static bool native_specialize_varying_store(nir_builder *b, nir_intrinsic_instr 
    return true;
 }
 
-bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
+static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                                  const nir_shader *geometry, const nir_shader *fragment,
                                  bool geometry_query, bool ordered_xfb, bool layered, bool depth_clamp,
                              const enum pipe_format attributes[VERT_ATTRIB_MAX],
@@ -3063,6 +3063,76 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    }
    ralloc_free(scratch);
    return ok;
+}
+
+struct native_graphics_compile_job {
+   pco_ctx *ctx;
+   const nir_shader *vertex, *geometry, *fragment;
+   bool geometry_query, ordered_xfb, layered, depth_clamp;
+   const enum pipe_format *attributes;
+   unsigned vertex_constant_dwords, fragment_constant_dwords;
+   const struct pipe_blend_state *blend;
+   const struct pvr_native_color_layout *color;
+   int texture_alpha;
+   bool normalized_samples;
+   struct pvr_native_texture_usage lod_crossover;
+   uint32_t single_level_filter;
+   const struct pvr_native_shadow_state *shadow;
+   bool clip_halfz, points, flip_point_coord;
+   float fixed_point_size;
+   const struct pipe_poly_stipple *stipple;
+   const struct pvr_native_specialization *specialization;
+   bool preload_literals;
+   void *mem_ctx;
+   pco_shader **vs, **gs, **fs;
+   struct pvr_native_shader_resources *resources;
+   bool result;
+};
+
+static void native_graphics_compile_job(void *data)
+{
+   struct native_graphics_compile_job *j = data;
+   j->result = native_compile_graphics(j->ctx, j->vertex, j->geometry, j->fragment,
+      j->geometry_query, j->ordered_xfb, j->layered, j->depth_clamp, j->attributes,
+      j->vertex_constant_dwords, j->fragment_constant_dwords, j->blend, j->color,
+      j->texture_alpha, j->normalized_samples, j->lod_crossover, j->single_level_filter,
+      j->shadow, j->clip_halfz, j->points, j->flip_point_coord, j->fixed_point_size,
+      j->stipple, j->specialization, j->preload_literals, j->mem_ctx, j->vs, j->gs,
+      j->fs, j->resources);
+}
+
+bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
+                                 const nir_shader *geometry, const nir_shader *fragment,
+                                 bool geometry_query, bool ordered_xfb, bool layered, bool depth_clamp,
+                             const enum pipe_format attributes[VERT_ATTRIB_MAX],
+                             unsigned vertex_constant_dwords, unsigned fragment_constant_dwords,
+                             const struct pipe_blend_state *blend,
+                             const struct pvr_native_color_layout *color,
+                             int texture_alpha, bool normalized_samples,
+                             struct pvr_native_texture_usage lod_crossover,
+                             uint32_t single_level_filter,
+                             const struct pvr_native_shadow_state *shadow,
+                             bool clip_halfz, bool points, bool flip_point_coord, float fixed_point_size,
+                             const struct pipe_poly_stipple *stipple,
+                             const struct pvr_native_specialization *specialization,
+                             bool preload_literals,
+                             void *mem_ctx, pco_shader **vs, pco_shader **gs, pco_shader **fs,
+                             struct pvr_native_shader_resources *resources)
+{
+   struct native_graphics_compile_job job = {
+      .ctx = ctx, .vertex = vertex, .geometry = geometry, .fragment = fragment,
+      .geometry_query = geometry_query, .ordered_xfb = ordered_xfb, .layered = layered,
+      .depth_clamp = depth_clamp, .attributes = attributes,
+      .vertex_constant_dwords = vertex_constant_dwords, .fragment_constant_dwords = fragment_constant_dwords,
+      .blend = blend, .color = color, .texture_alpha = texture_alpha,
+      .normalized_samples = normalized_samples, .lod_crossover = lod_crossover,
+      .single_level_filter = single_level_filter, .shadow = shadow, .clip_halfz = clip_halfz,
+      .points = points, .flip_point_coord = flip_point_coord, .fixed_point_size = fixed_point_size,
+      .stipple = stipple, .specialization = specialization, .preload_literals = preload_literals,
+      .mem_ctx = mem_ctx, .vs = vs, .gs = gs, .fs = fs, .resources = resources,
+   };
+   pco_run_on_compiler(ctx, native_graphics_compile_job, &job);
+   return job.result;
 }
 
 bool pvr_native_compile_pair(pco_ctx *ctx, const nir_shader *vertex, const nir_shader *fragment,
