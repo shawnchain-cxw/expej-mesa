@@ -6879,14 +6879,22 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    struct pipe_scissor_state store = batch->color_writeback;
    const struct native_resource *first_color = batch->colors[0];
    struct native_depth_slice *zs = batch->depth_slice;
+   bool depth_only = (batch->streams.fragment[8] & PVR_NATIVE_ZLS_ONLY_RENDER) &&
+                     first_color == (struct native_resource *)batch->ctx->depth_only_color;
    bool track_depth = zs && zs->pending_clear && batch->depth &&
       !zs->shadow_offset && !batch->depth->texture_maps &&
       !(batch->depth->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET |
                                    PIPE_BIND_SHADER_IMAGE)) && batch->mip_draw.maxx &&
-      first_color->base.width0 == batch->depth->base.width0 &&
-      first_color->base.height0 == batch->depth->base.height0 &&
+      (depth_only || (first_color->base.width0 == batch->depth->base.width0 &&
+                      first_color->base.height0 == batch->depth->base.height0)) &&
       (batch->streams.fragment[8] & BITFIELD_BIT(2)) && !batch->external_shader_writes;
-   if (batch->mip_draw.maxx && !batch->external_shader_writes &&
+   struct pipe_scissor_state tiler_clip = {0};
+   bool prior_depth_clear = track_depth && zs->stored_revision &&
+                            zs->stored_revision == batch->depth->revision &&
+                            zs->stored_clear == zs->clear_value;
+   if (depth_only && prior_depth_clear)
+      tiler_clip = native_damage_union(zs->stored_draw, batch->mip_draw);
+   if (!depth_only && batch->mip_draw.maxx && !batch->external_shader_writes &&
        first_color->mip_store_revision && first_color->mip_store_revision == first_color->revision) {
       /* The preceding full clear reused the color already in memory outside
        * the previous draw. Cover both draws, including tiles to erase. The
@@ -6896,19 +6904,17 @@ static bool native_submit_draws_locked(struct native_screen *screen)
       store.miny &= ~15u;
       store.maxx = MIN2(ALIGN_POT(store.maxx, 16), first_color->base.width0);
       store.maxy = MIN2(ALIGN_POT(store.maxy, 16), first_color->base.height0);
-      if (!zs || (track_depth && zs->stored_revision && zs->stored_revision == batch->depth->revision &&
-                  zs->stored_clear == zs->clear_value)) {
-         /* The background of every attachment is already resident outside
-          * both its previous and its current footprint. Restrict the final
-          * tiler region in whole 32-pixel blocks, including old geometry
-          * that must be erased by this draw's clear. */
-         struct pipe_scissor_state clip = zs ? native_damage_union(store, zs->stored_draw) : store;
-         uint32_t *terminate = batch->mip_terminate;
-         assert(draw_count == 1 && terminate && terminate[0] == BITFIELD_BIT(25));
-         terminate[1] = (((clip.maxx - 1u) / 32) << 18) | ((clip.miny / 32u) << 9) |
-                        ((clip.maxy - 1u) / 32);
-         terminate[2] = (clip.minx / 32u) << 23;
-      }
+      if (!zs || prior_depth_clear)
+         tiler_clip = zs ? native_damage_union(store, zs->stored_draw) : store;
+   }
+   if (tiler_clip.maxx) {
+      /* All attachments already have their clear value outside the old and
+       * new footprints. The tiler termination coordinates are in 32px blocks. */
+      uint32_t *terminate = batch->mip_terminate;
+      assert(draw_count == 1 && terminate && terminate[0] == BITFIELD_BIT(25));
+      terminate[1] = (((tiler_clip.maxx - 1u) / 32) << 18) | ((tiler_clip.miny / 32u) << 9) |
+                     ((tiler_clip.maxy - 1u) / 32);
+      terminate[2] = (tiler_clip.minx / 32u) << 23;
    }
    if (batch->snapshot_initializes && batch->snapshot_damage.maxx &&
        snapshot->valid && snapshot->owner == batch->colors[0] &&
@@ -7060,7 +7066,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
          color->pending_clear = false;
          bool keep_chain = color->mip_chain_revision == color->revision;
          color->revision = ++screen->resource_revision;
-         if (!i && batch->mip_draw.maxx && !batch->external_shader_writes) {
+         if (!i && !depth_only && batch->mip_draw.maxx && !batch->external_shader_writes) {
             color->mip_base_box = batch->mip_draw;
             color->mip_base_revision = color->revision;
             if (keep_chain)
@@ -10109,16 +10115,22 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    if (info.visibility)
       flags |= DRM_PVR_SUBMIT_JOB_FRAG_CMD_GET_VIS_RESULTS | DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE;
    batch->mip_draw = (struct pipe_scissor_state){0};
+   bool track_color_bounds = color->pending_clear && color->base.last_level &&
+      native_tracks_uploaded_alpha(color) && !ctx->color_slice[0].level &&
+      ctx->color_slice[0].format == color->base.format &&
+      width == color->base.width0 && height == color->base.height0;
+   bool track_depth_bounds = z_only_render && depth_slice && depth_slice->pending_clear &&
+      !depth_slice->shadow_offset && depth && !depth->base.last_level && depth->base.array_size == 1 &&
+      !ctx->depth_layer && !ctx->depth_level && width == depth->base.width0 &&
+      height == depth->base.height0;
    if (!batch->count && !load_color && !restore_snapshot && !snapshot_copy && !scratch &&
-       color_count == 1 && !primary && color->pending_clear && color->base.last_level &&
-       native_tracks_uploaded_alpha(color) && ctx->color_slice[0].level == 0 &&
-       ctx->color_slice[0].format == color->base.format && !discard && !capture &&
+       color_count == 1 && !primary && (track_color_bounds || track_depth_bounds) && !discard && !capture &&
        samples == 1 && !ctx->gs && !ctx->tes && !ctx->tcs && instances == 1 &&
        topology == PVR_NATIVE_TRI_LIST && !indexed &&
        rast && rast->fill_front == PIPE_POLYGON_MODE_FILL && rast->fill_back == PIPE_POLYGON_MODE_FILL &&
        !rast->conservative_raster_mode &&
        !ve->has_instance_attributes && !fs->common.uses.side_effects &&
-       !fs->common.uses.atomics && width == color->base.width0 && height == color->base.height0) {
+       !fs->common.uses.atomics) {
       if (!native_projected_damage(screen->vertex_cache.cull, cull, &viewport,
                                    width, height, &batch->mip_draw))
          native_mesh_pixel_bounds(&screen->vertex_cache,ctx,&viewport,packed_indices,draw->count,
