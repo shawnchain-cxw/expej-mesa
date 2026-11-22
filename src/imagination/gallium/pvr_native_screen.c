@@ -600,7 +600,7 @@ struct native_context {
 #endif
    uint64_t draw_generation;
    bool unfilled_back_face, smooth_line;
-   bool present_flush_exported;
+   bool present_flushed;
    struct native_query *query, *primitives_generated, *primitives_emitted;
    struct native_query *render_predicate;
    bool render_predicate_inverted;
@@ -4225,47 +4225,51 @@ native_publish_present_write(struct native_screen *screen, struct native_resourc
 }
 #endif
 
-static int
+static bool
 native_flush_resource_for_present(struct pipe_context *base, struct pipe_resource *resource,
-                                  bool implicit_sync)
+                                  bool implicit_sync, int *out_fd)
 {
    struct native_context *ctx = (struct native_context *)base;
    struct native_screen *screen = (struct native_screen *)base->screen;
    unsigned bind = PIPE_BIND_SCANOUT | (implicit_sync ? PIPE_BIND_SHARED : 0);
    if (ctx->color[0] != resource || !native_single_color(ctx, bind) ||
        !native_owns_resource(base->screen, resource))
-      return -1;
-#ifndef HAVE_POWERVR
-   if (implicit_sync)
-      return -1;
-#endif
+      return false;
 
    struct native_resource *target = (struct native_resource *)resource;
    int fd = -1;
    mtx_lock(&screen->mutex);
-   if (native_submit_draws_locked(screen) && !target->pending_clear) {
+   bool ready = native_submit_draws_locked(screen) && !target->pending_clear;
+#ifdef HAVE_POWERVR
+   bool publish = implicit_sync && target->shared;
+#else
+   bool publish = false;
+   ready &= !implicit_sync;
+#endif
+   if (ready && (out_fd || publish)) {
       uint32_t tail = native_render_tail_sync(screen);
       if (tail)
          fd = native_export_sync_file(screen, tail);
+      ready = fd >= 0;
    }
 #ifdef HAVE_POWERVR
-   /* An unexported back buffer has no external reservation to update. Its
-    * first handle export completes queued writes while holding this lock. */
-   if (fd >= 0 && implicit_sync && target->shared && !native_publish_present_write(screen, target, fd)) {
-      close(fd);
-      fd = -1;
-   }
+   if (ready && publish)
+      ready = native_publish_present_write(screen, target, fd);
 #endif
-   ctx->present_flush_exported = fd >= 0;
+   if (ready && out_fd)
+      *out_fd = fd;
+   else if (fd >= 0)
+      close(fd);
+   ctx->present_flushed = ready;
    mtx_unlock(&screen->mutex);
-   return fd;
+   return ready;
 }
 
 static void native_flush(struct pipe_context *base, struct pipe_fence_handle **fence, unsigned flags)
 {
    struct native_context *ctx = (struct native_context *)base;
-   if (ctx->present_flush_exported) {
-      ctx->present_flush_exported = false;
+   if (ctx->present_flushed) {
+      ctx->present_flushed = false;
       if ((flags & PIPE_FLUSH_END_OF_FRAME) && !fence)
          return;
    }

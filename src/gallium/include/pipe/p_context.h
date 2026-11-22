@@ -1085,14 +1085,15 @@ struct pipe_context {
                           struct pipe_resource *resource);
 
    /**
-    * Flush a presentation back buffer and return its completion sync file.
+    * Flush a presentation back buffer. If fd is non-NULL, return a new
+    * completion sync file through it.
     * If implicit_sync is set, also publish the fence to the shared buffer.
     * Success completes the upcoming end-of-frame flush for this context.
-    * Return -1 if the caller needs to flush the resource normally.
+    * Return false if the caller needs to flush the resource normally.
     */
-   int (*flush_resource_for_present)(struct pipe_context *ctx,
+   bool (*flush_resource_for_present)(struct pipe_context *ctx,
                                      struct pipe_resource *resource,
-                                     bool implicit_sync);
+                                     bool implicit_sync, int *fd);
 
    /**
     * Invalidate the contents of the resource. This is used to

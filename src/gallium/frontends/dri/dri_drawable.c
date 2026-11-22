@@ -418,6 +418,7 @@ struct notify_before_flush_cb_args {
    struct pipe_resource *present_target;
    int *present_fd;
    bool implicit_sync;
+   bool presented;
 };
 
 static void
@@ -467,9 +468,9 @@ notify_before_flush_cb(void* _args)
    }
 
    struct pipe_resource *back = args->drawable->textures[ST_ATTACHMENT_BACK_LEFT];
-   if (args->present_fd && args->present_target == back && pipe->flush_resource_for_present) {
-      *args->present_fd = pipe->flush_resource_for_present(pipe, back, args->implicit_sync);
-      if (*args->present_fd >= 0)
+   if (args->present_target && args->present_target == back && pipe->flush_resource_for_present) {
+      args->presented = pipe->flush_resource_for_present(pipe, back, args->implicit_sync, args->present_fd);
+      if (args->presented)
          return;
    }
    pipe->flush_resource(pipe, back);
@@ -562,6 +563,8 @@ dri_flush_impl(struct dri_context *ctx, struct dri_drawable *drawable,
 
    if (drawable) {
       drawable->flushing = false;
+      if (args.presented)
+         drawable->fenced_back = present_target;
    }
 
    /* Swap the MSAA front and back buffers, so that reading
@@ -605,8 +608,6 @@ dri_flush_for_present(struct dri_context *ctx, struct dri_drawable *drawable,
    int fd = -1;
    dri_flush_impl(ctx, drawable, flags, __DRI2_NOTHROTTLE_SWAPBUFFER,
                   target, &fd, implicit_sync);
-   if (fd >= 0)
-      drawable->fenced_back = target;
    return fd;
 }
 
@@ -620,9 +621,8 @@ dri_flush_for_implicit_present(struct dri_context *ctx, struct dri_drawable *dra
       _mesa_glthread_finish(ctx->st->ctx);
       struct pipe_resource *target = get_target(data);
       if (target) {
-         int fd = dri_flush_for_present(ctx, drawable, flags, target, true);
-         if (fd >= 0)
-            close(fd);
+         dri_flush_impl(ctx, drawable, flags, __DRI2_NOTHROTTLE_SWAPBUFFER,
+                        target, NULL, true);
          return;
       }
    }
