@@ -919,7 +919,7 @@ static bool legalize_negated_shared_add(pco_instr *instr)
 /* Fuse an output-only saturating add of +0 into its SSA producer. The
  * existing FP gate excludes signed-zero and explicit rounding requirements.
  */
-static bool fold_ssa_output_saturation(pco_instr *clamp)
+static bool fold_ssa_output_saturation(pco_instr *clamp, bool normalized_output)
 {
    if (clamp->op != PCO_OP_FADD || !pco_instr_get_sat(clamp) ||
        !mirror_plain(clamp, BITFIELD64_BIT(PCO_OP_MOD_SAT)) ||
@@ -932,8 +932,9 @@ static bool fold_ssa_output_saturation(pco_instr *clamp)
    pco_instr *vec = NULL;
    pco_block *block = clamp->parent_block;
    pco_foreach_instr_in_block (instr, block) {
-      if (instr->op == PCO_OP_FMAD && mirror_plain(instr, 0) &&
-          pco_refs_are_equal(instr->dest[0], value, true))
+      if ((instr->op == PCO_OP_FMAD || (normalized_output &&
+          (instr->op == PCO_OP_FMUL || instr->op == PCO_OP_FADD))) &&
+          mirror_plain(instr, 0) && pco_refs_are_equal(instr->dest[0], value, true))
          producer = instr;
 
       pco_foreach_instr_src (src, instr) {
@@ -941,12 +942,21 @@ static bool fold_ssa_output_saturation(pco_instr *clamp)
             continue;
          if (src->val == value.val && (instr != clamp || src != &clamp->src[0]))
             return false;
-         if (src->val == clamp->dest[0].val) {
+         if (!normalized_output && src->val == clamp->dest[0].val) {
             if (vec || instr->op != PCO_OP_VEC || pco_ref_has_mods_set(*src))
                return false;
             vec = instr;
          }
       }
+   }
+   /* In a normalized output shader the source of this clamp is dead after
+    * the clamp. Its consumers can all use the producer's saturated result,
+    * including the source factor shared by several blend channels. */
+   if (normalized_output && producer) {
+      producer->dest[0] = clamp->dest[0];
+      pco_instr_set_sat(producer, true);
+      pco_instr_delete(clamp);
+      return true;
    }
    if (!producer || !vec || vec->num_dests != 1 ||
        !pco_ref_is_ssa(vec->dest[0]) || pco_ref_get_chans(vec->dest[0]) != 2)
@@ -1007,7 +1017,8 @@ bool pco_pre_ra_legalize(pco_shader *shader)
          if (default_fp && (legalize_negated_shared_add(instr) ||
              (func->type == PCO_FUNC_TYPE_ENTRYPOINT && !func->num_params &&
               list_is_singular(&func->body) &&
-              fold_ssa_output_saturation(instr)))) {
+              fold_ssa_output_saturation(instr, shader->data.fs.output_formats[FRAG_RESULT_DATA0] ==
+                                               PIPE_FORMAT_R8G8B8A8_UNORM)))) {
             progress = true;
             continue;
          }

@@ -6315,7 +6315,7 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
    /* Even a short procedural colour shader can repeat the same uniform
     * arithmetic on every fragment. Observe small constant blocks using the
     * same exact draw-time value checks and code-size test as large shaders. */
-   if (!variant->compiled.resources.textures.fragment && inline_fd && inline_fd <= 16)
+   if (!vd && !variant->compiled.resources.textures.fragment && inline_fd && inline_fd <= 16)
       specialization_threshold = 96;
    bool specialize_expensive_fragment = generic_fragment_bytes >= specialization_threshold;
    struct pvr_native_specialization *spec = &variant->specialization;
