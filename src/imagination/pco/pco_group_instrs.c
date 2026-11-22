@@ -10769,6 +10769,35 @@ static bool rename_iterator_suffix(pco_igrp *target, pco_ref old, unsigned first
  * Move its issue between two drains of its counter and reuse the later
  * drain, allowing at most one other request on that counter.
  */
+static void fill_iterator_wait(pco_igrp *first, pco_igrp *second)
+{
+   pco_instr *a = first->instrs[PCO_OP_PHASE_CTRL], *b = second->instrs[PCO_OP_PHASE_CTRL];
+   pco_func *func = first->parent_func;
+   if (func->temps > 64 || internal_temp_span(a->dest[0], 64) || internal_temp_span(b->dest[0], 64))
+      return;
+   uint64_t pending = group_temp_mask(a->dest, 1) | group_temp_mask(b->dest, 1);
+   pco_igrp *group = pco_next_igrp(second), *first_alu = group;
+   while (group && group->parent_block == first->parent_block && mask_prefix_group(group, func->temps) &&
+          internal_temp_group_safe(group, 0)) {
+      uint64_t reads = group_temp_mask(group->srcs.s, ARRAY_SIZE(group->srcs.s));
+      uint64_t writes = group_temp_mask(group->dests.w, ARRAY_SIZE(group->dests.w));
+      if ((reads | writes) & pending)
+         break;
+      group = pco_next_igrp(group);
+   }
+   if (!group || group == first_alu || group->parent_block != first->parent_block)
+      return;
+   /* Both results are still pending. A physical read or write of either
+    * span, ordered operation or control group ends the scheduling window. */
+   pco_builder builder = pco_builder_create(func, pco_cursor_before_igrp(group));
+   pco_instr *wait = pco_wdf_(func, b->src[0]);
+   list_inithead(&wait->link);
+   unsigned offset = 0;
+   pco_instr_to_igrp(&builder, wait, pco_igrp_create(func), &offset);
+   pco_instr_set_sched(b, PCO_SCHED_NONE);
+   second->variant.instr[PCO_OP_PHASE_CTRL].control = pco_itrsmp_variant(b);
+}
+
 static void schedule_renamed_iterator(pco_igrp *target)
 {
    pco_instr *iter = target->instrs[PCO_OP_PHASE_CTRL];
@@ -10805,6 +10834,7 @@ static void schedule_renamed_iterator(pco_igrp *target)
                list_add(&target->link, g->link.prev);
                pco_instr_set_sched(iter, PCO_SCHED_NONE);
                target->variant.instr[PCO_OP_PHASE_CTRL].control = pco_itrsmp_variant(iter);
+               fill_iterator_wait(target, g);
             }
             return;
          }
