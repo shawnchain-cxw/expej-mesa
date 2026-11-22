@@ -8627,6 +8627,56 @@ native_filter_key(const struct native_context *ctx, const struct pipe_draw_start
    return key;
 }
 
+/* A single strip which overwrites the whole attachment does not need its
+ * old tile color. Check the private vertex data as well as shader coverage. */
+static bool
+native_overwrites_color(const struct native_context *ctx,
+                        const struct pipe_draw_start_count_bias *draw,
+                        unsigned width, unsigned height)
+{
+   const struct pipe_rasterizer_state *rast = ctx->rasterizer;
+   const struct pipe_blend_state *blend = ctx->blend;
+   if (!rast || !ctx->has_viewport || !ctx->elements || !ctx->vs || !ctx->fs ||
+       !blend || blend->rt[0].blend_enable || blend->rt[0].colormask != PIPE_MASK_RGBA ||
+       blend->logicop_enable || blend->advanced_blend_func || blend->alpha_to_coverage ||
+       (ctx->dsa && ctx->dsa->alpha_enabled) || ctx->gs || ctx->tes || ctx->tcs ||
+       ctx->vs->info.vs.window_space_position || ctx->vs->info.clip_distance_array_size ||
+       ctx->vs->info.cull_distance_array_size || rast->clip_plane_enable ||
+       rast->poly_smooth || rast->poly_stipple_enable || rast->conservative_raster_mode ||
+       rast->fill_front != PIPE_POLYGON_MODE_FILL || rast->fill_back != PIPE_POLYGON_MODE_FILL ||
+       (ctx->fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
+      return false;
+   const nir_intrinsic_instr *out = pvr_native_filter_output(ctx->fs, FRAG_RESULT_DATA0);
+   if (!out)
+      out = pvr_native_filter_output(ctx->fs, FRAG_RESULT_COLOR);
+   const nir_intrinsic_instr *pos = pvr_native_filter_output(ctx->vs, VARYING_SLOT_POS);
+   if (!out || out->src[1].ssa->num_components != 4 || !pos || pos->src[1].ssa->num_components != 4)
+      return false;
+   nir_scalar z = nir_scalar_resolved(pos->src[1].ssa, 2);
+   nir_scalar w = nir_scalar_resolved(pos->src[1].ssa, 3);
+   if (!nir_scalar_is_const(z) || nir_scalar_as_float(z) != 0.0f ||
+       !nir_scalar_is_const(w) || nir_scalar_as_float(w) != 1.0f)
+      return false;
+   const nir_variable *input = pvr_native_filter_forwarded_vec2(pos->src[1].ssa);
+   float clip[2][4], span[2];
+   if (!input || !native_filter_read_vec2(ctx, draw, input->data.location, clip))
+      return false;
+   for (unsigned axis = 0; axis < 2; axis++) {
+      unsigned edge = axis + 1;
+      for (unsigned v = 0; v < 4; v++)
+         if ((clip[axis][v] != -1.0f && clip[axis][v] != 1.0f) ||
+             clip[axis][v] != clip[axis][v & edge])
+            return false;
+      float a = clip[axis][0] * ctx->viewport.scale[axis] + ctx->viewport.translate[axis];
+      float b = clip[axis][edge] * ctx->viewport.scale[axis] + ctx->viewport.translate[axis];
+      if (MIN2(a, b) != 0.0f || MAX2(a, b) != (axis ? height : width))
+         return false;
+      span[axis] = b - a;
+   }
+   bool front = ((span[0] * span[1]) < 0) == rast->front_ccw;
+   return !(rast->cull_face & (front ? PIPE_FACE_FRONT : PIPE_FACE_BACK));
+}
+
 /* Reuse the actual RGBA8 result of an opaque, fully covering texture draw.
  * The same source generation, geometry, sampler state and programs must
  * match before making that snapshot the attachment's logical contents.
@@ -10044,6 +10094,16 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
                         !fs->common.uses.atomics && !fs->common.uses.ia_sampler;
    bool load_color = !batch->count && !depth_only &&
                      (color_count > 1 || !color->pristine_clear || pvr_native_color_uses_half(surface->format));
+   if (load_color && !reads_color && !zs_test && !discard && !pre_raster_work &&
+       !fs->fs.uses.discard && !fs->fs.uses.depth_feedback && !fs->common.uses.side_effects &&
+       !fs->common.uses.atomics && !fs->common.uses.ia_sampler && !restore_snapshot &&
+       !scratch && !indexed && !robust_vertex_fetch && draw_info && draw_info->instance_count == 1 &&
+       draw->count == 4 && topology == PVR_NATIVE_TRI_STRIP && samples == 1 &&
+       primary == 0 && color_count == 1 && native_blit_rgba8(surface->format) &&
+       !color->damage.maxx && width == surface->width && height == surface->height &&
+       scissor[0] == width && scissor[1] == height &&
+       native_overwrites_color(ctx, draw, width, height))
+      load_color = false;
    const struct pvr_native_eot_template *mrt_eot = NULL;
    if (!batch->count && color_count > 1) {
       mrt_eot = native_prepare_mrt_eot(screen, color_count, color_layout.tile_count, tile_addresses);
