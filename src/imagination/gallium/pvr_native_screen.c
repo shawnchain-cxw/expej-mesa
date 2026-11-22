@@ -397,7 +397,7 @@ struct native_screen {
    struct native_box_cache {
       struct pvr_native_bo bo;
       struct native_box_key {
-         uint64_t revision;
+         uint64_t revision, program;
          struct pvr_point_box box;
          uint8_t wrap[2], swizzle[4];
       } key, observed;
@@ -585,6 +585,7 @@ struct native_fragment_state {
    nir_shader *original, *packed;
    unsigned rgb, red;
    unsigned point_unit;
+   uint64_t filter_id;
    bool attempted, needs_opaque;
 };
 
@@ -9024,13 +9025,15 @@ static bool native_fill_box_sums(const struct native_resource *src, const struct
 
 static bool native_same_box_key(const struct native_box_key *a, const struct native_box_key *b)
 {
-   return a->revision == b->revision && !memcmp(&a->box, &b->box, sizeof(a->box)) &&
+   return a->revision == b->revision && a->program == b->program &&
+          !memcmp(&a->box, &b->box, sizeof(a->box)) &&
           !memcmp(a->wrap, b->wrap, sizeof(a->wrap)) &&
           !memcmp(a->swizzle, b->swizzle, sizeof(a->swizzle));
 }
 
 static bool native_box_texture_locked(struct native_screen *screen, const struct native_context *ctx,
-                                      unsigned slot, const struct pvr_point_box *box, uint32_t *texture)
+                                      unsigned slot, const struct pvr_point_box *box, uint32_t *texture,
+                                      struct native_box_key *prepare)
 {
    const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[slot];
    const struct pipe_sampler_state *sampler = ctx->fragment_samplers.samplers[slot];
@@ -9051,14 +9054,17 @@ static bool native_box_texture_locked(struct native_screen *screen, const struct
       if (ctx->color[i] == &src->base || (screen->render.batch.count && screen->render.batch.colors[i] == src))
          return false;
    unsigned width = src->base.width0, height = src->base.height0;
-   bool single_plane = box->store_scale != 0.0f;
+   bool single_plane = box->store_scale != 0.0f || box->render_color;
    unsigned pitch = align(width * 4, 64), plane_height = single_plane ? height : 2 * height;
    if (plane_height > 2048 || !pvr_native_fbc_extent_supported(width, plane_height) ||
        !PVR_HAS_FEATURE(&screen->info, tpu_image_state_v2) ||
        PVR_GET_FEATURE_VALUE(&screen->info, fbcdc_algorithm, 0) != 50 ||
        src->stride < width * 4 || (size_t)src->stride * height > src->bo.size)
       return false;
+   if (box->render_color && !ctx->fragment_state->filter_id)
+      ctx->fragment_state->filter_id = ++screen->resource_revision;
    const struct native_box_key key = {
+      .program = box->render_color ? ctx->fragment_state->filter_id : 0,
       .revision = src->revision, .box = *box, .wrap = {sampler->wrap_s, sampler->wrap_t},
       .swizzle = {native_sampler_swizzle(view->format, view->swizzle_r),
                   native_sampler_swizzle(view->format, view->swizzle_g),
@@ -9073,6 +9079,10 @@ static bool native_box_texture_locked(struct native_screen *screen, const struct
       }
       if (cache->uses < 3) {
          ++cache->uses;
+         return false;
+      }
+      if (box->render_color) {
+         *prepare = key;
          return false;
       }
       if (screen->render.batch.count || !native_finish_draws_locked(screen))
@@ -9242,6 +9252,9 @@ native_channel_image_locked(struct native_screen *screen, struct native_context 
 
 #include "pvr_native_mesh_bounds.h"
 #include "pvr_native_view_cull.h"
+
+static void native_render_filter_locked(struct native_screen *screen, struct native_context *ctx,
+                                        unsigned slot, const struct native_box_key *key);
 
 static bool native_emit_draw_locked(struct native_screen *screen, struct native_context *ctx,
                                const uint64_t *scratch,
@@ -9519,6 +9532,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
                                                               vertex, fragment, shader_filter);
    uint32_t summed_texture[PVR_NATIVE_TEXTURE_STATE_DWORDS];
    bool use_box = false;
+   struct native_box_key prepare = {0};
    struct pvr_point_box box = pair ? pair->box : (struct pvr_point_box){0};
    /* This path stores the same byte as the terminal USC U8888 pack. Keep
     * unrounded sums for blending, coverage and higher precision targets. */
@@ -9528,12 +9542,14 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        util_format_is_srgb(surfaces[0].format) || (ctx->dsa && ctx->dsa->alpha_enabled) ||
        (blend_state && (blend_state->rt[0].blend_enable || blend_state->logicop_enable ||
                         blend_state->advanced_blend_func || blend_state->alpha_to_coverage ||
-                        blend_state->alpha_to_one)))
+                        blend_state->alpha_to_one))) {
+      box.render_color = false;
       box.store_scale = 0.0f;
-   if (shader_filter.point_unit && box.width &&
-       native_box_texture_locked(screen, ctx, shader_filter.point_unit - 1, &box, summed_texture)) {
+   }
+   if (shader_filter.point_unit && (box.width || box.render_color) &&
+       native_box_texture_locked(screen, ctx, shader_filter.point_unit - 1, &box, summed_texture, &prepare)) {
       struct pvr_native_filter_draw_key summed = shader_filter;
-      summed.box_mode = box.store_scale ? PVR_BOX_UNORM8 : PVR_BOX_SUMS;
+      summed.box_mode = box.render_color ? PVR_FILTER_RENDERED : box.store_scale ? PVR_BOX_UNORM8 : PVR_BOX_SUMS;
       struct native_shader_pair *alternate = native_select_shader_pair(screen, ctx, halfz, raster_topology,
                                                                        depth_clamp, &color_layout,
                                                                        vertex, fragment, summed);
@@ -10614,7 +10630,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       snapshot->active = snapshot->valid = true;
       snapshot->generation = ++screen->resource_revision;
    }
-   return (!pair->has_loops && !snapshot_copy) || native_submit_draws_locked(screen);
+   if (prepare.program)
+      native_render_filter_locked(screen, ctx, shader_filter.point_unit - 1, &prepare);
+   return !screen->lost && ((!pair->has_loops && !snapshot_copy) || native_submit_draws_locked(screen));
 }
 
 static bool native_draw_locked(struct native_screen *screen, struct native_context *ctx,
@@ -10932,6 +10950,98 @@ static bool native_draw_targets_locked(struct native_screen *screen, struct nati
    return ok;
 }
 
+static const struct native_vertex_elements native_blit_elements = {
+   .formats = {[VERT_ATTRIB_GENERIC0] = PIPE_FORMAT_R32G32_FLOAT},
+   .attrs = {{.stride = 8, .dwords = 2}}, .count = 1, .dwords = 2,
+};
+
+static nir_shader *native_filter_vertex(int varying, enum glsl_interp_mode interpolation)
+{
+   nir_builder vs = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, pco_nir_options(), "PowerVR copy vertex");
+   nir_variable *input = nir_create_variable_with_location(vs.shader, nir_var_shader_in,
+                                                          VERT_ATTRIB_GENERIC0, glsl_vec2_type());
+   nir_variable *position = nir_create_variable_with_location(vs.shader, nir_var_shader_out,
+                                                             VARYING_SLOT_POS, glsl_vec4_type());
+   nir_def *xy = nir_load_var(&vs, input);
+   nir_store_var(&vs, position, nir_vec4(&vs, nir_channel(&vs, xy, 0), nir_channel(&vs, xy, 1),
+                                        nir_imm_float(&vs, 0), nir_imm_float(&vs, 1)), 0xf);
+
+   if (varying >= 0) {
+      nir_variable *coords_out = nir_create_variable_with_location(vs.shader, nir_var_shader_out,
+                                                                   varying, glsl_vec2_type());
+      coords_out->data.interpolation = interpolation;
+      nir_store_var(&vs, coords_out, nir_fadd_imm(&vs, nir_fmul_imm(&vs, xy, 0.5f), 0.5f), 3);
+   }
+   return vs.shader;
+}
+
+/* Evaluate the original sample expression on the GPU, including its original
+ * floating-point operations and terminal pack. The cache lives in texture
+ * coordinates, independent of the later draw's geometry and orientation. */
+static void native_render_filter_locked(struct native_screen *screen, struct native_context *ctx,
+                                        unsigned slot, const struct native_box_key *key)
+{
+   const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[slot];
+   const struct native_resource *source = (struct native_resource *)view->texture;
+   struct native_box_cache *cache = &screen->box_cache;
+   const nir_variable *varying = NULL;
+   nir_foreach_shader_in_variable(input, ctx->fs)
+      varying = input;
+   if (!varying || varying->type != glsl_vec2_type() ||
+       !native_finish_draws_locked(screen) || source->revision != key->revision)
+      return;
+   unsigned w = source->base.width0, h = source->base.height0;
+   struct native_resource dst = {
+      .base = {.screen = &screen->base, .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+               .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW, .width0 = w, .height0 = h,
+               .depth0 = 1, .array_size = 1},
+      .twiddled = true, .pristine_clear = true,
+   };
+   size_t body = align(native_mip_layout(&dst.base, 1, NULL), page_size);
+   if (!body || body > 8 * 1024 * 1024)
+      return;
+   dst.compression_header = align(body / 32, page_size);
+   size_t bytes = body + dst.compression_header;
+   struct native_context *copy = calloc(1, sizeof(*copy));
+   if (!copy)
+      return;
+   static const float triangle[] = {-1, -1, 3, -1, -1, 3};
+   struct native_resource vertex = {
+      .base = {.target = PIPE_BUFFER, .width0 = sizeof(triangle), .bind = PIPE_BIND_VERTEX_BUFFER},
+   };
+   if (native_create_resource_bo_locked(screen, &vertex.bo, page_size, DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
+      goto out;
+   if (cache->bo.size < bytes) {
+      struct pvr_native_bo next = {0};
+      if (native_create_resource_bo_locked(screen, &next, bytes, 0))
+         goto out;
+      native_compute_free_buffer(screen, &cache->bo);
+      cache->bo = next;
+   }
+   dst.bo = cache->bo;
+   cache->key.revision = 0;
+   memcpy(vertex.bo.map, triangle, sizeof(triangle));
+   copy->priority = ctx->priority;
+   copy->vs = native_filter_vertex(varying->data.location, varying->data.interpolation);
+   copy->fs = ctx->fs;
+   copy->sample_mask = UINT32_MAX;
+   copy->elements = &native_blit_elements;
+   copy->vertices[0] = &vertex.base;
+   copy->color[0] = &dst.base;
+   copy->fragment_samplers = ctx->fragment_samplers;
+   if (native_draw_locked(screen, copy, NULL, &(struct pipe_draw_start_count_bias){.count = 3},
+                          PVR_NATIVE_TRI_LIST, NULL, NULL, 0, 0, 0, 0) &&
+       native_finish_draws_locked(screen)) {
+      cache->key = *key;
+      cache->header = dst.compression_header;
+   }
+   native_discard_shader_variants(copy, NULL);
+   ralloc_free((void *)copy->vs);
+out:
+   native_compute_free_buffer(screen, &vertex.bo);
+   free(copy);
+}
+
 static bool native_color_blit_init(struct pipe_context *base, struct native_context *copy, bool pixel_coordinates)
 {
    static const float positions[] = {-1, -1, 3, -1, -1, 3};
@@ -10944,15 +11054,7 @@ static bool native_color_blit_init(struct pipe_context *base, struct native_cont
       return false;
    memcpy(((struct native_resource *)vertex)->bo.map, positions, sizeof(positions));
 
-   nir_builder vs = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, pco_nir_options(), "PowerVR copy vertex");
-   nir_variable *input = nir_create_variable_with_location(vs.shader, nir_var_shader_in,
-                                                          VERT_ATTRIB_GENERIC0, glsl_vec2_type());
-   nir_variable *position = nir_create_variable_with_location(vs.shader, nir_var_shader_out,
-                                                             VARYING_SLOT_POS, glsl_vec4_type());
-   nir_def *xy = nir_load_var(&vs, input);
-   nir_store_var(&vs, position, nir_vec4(&vs, nir_channel(&vs, xy, 0), nir_channel(&vs, xy, 1),
-                                        nir_imm_float(&vs, 0), nir_imm_float(&vs, 1)), 0xf);
-
+   nir_shader *vertex_shader = native_filter_vertex(pixel_coordinates ? -1 : VARYING_SLOT_VAR0, INTERP_MODE_SMOOTH);
    nir_builder fs = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, pco_nir_options(), "PowerVR copy fragment");
    nir_variable *output = nir_create_variable_with_location(fs.shader, nir_var_shader_out,
                                                            FRAG_RESULT_DATA0, glsl_vec4_type());
@@ -10965,10 +11067,6 @@ static bool native_color_blit_init(struct pipe_context *base, struct native_cont
       fs.shader->info.num_ubos = 1;
       coords = nir_fmul(&fs, nir_trim_vector(&fs, nir_load_var(&fs, frag_pos), 2), scale);
    } else {
-      nir_variable *coords_out = nir_create_variable_with_location(vs.shader, nir_var_shader_out,
-                                                                   VARYING_SLOT_VAR0, glsl_vec2_type());
-      coords_out->data.interpolation = INTERP_MODE_SMOOTH;
-      nir_store_var(&vs, coords_out, nir_fadd_imm(&vs, nir_fmul_imm(&vs, xy, 0.5f), 0.5f), 3);
       nir_variable *coords_in = nir_create_variable_with_location(fs.shader, nir_var_shader_in,
                                                                   VARYING_SLOT_VAR0, glsl_vec2_type());
       coords_in->data.interpolation = INTERP_MODE_SMOOTH;
@@ -10984,14 +11082,10 @@ static bool native_color_blit_init(struct pipe_context *base, struct native_cont
    nir_builder_instr_insert(&fs, &sample->instr);
    nir_store_var(&fs, output, &sample->def, 0xf);
 
-   static const struct native_vertex_elements elements = {
-      .formats = {[VERT_ATTRIB_GENERIC0] = PIPE_FORMAT_R32G32_FLOAT},
-      .attrs = {{.stride = 8, .dwords = 2}}, .count = 1, .dwords = 2,
-   };
    *copy = (struct native_context){
       .sample_mask = UINT32_MAX,
-      .vertices = {vertex}, .elements = &elements,
-      .vs = vs.shader, .fs = fs.shader,
+      .vertices = {vertex}, .elements = &native_blit_elements,
+      .vs = vertex_shader, .fs = fs.shader,
    };
    return true;
 }

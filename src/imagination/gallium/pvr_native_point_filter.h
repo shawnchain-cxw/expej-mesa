@@ -14,6 +14,7 @@ struct pvr_point_box {
    int left, top;
    unsigned width, height;
    float store_scale;
+   bool render_color;
 };
 
 struct pvr_point_read {
@@ -142,6 +143,33 @@ pvr_point_store_scale(float scale, unsigned count)
    return scale;
 }
 
+/* Rendering a texel's result once is independent of the enclosing triangle
+ * only when its color depends exclusively on samples and constants. The
+ * offsets and the texel-center grid are proved separately. Walk scalar
+ * components so unrelated channels of a vector cannot hide a varying. */
+static bool
+pvr_point_sample_expression(nir_scalar value, unsigned *budget)
+{
+   if (!*budget)
+      return false;
+   --*budget;
+   value = nir_scalar_chase_movs(value);
+   if (nir_scalar_is_const(value) || nir_def_instr(value.def)->type == nir_instr_type_tex)
+      return true;
+   if (!nir_scalar_is_alu(value))
+      return false;
+   nir_alu_instr *alu = nir_scalar_as_alu(value);
+   const nir_op_info *op = &nir_op_infos[alu->op];
+   if (op->output_size)
+      return false;
+   for (unsigned i = 0; i < op->num_inputs; ++i) {
+      if (op->input_sizes[i] ||
+          !pvr_point_sample_expression(nir_scalar_chase_alu_src(value, i), budget))
+         return false;
+   }
+   return true;
+}
+
 static inline bool
 pvr_point_filter(nir_shader *fs, const unsigned extent[2], enum pvr_native_box_mode mode,
                  struct pvr_point_box *box)
@@ -191,6 +219,23 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2], enum pvr_native_box_m
       store = pvr_native_filter_output(fs, FRAG_RESULT_COLOR);
    if (!store || util_bitcount64(fs->info.outputs_written) != 1 || store->src[1].ssa->num_components != 4)
       return false;
+   unsigned budget = 32 * count + 32;
+   box->render_color = true;
+   for (unsigned c = 0; c < 4; ++c)
+      box->render_color &= pvr_point_sample_expression(nir_scalar_resolved(store->src[1].ssa, c), &budget);
+   if (mode == PVR_FILTER_RENDERED) {
+      if (!box->render_color)
+         return false;
+      nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
+      nir_tex_instr *sample = nir_instr_as_tex(nir_instr_clone(fs, &reads[0].tex->instr));
+      sample->src[0].src = nir_src_for_ssa(nir_trim_vector(&b, coord, 2));
+      nir_builder_instr_insert(&b, &sample->instr);
+      nir_intrinsic_instr *out = (nir_intrinsic_instr *)store;
+      nir_src_rewrite(&out->src[1], &sample->def);
+      nir_progress(true, impl, nir_metadata_none);
+      nir_opt_dce(fs);
+      return true;
+   }
    nir_scalar original[4];
    double weights[PVR_POINT_MAX_READS] = {0};
    unsigned mask = 0;
@@ -271,6 +316,7 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2], enum pvr_native_box_m
    }
    if (!mode && saved < 3)
       return false;
+   box->render_color = false;
 
    /* The draw proof places UV on the texel-center lattice. A small
     * positive phase keeps normalized FP32 roundoff away from the TPU's
