@@ -72,7 +72,11 @@ struct gbm_backend_desc;
  * Core ABI version: 4
  * ABI version of a buffer object created by a device from the backend: 4
  */
-#define GBM_BACKEND_ABI_VERSION 1
+#define GBM_BACKEND_ABI_VERSION 2
+
+/* At version 2 an allocator may request that the core obtain the primary
+ * handle through bo_get_handle(bo, 0) when an application first asks. */
+#define GBM_BO_HANDLE_DEFERRED UINT64_MAX
 
 /**
  * GBM device interface corresponding to GBM_BACKEND_ABI_VERSION = 0

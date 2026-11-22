@@ -48,6 +48,7 @@
 #include "kopper_interface.h"
 #include "loader.h"
 #include "util/u_debug.h"
+#include "util/u_atomic.h"
 #include "util/macros.h"
 #include "dri_util.h"
 #include "pipe/p_screen.h"
@@ -488,6 +489,20 @@ gbm_dri_bo_get_handle_for_plane(struct gbm_bo *_bo, int plane)
    struct gbm_dri_bo *bo = gbm_dri_bo(_bo);
    union gbm_bo_handle ret;
    ret.s32 = -1;
+
+   if (!plane && _bo->v0.handle.u64 == GBM_BO_HANDLE_DEFERRED &&
+       _bo->gbm->v0.backend_version >= 2) {
+      /* The original DRI image owns its primary handle for the BO lifetime. */
+      ret.u32 = p_atomic_read(&bo->handle);
+      if (!ret.u32) {
+         if (!dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_HANDLE, &ret.s32)) {
+            ret.s32 = -1;
+            return ret;
+         }
+         p_atomic_set(&bo->handle, ret.u32);
+      }
+      return ret;
+   }
 
    if (plane >= get_number_planes(dri, bo->image)) {
       errno = EINVAL;
@@ -1025,8 +1040,10 @@ gbm_dri_bo_create(struct gbm_device *gbm,
    free(mods_filtered);
    mods_filtered = NULL;
 
-   dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_HANDLE,
-                          &bo->base.v0.handle.s32);
+   if (gbm->v0.backend_version >= 2 && (dri_use & __DRI_IMAGE_USE_BACKBUFFER))
+      bo->base.v0.handle.u64 = GBM_BO_HANDLE_DEFERRED;
+   else
+      dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_HANDLE, &bo->base.v0.handle.s32);
    dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_STRIDE,
                           (int *) &bo->base.v0.stride);
 

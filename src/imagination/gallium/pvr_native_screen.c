@@ -4232,7 +4232,9 @@ native_flush_resource_for_present(struct pipe_context *base, struct pipe_resourc
          fd = native_export_sync_file(screen, tail);
    }
 #ifdef HAVE_POWERVR
-   if (fd >= 0 && implicit_sync && !native_publish_present_write(screen, target, fd)) {
+   /* An unexported back buffer has no external reservation to update. Its
+    * first handle export completes queued writes while holding this lock. */
+   if (fd >= 0 && implicit_sync && target->shared && !native_publish_present_write(screen, target, fd)) {
       close(fd);
       fd = -1;
    }

@@ -318,6 +318,9 @@ gbm_bo_get_device(struct gbm_bo *bo)
 GBM_EXPORT union gbm_bo_handle
 gbm_bo_get_handle(struct gbm_bo *bo)
 {
+   if (bo->gbm->v0.backend_version >= 2 &&
+       bo->v0.handle.u64 == GBM_BO_HANDLE_DEFERRED)
+      return bo->gbm->v0.bo_get_handle(bo, 0);
    return bo->v0.handle;
 }
 
