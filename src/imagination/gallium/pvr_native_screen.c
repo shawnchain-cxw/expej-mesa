@@ -5360,6 +5360,33 @@ static bool native_texel_buffer_state(const struct native_resource *buffer, enum
 static void native_filtered_texture_locked(struct native_screen *screen, struct native_resource *src,
                                            struct pvr_native_texture_info *info);
 
+/* Shader specialization and the TPU descriptor must observe the same
+ * immutable upload. Pending attachment writes and external views can
+ * change the texels without passing through an ordinary CPU upload. */
+static bool native_scalar_view(const struct native_screen *screen, const struct native_context *ctx,
+                               const struct pipe_sampler_view *view, const struct pipe_sampler_state *sampler)
+{
+   if (!view || !sampler || !ctx->vs || !ctx->fs || ctx->gs || ctx->tcs || ctx->tes ||
+       ctx->vs->info.writes_memory || ctx->fs->info.writes_memory ||
+       sampler->compare_mode || (native_wrap(sampler->wrap_s) & 4) || (native_wrap(sampler->wrap_t) & 4) ||
+       view->target != PIPE_TEXTURE_2D || view->is_tex2d_from_buf || view->u.tex.first_level ||
+       view->u.tex.last_level || view->u.tex.first_layer || view->u.tex.last_layer)
+      return false;
+   const struct native_resource *tex = (const struct native_resource *)view->texture;
+   if (!tex->scalar_revision || tex->scalar_revision != tex->revision || !tex->compression_header ||
+       view->format != tex->base.format || tex->pending_clear || tex->texture_maps || tex->write_maps ||
+       (screen->snapshot.active && screen->snapshot.owner == tex))
+      return false;
+#ifdef HAVE_POWERVR
+   if (tex->shared || tex->scanout)
+      return false;
+#endif
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->render.batch.colors); i++)
+      if (screen->render.batch.colors[i] == tex || ctx->color[i] == view->texture)
+         return false;
+   return true;
+}
+
 static bool native_texture_state(struct native_screen *screen, const struct native_context *ctx,
                                   const struct native_sampler_bindings *bindings, unsigned slot,
                                   uint32_t state[PVR_NATIVE_TEXTURE_STATE_DWORDS], bool weighted)
@@ -5476,24 +5503,8 @@ static bool native_texture_state(struct native_screen *screen, const struct nati
       if (info.swizzle[i] == PIPE_SWIZZLE_0 || info.swizzle[i] == PIPE_SWIZZLE_1)
          info.swizzle[i] ^= 1; /* Hardware encodes constant one before zero. */
    }
-   /* The ordinary view remains authoritative for rendering, external users,
-    * border samples and reinterpretation. A scalar view is identical only
-    * while the proven RGBX upload still owns this private resource. */
-   bool scalar = !weighted && !snapshot && bindings == &ctx->fragment_samplers && ctx->fs && ctx->vs && tex->scalar_revision &&
-      tex->scalar_revision == tex->revision && tex->compression_header &&
-      !tex->pending_clear && !tex->texture_maps && !tex->write_maps &&
-      view->format == tex->base.format && view->target == PIPE_TEXTURE_2D &&
-      !view->is_tex2d_from_buf && !view->u.tex.first_level && !view->u.tex.last_level &&
-      !view->u.tex.first_layer && !view->u.tex.last_layer &&
-      !(info.wrap_s & 4) && !(info.wrap_t & 4) &&
-      !sampler->compare_mode && !ctx->vs->info.writes_memory &&
-      !ctx->fs->info.writes_memory && !ctx->gs && !ctx->tcs && !ctx->tes;
-#ifdef HAVE_POWERVR
-   scalar &= !tex->shared && !tex->scanout;
-#endif
-   for (unsigned i = 0; scalar && i < ARRAY_SIZE(screen->render.batch.colors); i++)
-      scalar &= screen->render.batch.colors[i] != tex;
-   if (scalar) {
+   if (!weighted && !snapshot && bindings == &ctx->fragment_samplers &&
+       native_scalar_view(screen, ctx, view, sampler)) {
       info.address = tex->scalar_image.address;
       info.format = PIPE_FORMAT_R8_UNORM;
       info.pitch = 0;
@@ -6256,6 +6267,15 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
       ctx->vertex_samplers.lod_crossover, ctx->fragment_samplers.lod_crossover,
    };
    struct pvr_native_shadow_state shadow = {0};
+   if (!filter.point_unit && !filter.varying) {
+      u_foreach_bit(slot, ctx->fs->info.textures_used[0] & BITFIELD_MASK(PVR_NATIVE_SAMPLERS)) {
+         const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[slot];
+         if (native_scalar_view(screen, ctx, view, ctx->fragment_samplers.samplers[slot]) &&
+             view->swizzle_r <= PIPE_SWIZZLE_Z && view->swizzle_g <= PIPE_SWIZZLE_Z &&
+             view->swizzle_b <= PIPE_SWIZZLE_Z)
+            shadow.scalar_rgb |= BITFIELD_BIT(slot);
+      }
+   }
    native_shadow_key(&ctx->vertex_samplers, shadow.vertex);
    if (ctx->gs)
       native_shadow_key(&ctx->geometry_samplers, shadow.geometry);

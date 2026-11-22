@@ -78,6 +78,7 @@ struct pvr_native_shader_resources {
 };
 
 struct pvr_native_shadow_state {
+   uint32_t scalar_rgb;
    uint16_t vertex[PVR_NATIVE_SAMPLERS];
    uint16_t geometry[PVR_NATIVE_SAMPLERS];
    uint16_t fragment[PVR_NATIVE_SAMPLERS];

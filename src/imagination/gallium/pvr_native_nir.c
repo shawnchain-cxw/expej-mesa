@@ -1460,6 +1460,31 @@ static bool native_fold_texture_bias(nir_builder *b, nir_instr *instr, void *dat
    return true;
 }
 
+/* A proven scalar view replicates the same normalized sample into RGB.
+ * Keeping one SSA value lets instruction selection request fewer TPU result
+ * words. Alpha retains the independent swizzle selected by the API. */
+static bool native_fold_scalar_sample(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl) ||
+       tex->is_shadow || tex->texture_index >= PVR_NATIVE_SAMPLERS ||
+       tex->texture_index != tex->sampler_index ||
+       !(*(const uint32_t *)data & BITFIELD_BIT(tex->texture_index)) ||
+       tex->dest_type != nir_type_float32 || tex->def.num_components != 4)
+      return false;
+   for (unsigned i = 0; i < tex->num_srcs; i++)
+      if (tex->src[i].src_type != nir_tex_src_coord && tex->src[i].src_type != nir_tex_src_lod &&
+          tex->src[i].src_type != nir_tex_src_bias)
+         return false;
+   b->cursor = nir_after_instr(instr);
+   nir_def *r = nir_channel(b, &tex->def, 0);
+   nir_def *rgba = nir_vec4(b, r, r, r, nir_channel(b, &tex->def, 3));
+   nir_def_rewrite_uses_after(&tex->def, rgba);
+   return true;
+}
+
 static bool native_fold_sample_alpha(nir_builder *b, nir_instr *instr, void *data)
 {
    if (instr->type != nir_instr_type_tex)
@@ -2516,6 +2541,9 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    }
    pvr_native_lower_explicit_lod_crossover(vert, lod_crossover.vertex & usage.vertex & ~arrays.vertex);
    pvr_native_lower_explicit_lod_crossover(frag, lod_crossover.fragment & usage.fragment & ~arrays.fragment);
+   if (shadow && shadow->scalar_rgb)
+      NIR_PASS(_, frag, nir_shader_instructions_pass, native_fold_scalar_sample,
+               nir_metadata_control_flow, (void *)&shadow->scalar_rgb);
    if (texture_alpha >= 0)
       NIR_PASS(_, frag, nir_shader_instructions_pass, native_fold_sample_alpha,
                nir_metadata_control_flow, &texture_alpha);
