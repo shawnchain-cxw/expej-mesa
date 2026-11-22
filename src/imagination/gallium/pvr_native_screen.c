@@ -394,6 +394,11 @@ struct native_screen {
    struct native_index_range index_ranges[256];
    uint64_t resource_revision;
    struct native_channel_cache channel_cache;
+   struct native_filter_cache {
+      struct pvr_native_bo bo;
+      uint64_t revision, address, observed;
+      unsigned header;
+   } filter_cache;
    int fd;
    uint32_t vm, transfer, sync;
    uint32_t signaled_sync;
@@ -1404,15 +1409,6 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    pipe_reference_init(&res->base.reference, 1);
    unsigned external = PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
    unsigned private_color = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
-   /* The PBE and TPU support lossless 8x8 compression for both channel
-    * orders of four-byte RGBX. The view supplies one for the unused X byte. */
-   bool upload_rgbx = templ->target == PIPE_TEXTURE_2D && samples == 1 && !templ->last_level &&
-      (templ->format == PIPE_FORMAT_R8G8B8X8_UNORM || templ->format == PIPE_FORMAT_B8G8R8X8_UNORM) &&
-      (templ->usage == PIPE_USAGE_DEFAULT || templ->usage == PIPE_USAGE_IMMUTABLE) &&
-      templ->flags == PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY && bind == private_color &&
-      MIN2(templ->width0, templ->height0) >= 8 &&
-      PVR_HAS_FEATURE(&screen->info, tpu_image_state_v2) &&
-      PVR_GET_FEATURE_VALUE(&screen->info, fbcdc_algorithm, 0) == 50;
    res->twiddled = samples > 1 || depth_texture || cube || array || volume || line || templ->last_level ||
                   (!depth && !buffer && (bind & private_color) == private_color &&
                    !(bind & external));
@@ -1427,8 +1423,7 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
        */
       size_t tiled_size = native_mip_layout(templ, 1, NULL);
       size_t linear_size = align((size_t)linear_stride * templ->height0, page_size);
-      upload_rgbx &= linear_size >= 256 * 1024 && tiled_size <= linear_size + 4 * 1024 * 1024;
-      if (!upload_rgbx && linear_size + MAX2(tiled_size / 4, 1024 * 1024) <= tiled_size)
+      if (linear_size + MAX2(tiled_size / 4, 1024 * 1024) <= tiled_size)
          res->twiddled = false;
    }
    res->stride = depth || stencil || packed_zs || res->twiddled ? 0 : linear_stride;
@@ -1473,10 +1468,10 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       size = align(res->compression_header + native_image_offset(res, templ->last_level + 1, 0), page_size);
       res->pending_clear = res->pristine_clear = true;
    } else if (!scanout_fbc && !volume &&
-       (upload_rgbx || templ->format == PIPE_FORMAT_R8G8B8A8_UNORM || templ->format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
+       (templ->format == PIPE_FORMAT_R8G8B8A8_UNORM || templ->format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
        /* Texture uploads would stage and copy the entire compressed image
         * even when the CPU updates only a small rectangle. */
-       (upload_rgbx || !(templ->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY)) &&
+       !(templ->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) &&
        !(bind & PIPE_BIND_SHADER_IMAGE) &&
        samples == 1 && res->twiddled && !templ->last_level &&
        pvr_native_fbc_extent_supported(templ->width0, templ->height0) &&
@@ -5347,9 +5342,12 @@ static bool native_texel_buffer_state(const struct native_resource *buffer, enum
    return pvr_native_encode_texture(state, &info);
 }
 
+static void native_filtered_texture_locked(struct native_screen *screen, struct native_resource *src,
+                                           struct pvr_native_texture_info *info);
+
 static bool native_texture_state(struct native_screen *screen, const struct native_context *ctx,
                                   const struct native_sampler_bindings *bindings, unsigned slot,
-                                  uint32_t state[PVR_NATIVE_TEXTURE_STATE_DWORDS])
+                                  uint32_t state[PVR_NATIVE_TEXTURE_STATE_DWORDS], bool weighted)
 {
    const struct pipe_sampler_state *sampler = bindings->samplers[slot];
    const struct pipe_sampler_view *view = bindings->textures[slot];
@@ -5463,6 +5461,8 @@ static bool native_texture_state(struct native_screen *screen, const struct nati
       if (info.swizzle[i] == PIPE_SWIZZLE_0 || info.swizzle[i] == PIPE_SWIZZLE_1)
          info.swizzle[i] ^= 1; /* Hardware encodes constant one before zero. */
    }
+   if (weighted && !snapshot && view->format == tex->base.format)
+      native_filtered_texture_locked(screen, tex, &info);
    return pvr_native_encode_texture(state, &info) &&
           (util_format_is_depth_or_stencil(view->format) ?
              native_resolve_depth_range(screen, tex, view->u.tex.first_level, view->u.tex.last_level,
@@ -7438,7 +7438,7 @@ native_compute_write_textures(struct native_screen *screen, const struct native_
       return false;
    u_foreach_bit(i, resources->textures) {
       uint32_t *state = shared + resources->texture_base + i * PVR_NATIVE_TEXTURE_STATE_DWORDS;
-      if (!native_texture_state(screen, ctx, bind, i, state))
+      if (!native_texture_state(screen, ctx, bind, i, state, false))
          return false;
       if (resources->gathers & BITFIELD_BIT(i)) {
          unsigned rank = util_bitcount(resources->gathers & BITFIELD_MASK(i));
@@ -8744,6 +8744,64 @@ native_draw_defines_opaque_alpha(const struct native_context *ctx,
           ctx->viewport.translate[1] == color->base.height0 * 0.5f;
 }
 
+/* Keep CPU uploads and ordinary reads in their original layout. A stable,
+ * repeatedly filtered image can amortize one transfer into a private TFBC
+ * copy. The source remains authoritative across maps, copies and rendering. */
+static void
+native_filtered_texture_locked(struct native_screen *screen, struct native_resource *src,
+                               struct pvr_native_texture_info *info)
+{
+   if (!src->revision || src->twiddled || src->compression_header || src->pending_clear ||
+       src->texture_maps || !src->bo.map || src->base.target != PIPE_TEXTURE_2D ||
+       src->base.flags != PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY || src->base.last_level ||
+       src->base.nr_samples > 1 || src->base.bind != (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET) ||
+       (src->base.format != PIPE_FORMAT_R8G8B8X8_UNORM && src->base.format != PIPE_FORMAT_B8G8R8X8_UNORM) ||
+       !pvr_native_fbc_extent_supported(src->base.width0, src->base.height0))
+      return;
+#ifdef HAVE_POWERVR
+   if (src->shared || src->scanout)
+      return;
+#endif
+   struct native_filter_cache *cache = &screen->filter_cache;
+   if (cache->revision != src->revision || cache->address != src->bo.address) {
+      if (cache->observed != src->revision) {
+         cache->observed = src->revision;
+         return;
+      }
+      if (screen->render.batch.count || !PVR_HAS_FEATURE(&screen->info, tpu_image_state_v2) ||
+          PVR_GET_FEATURE_VALUE(&screen->info, fbcdc_algorithm, 0) != 50)
+         return;
+      size_t body = align(native_mip_layout(&src->base, 1, NULL), page_size);
+      size_t header = align(body / 32, page_size);
+      if (!body || body > 4 * 1024 * 1024 || !native_finish_draws_locked(screen))
+         return;
+      if (cache->bo.size < body + header) {
+         struct pvr_native_bo next = {0};
+         if (native_create_resource_bo_locked(screen, &next, body + header, 0))
+            return;
+         if (!native_compute_free_buffer(screen, &cache->bo))
+            screen->lost = true;
+         cache->bo = next;
+      }
+      struct native_resource target = {
+         .base = src->base, .bo = cache->bo, .twiddled = true, .compression_header = header,
+      };
+      const struct pipe_box box = {.width = src->base.width0, .height = src->base.height0, .depth = 1};
+      cache->revision = 0;
+      if (native_transfer_copy_locked(screen, &target, src, &box, &box, &box, false, false, false,
+                                      src->base.format, src->base.format, NULL) ||
+          !native_finish_draws_locked(screen))
+         return;
+      cache->revision = src->revision;
+      cache->address = src->bo.address;
+      cache->header = header;
+   }
+   info->address = cache->bo.address + cache->header;
+   info->pitch = 0;
+   info->twiddled = true;
+   info->fbc = PVR_NATIVE_FBC_8X8;
+}
+
 static bool channel_wrap(unsigned wrap)
 {
    return wrap == PIPE_TEX_WRAP_REPEAT || wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
@@ -9218,7 +9276,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    bool samples_depth = false;
    uint32_t vertex_textures[PVR_NATIVE_SAMPLERS][PVR_NATIVE_TEXTURE_STATE_DWORDS] = {{0}};
    u_foreach_bit(slot, resources->textures.vertex) {
-      if (!native_texture_state(screen, ctx, &ctx->vertex_samplers, slot, vertex_textures[slot]))
+      if (!native_texture_state(screen, ctx, &ctx->vertex_samplers, slot, vertex_textures[slot], false))
          return native_draw_failure("vertex texture view or sampler state");
       const struct pipe_sampler_view *view = ctx->vertex_samplers.textures[slot];
       samples_depth |= view->texture == ctx->depth;
@@ -9230,7 +9288,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    }
    uint32_t geometry_textures[PVR_NATIVE_SAMPLERS][PVR_NATIVE_TEXTURE_STATE_DWORDS] = {{0}};
    u_foreach_bit(slot, resources->geometry_textures) {
-      if (!native_texture_state(screen, ctx, &ctx->geometry_samplers, slot, geometry_textures[slot]))
+      if (!native_texture_state(screen, ctx, &ctx->geometry_samplers, slot, geometry_textures[slot], false))
          return native_draw_failure("geometry texture view or sampler state");
       const struct pipe_sampler_view *view = ctx->geometry_samplers.textures[slot];
       samples_depth |= view->texture == ctx->depth;
@@ -9250,7 +9308,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
                                     resources->fragment_image_end ||
                                     ctx->fragment_uniforms.dwords > PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS;
    u_foreach_bit(slot, resources->textures.fragment) {
-      if (!native_texture_state(screen, ctx, &ctx->fragment_samplers, slot, textures[slot]))
+      if (!native_texture_state(screen, ctx, &ctx->fragment_samplers, slot, textures[slot],
+                                shader_filter.point_unit == slot + 1))
          return native_draw_failure("texture view or sampler state");
       const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[slot];
       samples_depth |= view->texture == ctx->depth;
@@ -12544,6 +12603,7 @@ static void native_screen_destroy(struct pipe_screen *base)
    struct native_screen *screen = (struct native_screen *)base;
    native_finish_draws_locked(screen);
    native_compute_fini(screen);
+   native_compute_free_buffer(screen, &screen->filter_cache.bo);
    if (screen->channel_cache.image) {
       native_compute_free_buffer(screen, &screen->channel_cache.image->bo);
       free(screen->channel_cache.image);
