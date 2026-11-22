@@ -472,7 +472,7 @@ struct native_resource {
    uint32_t clear_color[PVR_NATIVE_COLOR_OUTPUT_DWORDS];
    unsigned write_maps, texture_maps;
    bool pristine_clear, pending_clear, stream_upload, twiddled, depth_texture, scanout_fbc;
-   bool linear_on_export;
+   bool legacy_linear_scanout;
    bool gpu_accessed, depth_compressed;
 #ifdef HAVE_POWERVR
    struct renderonly_scanout *scanout;
@@ -1610,7 +1610,7 @@ static struct pipe_resource *native_resource_create(struct pipe_screen *base,
        (templ->bind & PIPE_BIND_RENDER_TARGET) && native_fbc_modifier_resource(screen, templ)) {
       struct pipe_resource *resource = native_resource_alloc(base, templ, true);
       if (resource) {
-         ((struct native_resource *)resource)->linear_on_export = true;
+         ((struct native_resource *)resource)->legacy_linear_scanout = true;
          return resource;
       }
    }
@@ -1964,8 +1964,9 @@ static bool native_resource_get_handle(struct pipe_screen *base, struct pipe_con
        !native_shareable_color_format(resource->format))
       return false;
    mtx_lock(&screen->mutex);
-   bool ok = native_finish_draws_locked(screen) && native_make_export_linear_locked(screen, res) &&
-             native_materialize_clear(screen, res);
+   bool ok = native_finish_draws_locked(screen) && native_make_export_linear_locked(screen, res);
+   if (ok && (res->pending_clear || (screen->snapshot.active && screen->snapshot.owner == res)))
+      ok = native_materialize_clear(screen, res) && native_finish_draws_locked(screen);
    if (ok && !res->shared) {
       res->shared = native_share_bo(screen, &res->bo, -1);
       ok = res->shared != NULL;
@@ -2000,13 +2001,14 @@ static bool native_resource_get_param(struct pipe_screen *base, struct pipe_cont
                                       unsigned layer, unsigned level, enum pipe_resource_param param,
                                       unsigned usage, uint64_t *value)
 {
-   if (plane || layer || level || !((struct native_resource *)resource)->stride)
+   const struct native_resource *res = (const struct native_resource *)resource;
+   if (plane || layer || level || !res->stride)
       return false;
    switch (param) {
-   case PIPE_RESOURCE_PARAM_STRIDE: *value = ((struct native_resource *)resource)->stride; return true;
+   case PIPE_RESOURCE_PARAM_STRIDE: *value = res->stride; return true;
    case PIPE_RESOURCE_PARAM_OFFSET: *value = 0; return true;
    case PIPE_RESOURCE_PARAM_MODIFIER:
-      *value = ((struct native_resource *)resource)->scanout_fbc && !((struct native_resource *)resource)->linear_on_export ?
+      *value = !res->legacy_linear_scanout && res->scanout_fbc ?
          PVR_FORMAT_MOD_FBCDC_16X4_V13 : DRM_FORMAT_MOD_LINEAR;
       return true;
    case PIPE_RESOURCE_PARAM_NPLANES: *value = 1; return true;
@@ -2220,6 +2222,9 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    }
 #ifdef HAVE_POWERVR
    ready = ready && native_wait_shared(res, usage & PIPE_MAP_WRITE ? POLLOUT : POLLIN);
+   /* Keep a CPU mapping valid if another context later exports the image. */
+   if (ready && res->legacy_linear_scanout)
+      ready = native_make_export_linear_locked(screen, res);
 #endif
    if (ready && screen->snapshot.active && screen->snapshot.owner == res)
       ready = native_materialize_clear(screen, res);
@@ -7294,7 +7299,7 @@ native_compute_free_buffer(struct native_screen *screen, struct pvr_native_bo *b
 static bool
 native_make_export_linear_locked(struct native_screen *screen, struct native_resource *res)
 {
-   if (!res->linear_on_export)
+   if (!res->legacy_linear_scanout || !res->scanout_fbc)
       return true;
    assert(!res->shared && !res->scanout && res->scanout_fbc);
    if (!res->pending_clear || (screen->snapshot.active && screen->snapshot.owner == res)) {
@@ -7312,13 +7317,15 @@ native_make_export_linear_locked(struct native_screen *screen, struct native_res
          res->bo = plain.bo;
          plain.bo = old;
       }
-      if (!native_compute_free_buffer(screen, &plain.bo) || !ok)
+      if (!native_compute_free_buffer(screen, &plain.bo))
+         screen->lost = true;
+      if (!ok)
          return false;
    }
-   res->linear_on_export = res->scanout_fbc = false;
+   res->scanout_fbc = false;
    res->compression_header = 0;
    res->revision = ++screen->resource_revision;
-   return true;
+   return !screen->lost;
 }
 #endif
 
@@ -11340,6 +11347,13 @@ native_compute_decompress(struct pipe_context *base, struct native_resource *ima
 {
    struct native_screen *screen = (struct native_screen *)base->screen;
    mtx_lock(&screen->mutex);
+#ifdef HAVE_POWERVR
+   if (image->legacy_linear_scanout && image->scanout_fbc) {
+      bool ok = native_finish_draws_locked(screen) && native_make_export_linear_locked(screen, image);
+      mtx_unlock(&screen->mutex);
+      return ok;
+   }
+#endif
    bool compressed = image->compression_header != 0;
    mtx_unlock(&screen->mutex);
    if (!compressed)
