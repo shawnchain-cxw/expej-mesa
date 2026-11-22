@@ -443,6 +443,8 @@ struct native_depth_slice {
 
 struct native_resource {
    struct pipe_resource base;
+   struct pvr_native_bo scalar_image;
+   uint64_t scalar_revision;
    struct pvr_native_bo bo;
    unsigned stride;
    size_t image_layer_stride;
@@ -646,6 +648,7 @@ static bool native_finish_draws_locked(struct native_screen *screen);
 static bool native_wait_vertex_buffers_locked(struct native_screen *screen);
 static void native_flush(struct pipe_context *base, struct pipe_fence_handle **fence, unsigned flags);
 static bool native_copy_color(struct pipe_context *base, struct pipe_resource *dst, struct pipe_resource *src);
+static bool native_compute_free_buffer(struct native_screen *screen, struct pvr_native_bo *bo);
 static bool native_copy_color_region(struct native_screen *screen, struct native_resource *dst,
                                        struct native_resource *src, const struct pipe_box *box);
 static bool native_compute_decompress(struct pipe_context *base, struct native_resource *image);
@@ -1689,6 +1692,11 @@ static void native_resource_destroy(struct pipe_screen *base, struct pipe_resour
       renderonly_scanout_destroy(res->scanout, screen->ro);
 #endif
    mtx_lock(&screen->mutex);
+   if (res->scalar_image.handle) {
+      native_finish_draws_locked(screen);
+      if (!native_compute_free_buffer(screen, &res->scalar_image))
+         screen->lost = true;
+   }
    if (screen->snapshot_copy.target == res)
       screen->snapshot_copy.target = NULL;
    if (screen->snapshot.owner == res) {
@@ -5467,6 +5475,33 @@ static bool native_texture_state(struct native_screen *screen, const struct nati
       info.swizzle[i] = native_sampler_swizzle(view->format, info.swizzle[i]);
       if (info.swizzle[i] == PIPE_SWIZZLE_0 || info.swizzle[i] == PIPE_SWIZZLE_1)
          info.swizzle[i] ^= 1; /* Hardware encodes constant one before zero. */
+   }
+   /* The ordinary view remains authoritative for rendering, external users,
+    * border samples and reinterpretation. A scalar view is identical only
+    * while the proven RGBX upload still owns this private resource. */
+   bool scalar = !weighted && !snapshot && bindings == &ctx->fragment_samplers && ctx->fs && ctx->vs && tex->scalar_revision &&
+      tex->scalar_revision == tex->revision && tex->compression_header &&
+      !tex->pending_clear && !tex->texture_maps && !tex->write_maps &&
+      view->format == tex->base.format && view->target == PIPE_TEXTURE_2D &&
+      !view->is_tex2d_from_buf && !view->u.tex.first_level && !view->u.tex.last_level &&
+      !view->u.tex.first_layer && !view->u.tex.last_layer &&
+      !(info.wrap_s & 4) && !(info.wrap_t & 4) &&
+      !sampler->compare_mode && !ctx->vs->info.writes_memory &&
+      !ctx->fs->info.writes_memory && !ctx->gs && !ctx->tcs && !ctx->tes;
+#ifdef HAVE_POWERVR
+   scalar &= !tex->shared && !tex->scanout;
+#endif
+   for (unsigned i = 0; scalar && i < ARRAY_SIZE(screen->render.batch.colors); i++)
+      scalar &= screen->render.batch.colors[i] != tex;
+   if (scalar) {
+      info.address = tex->scalar_image.address;
+      info.format = PIPE_FORMAT_R8_UNORM;
+      info.pitch = 0;
+      info.fbc = PVR_NATIVE_FBC_NONE;
+      info.twiddled = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(info.swizzle); ++i)
+         if (info.swizzle[i] <= PIPE_SWIZZLE_Z)
+            info.swizzle[i] = PIPE_SWIZZLE_X;
    }
    if (weighted && !snapshot && view->format == tex->base.format)
       native_filtered_texture_locked(screen, tex, &info);
@@ -10682,6 +10717,46 @@ static bool native_color_blit_locked(struct native_screen *screen, struct native
           native_submit_draws_locked(screen);
 }
 
+/* A completed private linear-to-RGBX copy provides all three logical
+ * channels. Keep a compact sampler image only if every texel proves equal.
+ * Published views are immutable; later writes use the original storage. */
+static void native_cache_scalar_upload(struct native_screen *screen, struct native_resource *dst,
+                                       const struct native_resource *src)
+{
+   if (dst->scalar_image.handle || !dst->compression_header || !src->bo.map ||
+       src->twiddled || src->compression_header || src->pending_clear || src->write_maps ||
+       dst->base.target != PIPE_TEXTURE_2D || src->base.target != PIPE_TEXTURE_2D ||
+       dst->base.last_level || src->base.last_level || dst->base.nr_samples > 1 ||
+       src->base.nr_samples > 1 || src->base.format != dst->base.format ||
+       dst->base.flags != PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY ||
+       (dst->base.format != PIPE_FORMAT_R8G8B8X8_UNORM && dst->base.format != PIPE_FORMAT_B8G8R8X8_UNORM))
+      return;
+#ifdef HAVE_POWERVR
+   if (dst->shared || dst->scanout || src->shared || src->scanout)
+      return;
+#endif
+   unsigned w = dst->base.width0, h = dst->base.height0;
+   if (w < 32 || h < 32 || !util_is_power_of_two_nonzero(w) || !util_is_power_of_two_nonzero(h) ||
+       (uint64_t)w * h > 1024 * 1024 || src->stride < w * 4)
+      return;
+   for (unsigned y = 0; y < h; y++) {
+      const uint8_t *row = (const uint8_t *)src->bo.map + (size_t)y * src->stride;
+      for (unsigned x = 0; x < w; x++, row += 4)
+         if (row[0] != row[1] || row[0] != row[2])
+            return;
+   }
+   if (native_create_resource_bo_locked(screen, &dst->scalar_image, align(w * h, page_size),
+                                        DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
+      return;
+   uint8_t *image = dst->scalar_image.map;
+   for (unsigned y = 0; y < h; y++) {
+      const uint8_t *row = (const uint8_t *)src->bo.map + (size_t)y * src->stride;
+      for (unsigned x = 0; x < w; x++)
+         image[native_twiddled_index(x, y, MIN2(w, h))] = row[4 * x];
+   }
+   dst->scalar_revision = dst->revision;
+}
+
 static bool native_copy_color(struct pipe_context *base, struct pipe_resource *dst, struct pipe_resource *src)
 {
    if (dst == src || !native_owns_resource(base->screen, dst) || !native_owns_resource(base->screen, src) ||
@@ -10703,6 +10778,8 @@ static bool native_copy_color(struct pipe_context *base, struct pipe_resource *d
    bool copied = native_finish_draws_locked(screen) &&
                  native_color_blit_locked(screen, &copy, dst, src, false) &&
                  native_finish_draws_locked(screen);
+   if (copied)
+      native_cache_scalar_upload(screen, target, source);
    screen->lost = !copied;
    mtx_unlock(&screen->mutex);
    native_color_blit_fini(&copy);
