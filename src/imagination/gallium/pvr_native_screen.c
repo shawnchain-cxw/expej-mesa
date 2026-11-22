@@ -7040,7 +7040,10 @@ static bool native_submit_draws_locked(struct native_screen *screen)
     * over a separate PR command. Both streams must include identical
     * attachment loads, stores and snapshot reload state.
     */
-   if (draw_count <= 3 && !batch->depth && !batch->reads_color && !batch->flags &&
+   /* A destination read in the pixel shader still uses tile-local color
+    * when pixel merging is disabled. The command comparison includes its
+    * actual attachment load and partial-render restore state. */
+   if (draw_count <= 3 && !batch->depth && !batch->flags &&
        !batch->external_shader_writes && batch->geometry_can_overlap &&
        !memcmp(commands->fragment, commands->partial_fragment, sizeof(commands->fragment)))
       batch->flags |= DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE;
@@ -10562,7 +10565,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
     * makes the initial color unobservable, so retain the ordinary partial
     * render program for the final kick as well. The KMD can then share
     * the command while preserving the distinct completion signals. */
-   if (overwrite_color)
+   if (overwrite_color || copy_store.maxx)
       memcpy(commands.fragment, commands.partial_fragment, sizeof(commands.fragment));
    if (copy_store.maxx) {
       commands.fragment[88] &= ~BITFIELD_BIT(17);
