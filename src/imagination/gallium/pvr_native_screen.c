@@ -6171,7 +6171,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
           variant->fixed_point_size == fixed_point_size &&
           variant->filter.varying == filter.varying &&
           variant->filter.point_unit == filter.point_unit &&
-          variant->filter.box_sums == filter.box_sums &&
+          variant->filter.box_mode == filter.box_mode &&
           variant->filter.extent[0] == filter.extent[0] &&
           variant->filter.extent[1] == filter.extent[1]))
          break;
@@ -6370,17 +6370,17 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
       nir_opt_copy_prop(packed);
       nir_opt_cse(packed);
       nir_opt_dce(packed);
-      if (pvr_point_filter(packed, filter.extent, filter.box_sums, &variant->compiled.box) &&
+      if (pvr_point_filter(packed, filter.extent, filter.box_mode, &variant->compiled.box) &&
           (!pvr_native_compile_graphics(screen->compiler, ctx->vs, ctx->gs, packed, geometry_query,
                                        ordered_xfb, layered, depth_clamp, ve->formats, vd, fd, ctx->blend,
-                                       color, filter.box_sums ? -1 : texture_alpha,
-                                       !filter.box_sums && normalized_samples, lod_crossover,
+                                       color, filter.box_mode ? -1 : texture_alpha,
+                                       !filter.box_mode && normalized_samples, lod_crossover,
                                        single_level_filter, &shadow, halfz, points, flip_point_coord,
                                        fixed_point_size, stipple, NULL, true, NULL, &variant->compiled.vs,
                                        &variant->compiled.gs, &variant->compiled.fs, &variant->compiled.resources) ||
            !native_shader_layout(&variant->compiled, ve, inline_vd, inline_fd)))
          native_free_shader_pair(&variant->compiled);
-      variant->compiled.samples_box_sums = variant->compiled.vs && filter.box_sums;
+      variant->compiled.samples_box_sums = variant->compiled.vs && filter.box_mode;
       ralloc_free(packed);
    }
    if (!variant->compiled.vs &&
@@ -8967,7 +8967,15 @@ static bool native_fill_box_sums(const struct native_resource *src, const struct
    const unsigned width = src->base.width0, height = src->base.height0;
    const uint8_t *pixels = src->bo.map;
    const unsigned shift = util_logbase2_ceil(box->width * box->height);
-   uint8_t *low = destination + (size_t)pitch * height;
+   const bool single_plane = box->store_scale != 0.0f;
+   uint8_t values[PVR_POINT_MAX_READS * 255 + 1];
+   if (single_plane) {
+      for (unsigned i = 0; i <= 255 * box->width * box->height; i++) {
+         float product = i * box->store_scale;
+         values[i] = MIN2(255.0, floor(product * 255.0 + 0.5));
+      }
+   }
+   uint8_t *low = single_plane ? NULL : destination + (size_t)pitch * height;
    uint16_t (*columns)[4] = calloc(width, sizeof(*columns));
    if (!columns)
       return false;
@@ -8990,14 +8998,19 @@ static bool native_fill_box_sums(const struct native_resource *src, const struct
          unsigned right = box_index((int)(x + box->width) + box->left, width, key->wrap[0]);
          for (unsigned c = 0; c < 4; ++c) {
             unsigned value = sum[key->swizzle[c]];
-            destination[4 * x + c] = value >> shift;
-            low[4 * x + c] = value & BITFIELD_MASK(shift);
+            if (single_plane) {
+               destination[4 * x + c] = values[value];
+            } else {
+               destination[4 * x + c] = value >> shift;
+               low[4 * x + c] = value & BITFIELD_MASK(shift);
+            }
          }
          for (unsigned c = 0; c < 4; ++c)
             sum[c] = sum[c] - columns[left][c] + columns[right][c];
       }
       destination += pitch;
-      low += pitch;
+      if (low)
+         low += pitch;
       unsigned top = box_index((int)y + box->top, height, key->wrap[1]);
       unsigned bottom = box_index((int)(y + box->height) + box->top, height, key->wrap[1]);
       const uint8_t *drop = pixels + top * src->stride, *add = pixels + bottom * src->stride;
@@ -9038,7 +9051,8 @@ static bool native_box_texture_locked(struct native_screen *screen, const struct
       if (ctx->color[i] == &src->base || (screen->render.batch.count && screen->render.batch.colors[i] == src))
          return false;
    unsigned width = src->base.width0, height = src->base.height0;
-   unsigned pitch = align(width * 4, 64), plane_height = 2 * height;
+   bool single_plane = box->store_scale != 0.0f;
+   unsigned pitch = align(width * 4, 64), plane_height = single_plane ? height : 2 * height;
    if (plane_height > 2048 || !pvr_native_fbc_extent_supported(width, plane_height) ||
        !PVR_HAS_FEATURE(&screen->info, tpu_image_state_v2) ||
        PVR_GET_FEATURE_VALUE(&screen->info, fbcdc_algorithm, 0) != 50 ||
@@ -9105,7 +9119,8 @@ static bool native_box_texture_locked(struct native_screen *screen, const struct
    }
    const struct pvr_native_texture_info info = {
       .address = cache->bo.address + cache->header, .width = width, .height = plane_height,
-      .levels = 1, .samples = 1, .format = PIPE_FORMAT_R8G8B8A8_UINT,
+      .levels = 1, .samples = 1,
+      .format = single_plane ? PIPE_FORMAT_R8G8B8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UINT,
       .twiddled = true, .fbc = PVR_NATIVE_FBC_8X8,
       .swizzle = {0, 1, 2, 3}, .wrap_s = native_wrap(sampler->wrap_s), .wrap_t = native_wrap(sampler->wrap_t),
    };
@@ -9504,10 +9519,21 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
                                                               vertex, fragment, shader_filter);
    uint32_t summed_texture[PVR_NATIVE_TEXTURE_STATE_DWORDS];
    bool use_box = false;
-   if (pair && shader_filter.point_unit && pair->box.width &&
-       native_box_texture_locked(screen, ctx, shader_filter.point_unit - 1, &pair->box, summed_texture)) {
+   struct pvr_point_box box = pair ? pair->box : (struct pvr_point_box){0};
+   /* This path stores the same byte as the terminal USC U8888 pack. Keep
+    * unrounded sums for blending, coverage and higher precision targets. */
+   const struct pipe_blend_state *blend_state = ctx->blend;
+   if (color_count != 1 || primary != 0 || samples != 1 ||
+       color_layout.formats[0] != PIPE_FORMAT_R8G8B8A8_UNORM ||
+       util_format_is_srgb(surfaces[0].format) || (ctx->dsa && ctx->dsa->alpha_enabled) ||
+       (blend_state && (blend_state->rt[0].blend_enable || blend_state->logicop_enable ||
+                        blend_state->advanced_blend_func || blend_state->alpha_to_coverage ||
+                        blend_state->alpha_to_one)))
+      box.store_scale = 0.0f;
+   if (shader_filter.point_unit && box.width &&
+       native_box_texture_locked(screen, ctx, shader_filter.point_unit - 1, &box, summed_texture)) {
       struct pvr_native_filter_draw_key summed = shader_filter;
-      summed.box_sums = true;
+      summed.box_mode = box.store_scale ? PVR_BOX_UNORM8 : PVR_BOX_SUMS;
       struct native_shader_pair *alternate = native_select_shader_pair(screen, ctx, halfz, raster_topology,
                                                                        depth_clamp, &color_layout,
                                                                        vertex, fragment, summed);

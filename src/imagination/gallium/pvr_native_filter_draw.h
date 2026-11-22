@@ -7,11 +7,13 @@
 
 /* Describe an affine varying and the texture state used to prove that its
  * samples along one or both axes lie on the texel-center grid. */
+enum pvr_native_box_mode { PVR_BOX_NONE, PVR_BOX_SUMS, PVR_BOX_UNORM8 };
+
 struct pvr_native_filter_draw_key {
    unsigned varying;
    unsigned extent[2];
    unsigned point_unit;
-   bool box_sums;
+   enum pvr_native_box_mode box_mode;
 };
 
 static inline const nir_variable *

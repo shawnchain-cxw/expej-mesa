@@ -13,6 +13,7 @@ enum { PVR_POINT_MAX_READS = 32 };
 struct pvr_point_box {
    int left, top;
    unsigned width, height;
+   float store_scale;
 };
 
 struct pvr_point_read {
@@ -121,8 +122,29 @@ pvr_point_sampler(const nir_shader *fs)
    return count >= 4 ? unit : 0;
 }
 
+/* Only move an 8-bit color pack when every possible weighted sum has an
+ * unambiguous nearest byte. Keep a margin around half-integers for the
+ * hardware packer's scale and tie behavior. Compute the shader's original
+ * FP32 product first; the comparison uses double to avoid another round. */
+static inline float
+pvr_point_store_scale(float scale, unsigned count)
+{
+   if (!(scale > 0.0f) || !isfinite(scale))
+      return 0.0f;
+   for (unsigned i = 0; i <= 255 * count; ++i) {
+      float product = i * scale;
+      double byte = product * 255.0;
+      if (byte >= 255.0)
+         break;
+      if (fabs(byte - (floor(byte) + 0.5)) <= 1.0 / 256.0)
+         return 0.0f;
+   }
+   return scale;
+}
+
 static inline bool
-pvr_point_filter(nir_shader *fs, const unsigned extent[2], bool cached, struct pvr_point_box *box)
+pvr_point_filter(nir_shader *fs, const unsigned extent[2], enum pvr_native_box_mode mode,
+                 struct pvr_point_box *box)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(fs);
    nir_block *block = nir_start_block(impl);
@@ -204,12 +226,14 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2], bool cached, struct p
    /* Duplicate offsets were rejected above, so area proves full coverage. */
    if ((right - left + 1) * (bottom - top + 1) == (int)count)
       *box = (struct pvr_point_box){left, top, right - left + 1, bottom - top + 1};
-   if (cached && !box->width)
+   if (box->width)
+      box->store_scale = pvr_point_store_scale(weights[0] / 255.0f, count);
+   if ((mode && !box->width) || (mode == PVR_BOX_UNORM8 && !box->store_scale))
       return false;
 
    struct pvr_point_group groups[PVR_POINT_MAX_READS];
    unsigned group_count = 0, saved = 0;
-   while (!cached) {
+   while (!mode) {
       unsigned best = 0;
       int best_x = 0, best_y = 0;
       bool best_pair_x = false, best_pair_y = false;
@@ -245,7 +269,7 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2], bool cached, struct p
       saved += util_bitcount(best) - 1;
       group_count++;
    }
-   if (!cached && saved < 3)
+   if (!mode && saved < 3)
       return false;
 
    /* The draw proof places UV on the texel-center lattice. A small
@@ -257,7 +281,12 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2], bool cached, struct p
    nir_intrinsic_instr *output = (nir_intrinsic_instr *)store;
    b.cursor = nir_before_instr(&output->instr);
    nir_def *sum;
-   if (cached) {
+   if (mode == PVR_BOX_UNORM8) {
+      nir_tex_instr *tex = nir_instr_as_tex(nir_instr_clone(fs, &reads[0].tex->instr));
+      tex->src[0].src = nir_src_for_ssa(uv);
+      nir_builder_instr_insert(&b, &tex->instr);
+      sum = &tex->def;
+   } else if (mode == PVR_BOX_SUMS) {
       /* The two byte planes contain disjoint bits of the exact sum. Both
        * positions stay on texel centers in the double-height image. */
       nir_def *x = nir_channel(&b, uv, 0);
@@ -303,7 +332,8 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2], bool cached, struct p
       }
       sum = nir_fadd(&b, acc[0], acc[1]);
    }
-   sum = nir_fmul(&b, nir_imm_float(&b, weights[0] / 255.0f), sum);
+   if (mode != PVR_BOX_UNORM8)
+      sum = nir_fmul(&b, nir_imm_float(&b, weights[0] / 255.0f), sum);
    nir_def *outputs[4];
    for (unsigned c = 0; c < 4; c++)
       outputs[c] = (mask & (1u << c)) ? nir_channel(&b, sum, c) :
