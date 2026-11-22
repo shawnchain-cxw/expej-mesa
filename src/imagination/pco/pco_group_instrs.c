@@ -10699,6 +10699,11 @@ static bool rename_iterator_suffix(pco_igrp *target, pco_ref old, unsigned first
 {
    unsigned live = BITFIELD_MASK(pco_ref_get_chans(old));
    for (pco_igrp *g = pco_next_igrp(target); g; g = pco_next_igrp(g)) {
+      /* After the last old word is overwritten, later operations cannot
+       * reference the relocated result. Its padding was outside the whole
+       * function's original allocation, including repeated pixel loads. */
+      if (!live)
+         return true;
       if (g->hdr.alutype != PCO_ALUTYPE_MAIN || g->hdr.cc != PCO_CC_E1_ZX || g->hdr.atom)
          return false;
       pco_foreach_phase_in_igrp (g, phase) {
