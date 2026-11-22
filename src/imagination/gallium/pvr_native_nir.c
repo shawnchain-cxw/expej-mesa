@@ -2,6 +2,7 @@
 
 /* Copyright (c) 2026 Shawn Chain (Expej modifications) */
 #include "pvr_native_nir.h"
+#include "pvr_native_filter_draw.h"
 
 #include <math.h>
 #include "pvr_native_render.h"
@@ -406,6 +407,84 @@ static bool native_lower_shadow(nir_builder *b, nir_instr *instr, void *data)
    }
    nir_def_replace(&tex->def, result);
    return true;
+}
+
+/* Move a relaxed vector sum through smooth interpolation, including sums
+ * assembled from components in several packed varying slots. The shader
+ * linker removes producer outputs no longer consumed by the fragment stage. */
+static bool native_link_affine_components(nir_shader *vs, nir_shader *fs)
+{
+   nir_function_impl *vi = nir_shader_get_entrypoint(vs), *fi = nir_shader_get_entrypoint(fs);
+   if (vs->info.has_transform_feedback_varyings || vs->info.float_controls_execution_mode ||
+       fs->info.float_controls_execution_mode || !exec_list_is_singular(&vi->body) ||
+       !exec_list_is_singular(&fi->body))
+      return false;
+   nir_foreach_instr(instr, nir_start_block(fi)) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *add = nir_instr_as_alu(instr);
+      unsigned n = add->def.num_components;
+      if (add->op != nir_op_fadd || add->fp_math_ctrl || n < 2 || n > 4 || add->def.bit_size != 32)
+         continue;
+      nir_scalar values[2][4] = {0};
+      unsigned precision = 0;
+      bool valid = true;
+      for (unsigned k = 0; valid && k < 2; k++) {
+         for (unsigned c = 0; valid && c < n; c++) {
+            nir_scalar src = nir_scalar_resolved(add->src[k].src.ssa, add->src[k].swizzle[c]);
+            nir_instr *def = nir_def_instr(src.def);
+            if (def->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(def)->intrinsic != nir_intrinsic_load_deref) {
+               valid = false;
+               break;
+            }
+            nir_deref_instr *d = nir_src_as_deref(nir_instr_as_intrinsic(def)->src[0]);
+            if (d->deref_type != nir_deref_type_var || d->var->data.mode != nir_var_shader_in ||
+                d->var->data.location < VARYING_SLOT_VAR0 || d->var->data.location_frac ||
+                d->var->data.interpolation != INTERP_MODE_SMOOTH || d->var->data.invariant ||
+                d->var->data.centroid || d->var->data.sample || d->var->data.patch ||
+                d->var->data.per_primitive || d->var->data.explicit_interpolation ||
+                (precision && precision != d->var->data.precision)) {
+               valid = false;
+               break;
+            }
+            precision = d->var->data.precision;
+            const nir_intrinsic_instr *store = pvr_native_filter_output(vs, d->var->data.location);
+            if (!store || src.comp >= store->src[1].ssa->num_components ||
+                nir_src_as_deref(store->src[0])->var->data.invariant) {
+               valid = false;
+               break;
+            }
+            values[k][c] = nir_get_scalar(store->src[1].ssa, src.comp);
+         }
+      }
+      if (!valid)
+         continue;
+      unsigned slot = VARYING_SLOT_VAR0;
+      uint64_t occupied = vs->info.outputs_written | fs->info.inputs_read;
+      while (slot < MIN2(VARYING_SLOT_MAX, 64) && (occupied & BITFIELD64_BIT(slot)))
+         ++slot;
+      if (slot >= MIN2(VARYING_SLOT_MAX, 64))
+         continue;
+      const struct glsl_type *type = glsl_vector_type(GLSL_TYPE_FLOAT, n);
+      nir_variable *out = nir_create_variable_with_location(vs, nir_var_shader_out, slot, type);
+      nir_variable *in = nir_create_variable_with_location(fs, nir_var_shader_in, slot, type);
+      out->data.interpolation = in->data.interpolation = INTERP_MODE_SMOOTH;
+      out->data.precision = in->data.precision = precision;
+      nir_builder v = nir_builder_at(nir_after_block_before_jump(nir_start_block(vi)));
+      nir_def *channels[4];
+      for (unsigned c = 0; c < n; c++)
+         channels[c] = nir_fadd(&v, nir_channel(&v, values[0][c].def, values[0][c].comp),
+                                nir_channel(&v, values[1][c].def, values[1][c].comp));
+      nir_store_var(&v, out, nir_vec(&v, channels, n), BITFIELD_MASK(n));
+      nir_builder f = nir_builder_at(nir_before_instr(instr));
+      nir_def_replace(&add->def, nir_load_var(&f, in));
+      nir_opt_dce(fs);
+      nir_shader_gather_info(vs, vi);
+      nir_shader_gather_info(fs, fi);
+      return true;
+   }
+   return false;
 }
 
 static bool native_pixel_merge_safe(nir_shader *shader)
@@ -2500,6 +2579,8 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    pco_data *output = geom ? &g : &v;
    v.vs.writes_uvs_inputs = v.vs.omit_default_point_size = geom != NULL;
    nir_shader *frag = nir_shader_clone(scratch, fragment);
+   if (!geom && !layered && !stipple && !points && !ordered_xfb)
+      native_link_affine_components(vert, frag);
    if (geom)
       nir_lower_sysvals_to_varyings(frag, &(nir_lower_sysvals_to_varyings_options){.primitive_id = true});
    if (nir_shader_intrinsics_pass(frag, lower_fragment_layer, nir_metadata_control_flow, NULL)) {
