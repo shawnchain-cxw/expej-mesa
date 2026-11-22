@@ -472,6 +472,7 @@ struct native_resource {
    uint32_t clear_color[PVR_NATIVE_COLOR_OUTPUT_DWORDS];
    unsigned write_maps, texture_maps;
    bool pristine_clear, pending_clear, stream_upload, twiddled, depth_texture, scanout_fbc;
+   bool linear_on_export;
    bool gpu_accessed, depth_compressed;
 #ifdef HAVE_POWERVR
    struct renderonly_scanout *scanout;
@@ -668,6 +669,10 @@ static bool native_copy_color_region(struct native_screen *screen, struct native
                                        struct native_resource *src, const struct pipe_box *box);
 static bool native_compute_decompress(struct pipe_context *base, struct native_resource *image);
 static bool native_make_depth_plain_locked(struct native_screen *screen, struct native_resource *res);
+#ifdef HAVE_POWERVR
+static bool native_make_export_linear_locked(struct native_screen *screen, struct native_resource *res);
+static bool native_fbc_modifier_resource(const struct native_screen *screen, const struct pipe_resource *templ);
+#endif
 static struct native_resource native_mip_color_view(struct native_resource *res, unsigned level);
 static int native_transfer_mips_locked(struct native_screen *screen, struct native_resource *res,
                                        unsigned first, unsigned last, unsigned fixed_from);
@@ -1599,6 +1604,17 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
 static struct pipe_resource *native_resource_create(struct pipe_screen *base,
                                                      const struct pipe_resource *templ)
 {
+#ifdef HAVE_POWERVR
+   struct native_screen *screen = (struct native_screen *)base;
+   if (!screen->ro && (templ->bind & PIPE_BIND_SCANOUT) &&
+       (templ->bind & PIPE_BIND_RENDER_TARGET) && native_fbc_modifier_resource(screen, templ)) {
+      struct pipe_resource *resource = native_resource_alloc(base, templ, true);
+      if (resource) {
+         ((struct native_resource *)resource)->linear_on_export = true;
+         return resource;
+      }
+   }
+#endif
    return native_resource_alloc(base, templ, false);
 }
 
@@ -1670,7 +1686,7 @@ static struct pipe_resource *native_resource_create_with_modifiers(struct pipe_s
     * consumers that carry modifiers through signed EGL attributes.
     * Use the negotiated linear layout for these explicit scanout requests. */
    if (linear && !screen->ro && (templ->bind & PIPE_BIND_SCANOUT))
-      return native_resource_create(base, templ);
+      return native_resource_alloc(base, templ, false);
 
    if (fbc && native_fbc_modifier_resource(screen, templ)) {
       /* Keep negotiated buffers exportable even when legacy GBM does not
@@ -1681,7 +1697,7 @@ static struct pipe_resource *native_resource_create_with_modifiers(struct pipe_s
       if (res)
          return res;
    }
-   return linear ? native_resource_create(base, templ) : NULL;
+   return linear ? native_resource_alloc(base, templ, false) : NULL;
 }
 #endif
 
@@ -1948,7 +1964,8 @@ static bool native_resource_get_handle(struct pipe_screen *base, struct pipe_con
        !native_shareable_color_format(resource->format))
       return false;
    mtx_lock(&screen->mutex);
-   bool ok = native_finish_draws_locked(screen) && native_materialize_clear(screen, res);
+   bool ok = native_finish_draws_locked(screen) && native_make_export_linear_locked(screen, res) &&
+             native_materialize_clear(screen, res);
    if (ok && !res->shared) {
       res->shared = native_share_bo(screen, &res->bo, -1);
       ok = res->shared != NULL;
@@ -1989,7 +2006,7 @@ static bool native_resource_get_param(struct pipe_screen *base, struct pipe_cont
    case PIPE_RESOURCE_PARAM_STRIDE: *value = ((struct native_resource *)resource)->stride; return true;
    case PIPE_RESOURCE_PARAM_OFFSET: *value = 0; return true;
    case PIPE_RESOURCE_PARAM_MODIFIER:
-      *value = ((struct native_resource *)resource)->scanout_fbc ?
+      *value = ((struct native_resource *)resource)->scanout_fbc && !((struct native_resource *)resource)->linear_on_export ?
          PVR_FORMAT_MOD_FBCDC_16X4_V13 : DRM_FORMAT_MOD_LINEAR;
       return true;
    case PIPE_RESOURCE_PARAM_NPLANES: *value = 1; return true;
@@ -7264,6 +7281,41 @@ native_compute_free_buffer(struct native_screen *screen, struct pvr_native_bo *b
       util_vma_heap_free(&screen->general, address, size);
    return true;
 }
+
+#ifdef HAVE_POWERVR
+/* A legacy handle always describes a linear image. Until the first export
+ * the private color buffer can use lossless compression. Move the contents
+ * once, before a consumer can retain a reference to the backing BO. */
+static bool
+native_make_export_linear_locked(struct native_screen *screen, struct native_resource *res)
+{
+   if (!res->linear_on_export)
+      return true;
+   assert(!res->shared && !res->scanout && res->scanout_fbc);
+   if (!res->pending_clear || (screen->snapshot.active && screen->snapshot.owner == res)) {
+      struct native_resource plain = { .base = res->base, .stride = res->stride };
+      size_t size = align((size_t)res->stride * res->base.height0, page_size);
+      if (native_create_resource_bo_locked(screen, &plain.bo, size, DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
+         return false;
+      const struct pipe_box box = { .width = res->base.width0, .height = res->base.height0, .depth = 1 };
+      bool ok = native_materialize_clear(screen, res) &&
+                !native_transfer_copy_locked(screen, &plain, res, &box, &box, &box,
+                                             false, false, false, res->base.format, res->base.format, NULL) &&
+                native_finish_draws_locked(screen);
+      if (ok) {
+         struct pvr_native_bo old = res->bo;
+         res->bo = plain.bo;
+         plain.bo = old;
+      }
+      if (!native_compute_free_buffer(screen, &plain.bo) || !ok)
+         return false;
+   }
+   res->linear_on_export = res->scanout_fbc = false;
+   res->compression_header = 0;
+   res->revision = ++screen->resource_revision;
+   return true;
+}
+#endif
 
 /* Materialize the original bytes before CPU access. An RGBA8 fetch of the
  * four stored bytes avoids converting X8U24 to float and rounding it back.
