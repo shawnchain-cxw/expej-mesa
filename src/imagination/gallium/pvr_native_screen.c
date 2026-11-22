@@ -13444,6 +13444,7 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    caps->depth_clip_disable = true;
    caps->vertex_input_alignment = PIPE_VERTEX_INPUT_ALIGNMENT_4BYTE;
    caps->max_vertex_buffers = PVR_NATIVE_VERTEX_STREAMS;
+   caps->prefer_immutable_client_vertex_buffers = true;
    caps->max_vertex_attrib_stride = 2048;
    caps->max_constant_buffer_size = PVR_NATIVE_UBO_MAX_BYTES;
    caps->constant_buffer_offset_alignment = sizeof(uint32_t);

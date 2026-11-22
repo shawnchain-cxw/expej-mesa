@@ -157,9 +157,20 @@ enum {
    VB_NUM = 3
 };
 
+struct u_vbuf_client_cache {
+   unsigned allocated;
+   struct u_vbuf_client_slot {
+      unsigned observed_size, sample[3], cooldown;
+      unsigned offset, size;
+      uint8_t *snapshot;
+      struct pipe_resource *buffer;
+   } slots[PIPE_MAX_ATTRIBS];
+};
+
 struct u_vbuf {
    struct u_vbuf_caps caps;
    bool has_signed_vb_offset;
+   struct u_vbuf_client_cache *client_cache;
 
    struct pipe_context *pipe;
    struct translate_cache *translate_cache;
@@ -360,6 +371,8 @@ u_vbuf_create(struct pipe_context *pipe, struct u_vbuf_caps *caps)
 
    mgr->caps = *caps;
    mgr->pipe = pipe;
+   if (pipe->screen->caps.prefer_immutable_client_vertex_buffers)
+      mgr->client_cache = CALLOC_STRUCT(u_vbuf_client_cache);
    if (caps->rewrite_ubyte_ibs || caps->rewrite_restart_index ||
        /* require all but patches */
        ((caps->supported_prim_modes & caps->supported_restart_modes & BITFIELD_MASK(MESA_PRIM_COUNT))) !=
@@ -442,6 +455,14 @@ void u_vbuf_destroy(struct u_vbuf *mgr)
 {
    mgr->pipe->set_vertex_buffers(mgr->pipe, 0, NULL);
 
+   if (mgr->client_cache) {
+      for (unsigned i = 0; i < ARRAY_SIZE(mgr->client_cache->slots); ++i) {
+         struct u_vbuf_client_slot *slot = &mgr->client_cache->slots[i];
+         pipe_resource_reference(&slot->buffer, NULL);
+         FREE(slot->snapshot);
+      }
+      FREE(mgr->client_cache);
+   }
    if (mgr->pc)
       util_primconvert_destroy(mgr->pc);
 
@@ -1133,6 +1154,83 @@ get_upload_offset_size(struct u_vbuf *mgr,
 }
 
 
+/* Client pointers carry no generation or invalidation notification. Samples
+ * only decide whether to spend time on a snapshot; reuse always compares
+ * every byte. A previously submitted immutable buffer is never modified. */
+static bool
+u_vbuf_match_client_array(struct u_vbuf *mgr, unsigned index, const uint8_t *data,
+                          unsigned size, unsigned offset, struct pipe_vertex_buffer *vb)
+{
+   enum { max_range = 2 * 1024 * 1024, max_cache = 8 * 1024 * 1024 };
+   struct u_vbuf_client_cache *cache = mgr->client_cache;
+   if (!cache || size < 16 * 1024 || size > max_range || offset > max_range - size)
+      return false;
+
+   struct u_vbuf_client_slot *slot = &cache->slots[index];
+   unsigned sample[3];
+   memcpy(&sample[0], data, 4);
+   memcpy(&sample[1], data + size / 2, 4);
+   memcpy(&sample[2], data + size - 4, 4);
+   if (slot->observed_size != size || memcmp(slot->sample, sample, sizeof(sample))) {
+      slot->observed_size = size;
+      memcpy(slot->sample, sample, sizeof(sample));
+      return false;
+   }
+
+   if (!slot->buffer || slot->size != size || slot->offset != offset ||
+       memcmp(slot->snapshot, data, size)) {
+      if (slot->cooldown) {
+         --slot->cooldown;
+         return false;
+      }
+      slot->cooldown = 8;
+      unsigned remaining = cache->allocated - slot->size - slot->offset;
+      if (remaining + size + offset > max_cache)
+         return false;
+      uint8_t *snapshot = MALLOC(size);
+      if (!snapshot)
+         return false;
+      struct pipe_resource *next = pipe_buffer_create(mgr->pipe->screen, PIPE_BIND_VERTEX_BUFFER,
+                                                      PIPE_USAGE_IMMUTABLE, offset + size);
+      struct pipe_transfer *transfer;
+      uint8_t *map = next ? pipe_buffer_map(mgr->pipe, next, PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
+                                            &transfer) : NULL;
+      if (!map) {
+         pipe_resource_reference(&next, NULL);
+         FREE(snapshot);
+         return false;
+      }
+      memcpy(snapshot, data, size);
+      memcpy(map + offset, snapshot, size);
+      pipe_buffer_unmap(mgr->pipe, transfer);
+      pipe_resource_reference(&slot->buffer, NULL);
+      FREE(slot->snapshot);
+      slot->snapshot = snapshot;
+      slot->buffer = next;
+      slot->size = size;
+      slot->offset = offset;
+      cache->allocated = remaining + size + offset;
+   }
+   vb->buffer.resource = slot->buffer;
+   vb->buffer_offset = slot->offset;
+   return true;
+}
+
+static void
+u_vbuf_upload_client_array(struct u_vbuf *mgr, unsigned index, const uint8_t *data,
+                           unsigned first, unsigned size, struct pipe_resource **release)
+{
+   unsigned minimum = mgr->has_signed_vb_offset ? 0 : first;
+   struct pipe_vertex_buffer *vb = &mgr->real_vertex_buffer[index];
+   if (minimum <= UINT_MAX - 3 && u_vbuf_match_client_array(mgr, index, data + first, size,
+                                                            align(minimum, 4), vb))
+      *release = NULL;
+   else
+      u_upload_data(mgr->pipe->stream_uploader, minimum, size, 4, data + first,
+                    &vb->buffer_offset, &vb->buffer.resource, release);
+   vb->buffer_offset -= first;
+}
+
 static enum pipe_error
 u_vbuf_upload_buffers(struct u_vbuf *mgr,
                       int start_vertex, unsigned num_vertices,
@@ -1162,17 +1260,13 @@ u_vbuf_upload_buffers(struct u_vbuf *mgr,
          struct pipe_vertex_buffer *real_vb = &mgr->real_vertex_buffer[index];
          const uint8_t *ptr = mgr->vertex_buffer[index].buffer.user;
 
-         u_upload_data(mgr->pipe->stream_uploader,
-                       mgr->has_signed_vb_offset ? 0 : offset,
-                       size, 4, ptr + offset, &real_vb->buffer_offset,
-                       &real_vb->buffer.resource, &releasebufs[rcount]);
+         u_vbuf_upload_client_array(mgr, index, ptr, offset, size, &releasebufs[rcount]);
          if (!real_vb->buffer.resource)
             return PIPE_ERROR_OUT_OF_MEMORY;
 
          if (releasebufs[rcount])
             rcount++;
 
-         real_vb->buffer_offset -= offset;
       }
       *release_count = rcount;
       return PIPE_OK;
@@ -1226,17 +1320,13 @@ u_vbuf_upload_buffers(struct u_vbuf *mgr,
       real_vb = &mgr->real_vertex_buffer[i];
       ptr = mgr->vertex_buffer[i].buffer.user;
 
-      u_upload_data(mgr->pipe->stream_uploader,
-                    mgr->has_signed_vb_offset ? 0 : start,
-                    end - start, 4,
-                    ptr + start, &real_vb->buffer_offset, &real_vb->buffer.resource, &releasebufs[rcount]);
+      u_vbuf_upload_client_array(mgr, i, ptr, start, end - start, &releasebufs[rcount]);
       if (!real_vb->buffer.resource)
          return PIPE_ERROR_OUT_OF_MEMORY;
 
       if (releasebufs[rcount])
          rcount++;
 
-      real_vb->buffer_offset -= start;
    }
 
    *release_count = rcount;

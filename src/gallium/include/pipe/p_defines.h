@@ -895,6 +895,8 @@ struct pipe_caps {
    bool vertex_color_clamped;
    bool quads_follow_provoking_vertex_convention;
    bool user_vertex_buffers;
+   /* Repeated client arrays benefit from a stable, private vertex resource. */
+   bool prefer_immutable_client_vertex_buffers;
    bool compute;
    bool start_instance;
    bool query_timestamp;
