@@ -2567,6 +2567,19 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       if (var->data.location >= FRAG_RESULT_DATA0)
          var->data.driver_location = 0;
    nir_shader_gather_info(frag, nir_shader_get_entrypoint(frag));
+   /* The generated RGBA source-over epilogue checks pixel overlap on
+    * both the tile read and its final write. Independent covered lanes may
+    * share an execution group when no shader operation requires helpers. */
+   if (color_slots == 1 && color->samples <= 1 && blend && !blend->logicop_enable &&
+       !blend->advanced_blend_func && !frag->info.fs.uses_fbfetch_output &&
+       !frag->info.fs.uses_discard && !frag->info.writes_memory) {
+      const nir_lower_blend_rt *rt = &f.fs.blend_opts.rt[0];
+      bool rgba8 = rt->format == PIPE_FORMAT_R8G8B8A8_UNORM || rt->format == PIPE_FORMAT_B8G8R8A8_UNORM;
+      f.fs.native_checked_rgba_blend = rgba8 && rt->colormask == 0xf && blend->rt[0].blend_enable &&
+         rt->rgb.func == PIPE_BLEND_ADD && rt->alpha.func == PIPE_BLEND_ADD &&
+         rt->rgb.src_factor == PIPE_BLENDFACTOR_SRC_ALPHA && rt->alpha.src_factor == PIPE_BLENDFACTOR_SRC_ALPHA &&
+         rt->rgb.dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA && rt->alpha.dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA;
+   }
    f.fs.native_pixel_merge_safe = native_pixel_merge_safe(frag);
    if (vertex_constant_dwords || vert->info.num_ubos)
       nir_opt_constant_folding(vert);

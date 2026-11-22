@@ -6874,7 +6874,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
     * over a separate PR command. Both streams must include identical
     * attachment loads, stores and snapshot reload state.
     */
-   if (draw_count <= 3 && !batch->depth && !batch->flags &&
+   if (draw_count <= 3 && !batch->depth && !batch->reads_color && !batch->flags &&
        !batch->external_shader_writes && batch->geometry_can_overlap &&
        !memcmp(commands->fragment, commands->partial_fragment, sizeof(commands->fragment)))
       batch->flags |= DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE;
@@ -10034,7 +10034,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       }
       snapshot->active = false;
    }
-   bool checked_blend = !depth_test && fs->fs.native_checked_rgba_blend;
+   bool checked_blend = !depth_test && fs->fs.native_checked_rgba_blend &&
+      pvr_get_packed_bvnc(&screen->info) == PVR_BVNC_PACK(36, 56, 104, 183);
    bool pixel_merge = sample_ignores_lod && fs->fs.native_pixel_merge_safe &&
                       (!fs->fs.uses.discard || punch_through) && !fs->fs.uses.depth_feedback &&
                       (!fs->fs.uses.fbfetch || checked_blend) && !fs->common.uses.side_effects &&
