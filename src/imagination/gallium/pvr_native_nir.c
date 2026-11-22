@@ -1244,22 +1244,12 @@ static bool setup_io(nir_shader *vs, nir_shader *raster, nir_shader *fs,
    return true;
 }
 
-static pco_shader *encode(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
-{
-   pco_shader *shader = pco_trans_nir(ctx, nir, data, mem_ctx);
-   if (shader) {
-      pco_process_ir(ctx, shader);
-      pco_encode_ir(ctx, shader);
-   }
-   return shader;
-}
-
 static pco_shader *encode_internal_fragment(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    pco_preprocess_nir(ctx, nir);
    pco_lower_nir(ctx, nir, data);
    pco_postprocess_nir(ctx, nir, data);
-   pco_shader *shader = encode(ctx, nir, data, NULL);
+   pco_shader *shader = pco_compile_shader(ctx, nir, data, NULL);
    if (shader)
       ralloc_steal(shader, nir);
    else
@@ -3017,14 +3007,14 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
             v.common.fs_literal_capacity = MIN2(PCO_MAX_FS_LITERAL_DWORDS, 128 - v.common.shareds);
          }
       }
-      *vs = encode(ctx, vert, &v, scratch);
+      *vs = pco_compile_shader(ctx, vert, &v, scratch);
       if (geom)
-         *gs = encode(ctx, geom, &g, scratch);
-      *fs = encode(ctx, frag, &f, scratch);
+         *gs = pco_compile_shader(ctx, geom, &g, scratch);
+      *fs = pco_compile_shader(ctx, frag, &f, scratch);
       if (*fs && alternative && pco_shader_data(*fs)->common.temps >= 24) {
          pco_schedule_fragment_alternative(alternative);
          nir_shader_intrinsics_pass(alternative, native_color_output_base, nir_metadata_control_flow, NULL);
-         pco_shader *scheduled = encode(ctx, alternative, &f, scratch);
+         pco_shader *scheduled = pco_compile_shader(ctx, alternative, &f, scratch);
          if (scheduled && pco_prefer_lower_pressure(*fs, scheduled)) {
             *fs = scheduled;
             frag = alternative;
@@ -3133,7 +3123,7 @@ pvr_native_compile_shared_init(pco_ctx *ctx, const struct _pco_cs_data *shared,
    pco_preprocess_nir(ctx, b.shader);
    pco_lower_nir(ctx, b.shader, &data);
    pco_postprocess_nir(ctx, b.shader, &data);
-   pco_shader *shader = encode(ctx, b.shader, &data, NULL);
+   pco_shader *shader = pco_compile_shader(ctx, b.shader, &data, NULL);
    if (shader)
       ralloc_steal(shader, b.shader);
    else
@@ -3228,7 +3218,7 @@ pvr_native_compile_compute(pco_ctx *ctx, const nir_shader *shader,
       return NULL;
    }
 
-   pco_shader *compiled = encode(ctx, nir, &data, NULL);
+   pco_shader *compiled = pco_compile_shader(ctx, nir, &data, NULL);
    if (compiled)
       ralloc_steal(compiled, nir);
    else

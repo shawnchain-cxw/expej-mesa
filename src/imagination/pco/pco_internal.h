@@ -28,6 +28,7 @@
 #include "pco_common.h"
 #include "pco_data.h"
 #include "util/shader_stats.h"
+#include "util/u_queue.h"
 #include "pco_ops.h"
 #include "spirv/nir_spirv.h"
 #include "util/compiler.h"
@@ -45,6 +46,7 @@
 
 /** PCO compiler context. */
 typedef struct _pco_ctx {
+   struct util_queue compile_queue;
    /** Device information. */
    const struct pvr_device_info *dev_info;
 

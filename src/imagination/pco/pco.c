@@ -60,6 +60,8 @@ static void pco_internal_cache_entry_free(struct hash_entry *entry)
 static void pco_ctx_destructor(void *ptr)
 {
    pco_ctx *ctx = ptr;
+   if (util_queue_is_initialized(&ctx->compile_queue))
+      util_queue_destroy(&ctx->compile_queue);
    if (debug_get_bool_option("PCO_INTERNAL_CACHE_STATS", false))
       fprintf(stderr, "PCO internal cache: hits=%" PRIu64 " misses=%" PRIu64 "\n",
               ctx->internal_cache_hits, ctx->internal_cache_misses);
@@ -67,6 +69,46 @@ static void pco_ctx_destructor(void *ptr)
       _mesa_hash_table_destroy(ctx->internal_cache, pco_internal_cache_entry_free);
    simple_mtx_destroy(&ctx->internal_cache_mutex);
    glsl_type_singleton_decref();
+}
+
+void pco_ctx_enable_compile_queue(pco_ctx *ctx)
+{
+   util_queue_init(&ctx->compile_queue, "pvr-compile", 1, 1, 0, NULL);
+}
+
+struct pco_compile_job {
+   pco_ctx *ctx;
+   nir_shader *nir;
+   pco_data *data;
+   void *mem_ctx;
+   pco_shader *result;
+};
+
+static void pco_run_compile_job(void *arg, void *unused, int thread_index)
+{
+   struct pco_compile_job *job = arg;
+   job->result = pco_trans_nir(job->ctx, job->nir, job->data, job->mem_ctx);
+   if (job->result) {
+      pco_process_ir(job->ctx, job->result);
+      pco_encode_ir(job->ctx, job->result);
+   }
+}
+
+/* Keep the compiler's temporary allocation traffic on a persistent worker.
+ * The caller waits under the native context's usual lock. */
+pco_shader *pco_compile_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
+{
+   struct pco_compile_job job = { .ctx = ctx, .nir = nir, .data = data, .mem_ctx = mem_ctx };
+   if (util_queue_is_initialized(&ctx->compile_queue)) {
+      struct util_queue_fence fence;
+      util_queue_fence_init(&fence);
+      util_queue_add_job(&ctx->compile_queue, &job, &fence, pco_run_compile_job, NULL, 0);
+      util_queue_fence_wait(&fence);
+      util_queue_fence_destroy(&fence);
+   } else {
+      pco_run_compile_job(&job, NULL, 0);
+   }
+   return job.result;
 }
 
 /**

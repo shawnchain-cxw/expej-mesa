@@ -13297,6 +13297,9 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    if (!pvr_native_ioctl(screen->fd, DRM_IOCTL_PVR_DEV_QUERY, &query))
       screen->compute_local_mem_dwords = runtime.cdm_max_local_mem_size_regs;
    screen->compiler = pco_ctx_create(&screen->info, NULL);
+   if (!screen->compiler)
+      goto fail;
+   pco_ctx_enable_compile_queue(screen->compiler);
    pco_ctx_setup_usclib(screen->compiler, pco_usclib_0_nir, sizeof(pco_usclib_0_nir));
 
    struct drm_pvr_ioctl_create_vm_context_args vm = {0};
