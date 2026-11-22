@@ -10785,6 +10785,29 @@ static void schedule_renamed_iterator(pco_igrp *target)
          return;
       if (g->hdr.alutype == PCO_ALUTYPE_CONTROL) {
          pco_instr *ctrl = g->instrs[PCO_OP_PHASE_CTRL];
+         /* A preceding synchronous texture request drains the same DRC.
+          * Issue this independent result first, on its unused padding, and
+          * keep the preceding request's wait ahead of every consumer. Both
+          * operations read only coefficients and shared descriptors. */
+         if (!found_drain && !shared_request && ctrl->op == PCO_OP_ITRSMP &&
+             has_known_reuse_spans(ctrl) && pco_instr_has_default_exec(ctrl) &&
+             pco_instr_get_sched(ctrl) == PCO_SCHED_WDF &&
+             pco_refs_are_equal(ctrl->src[0], iter->src[0], true) &&
+             (pco_instr_get_persp(ctrl) == PCO_PERSP_ITER_MUL ||
+              pco_instr_get_persp(ctrl) == PCO_PERSP_MUL_STORED)) {
+            pco_igrp *previous = pco_prev_igrp(g);
+            pco_instr *drain = previous && previous->hdr.alutype == PCO_ALUTYPE_CONTROL ?
+                               previous->instrs[PCO_OP_PHASE_CTRL] : NULL;
+            if (drain && (drain->op == PCO_OP_DITRP || drain->op == PCO_OP_DITR) &&
+                pco_instr_get_sched(drain) == PCO_SCHED_WDF &&
+                pco_refs_are_equal(drain->src[0], iter->src[0], true)) {
+               list_del(&target->link);
+               list_add(&target->link, g->link.prev);
+               pco_instr_set_sched(iter, PCO_SCHED_NONE);
+               target->variant.instr[PCO_OP_PHASE_CTRL].control = pco_itrsmp_variant(iter);
+            }
+            return;
+         }
          if (ctrl->op != PCO_OP_WDF || !has_known_reuse_spans(ctrl))
             return;
          if (!pco_refs_are_equal(ctrl->src[0], iter->src[0], true))
