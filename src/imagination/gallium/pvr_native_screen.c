@@ -375,6 +375,7 @@ struct native_screen {
    pco_ctx *compiler;
    struct disk_cache *disk_cache;
    struct native_render render;
+   struct native_transfer *idle_buffer_transfer;
    uint64_t next_vertex_map, submitted_vertex_map;
    struct pvr_native_cdm cdm[NATIVE_PRIORITY_COUNT];
    uint64_t compute_context_va[NATIVE_PRIORITY_COUNT];
@@ -2129,7 +2130,13 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       return NULL;
    if (resource->last_level && res->compression_header && !native_compute_decompress(ctx, res))
       return NULL;
-   struct native_transfer *mapping = calloc(1, sizeof(*mapping));
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   bool buffer = resource->target == PIPE_BUFFER;
+   struct native_transfer *mapping = buffer ? p_atomic_xchg(&screen->idle_buffer_transfer, NULL) : NULL;
+   if (mapping)
+      *mapping = (struct native_transfer){0};
+   else
+      mapping = calloc(1, sizeof(*mapping));
    if (!mapping)
       return NULL;
    /* Allocate the CPU staging before the full-discard path can replace
@@ -2144,7 +2151,6 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
          return NULL;
       }
    }
-   struct native_screen *screen = (struct native_screen *)ctx->screen;
    mtx_lock(&screen->mutex);
    /* The GPU only reads private vertex and index buffers. A CPU read
     * can share the contents with pending draws without submitting them.
@@ -2218,6 +2224,14 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    if (ready && (direct_texture || snapshot_storage || rename_buffer)) {
       res->texture_maps++;
       mapping->tracks_texture_map = true;
+   }
+   if (ready && buffer && (usage & PIPE_MAP_WRITE)) {
+      /* Linear buffers need no staging after the wait. Publish the write
+       * generation and pin its backing before another context can draw. */
+      res->revision = ++screen->resource_revision;
+      if (!box->x && box->width == resource->width0 && !(usage & PIPE_MAP_FLUSH_EXPLICIT))
+         res->cpu_vertex_revision = res->revision;
+      res->write_maps++;
    }
    mtx_unlock(&screen->mutex);
    if (!ready) {
@@ -2307,14 +2321,6 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    *out_transfer = transfer;
    if (mapping->linear)
       return mapping->linear;
-   if (resource->target == PIPE_BUFFER && (usage & PIPE_MAP_WRITE)) {
-      mtx_lock(&screen->mutex);
-      res->revision = ++screen->resource_revision;
-      if (!box->x && box->width == resource->width0 && !(usage & PIPE_MAP_FLUSH_EXPLICIT))
-         res->cpu_vertex_revision = res->revision;
-      res->write_maps++;
-      mtx_unlock(&screen->mutex);
-   }
    return (uint8_t *)res->bo.map + box->y * res->stride + box->x * cpp;
 }
 
@@ -2363,9 +2369,10 @@ static void native_texture_unmap(struct pipe_context *ctx, struct pipe_transfer 
    } else if (mapping->linear && (transfer->usage & PIPE_MAP_WRITE) && !(transfer->usage & PIPE_MAP_FLUSH_EXPLICIT)) {
       native_store_staged_texture(ctx, mapping, &transfer->box, true);
    }
-   bool buffer_write = transfer->resource->target == PIPE_BUFFER && (transfer->usage & PIPE_MAP_WRITE);
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   bool buffer = transfer->resource->target == PIPE_BUFFER;
+   bool buffer_write = buffer && (transfer->usage & PIPE_MAP_WRITE);
    if (buffer_write || mapping->tracks_texture_map) {
-      struct native_screen *screen = (struct native_screen *)ctx->screen;
       struct native_resource *res = (struct native_resource *)transfer->resource;
       mtx_lock(&screen->mutex);
       if (buffer_write)
@@ -2376,6 +2383,10 @@ static void native_texture_unmap(struct pipe_context *ctx, struct pipe_transfer 
    }
    free(mapping->linear);
    pipe_resource_reference(&transfer->resource, NULL);
+   /* The usual consecutive maps can share one descriptor. Overlapping
+    * maps and other contexts still receive independently owned storage. */
+   if (buffer && !p_atomic_cmpxchg_ptr(&screen->idle_buffer_transfer, NULL, mapping))
+      return;
    free(transfer);
 }
 
@@ -13174,6 +13185,7 @@ static void native_screen_destroy(struct pipe_screen *base)
    struct native_screen *screen = (struct native_screen *)base;
    native_finish_draws_locked(screen);
    native_compute_fini(screen);
+   free(screen->idle_buffer_transfer);
    native_compute_free_buffer(screen, &screen->box_cache.bo);
    native_compute_free_buffer(screen, &screen->filter_cache.bo);
    if (screen->channel_cache.image) {
