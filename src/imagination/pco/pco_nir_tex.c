@@ -510,6 +510,107 @@ fetch_in_bounds(nir_builder *b, nir_tex_instr *tex, nir_def *state, nir_def *met
    return valid;
 }
 
+/* The Rogue TPU reports the fractional LOD before truncating it for
+ * trilinear filtering. With sampler bias enabled, retain that precision by
+ * filtering the two adjacent mips separately and blending their results.
+ *
+ * Restrict this to isotropic 2D filtering with integer LOD clamps. A
+ * fractional clamp can itself cause an endpoint sample to blend two mips.
+ */
+static nir_def *
+lower_native_biased_mip_filter(nir_builder *b,
+                               pco_smp_params *params,
+                               bool implicit_lod)
+{
+   nir_def *word0 = nir_channel(b, params->smp_state, 0);
+   nir_def *word1 = nir_channel(b, params->smp_state, 1);
+   /* SAMPLER_WORD0 packs biased Q5.8 DADJUST followed by two Q4.6 clamps. */
+   nir_def *fixed_bias = nir_iadd_imm(b, nir_iand_imm(b, word0, 0x1fff), -4095);
+   nir_def *min_fixed = nir_iand_imm(b, nir_ushr_imm(b, word0, 13), 0x3ff);
+   nir_def *max_fixed = nir_ior(b, nir_ushr_imm(b, word0, 23),
+                                nir_ishl_imm(b, nir_iand_imm(b, word1, 1), 9));
+   nir_def *min_lod = nir_fmul_imm(b, nir_u2f32(b, min_fixed), 1.0f / 64.0f);
+   nir_def *max_lod = nir_fmul_imm(b, nir_u2f32(b, max_fixed), 1.0f / 64.0f);
+   nir_def *mip_linear = nir_ine_imm(b, nir_iand_imm(b, word1, BITFIELD_BIT(8)), 0);
+   /* ANISOCTL and NON_NORMALIZED_COORDS occupy bits 1–3 and 17 here. */
+   nir_def *isotropic_normalized = nir_ieq_imm(b,
+      nir_iand_imm(b, word1, BITFIELD_RANGE(1, 3) | BITFIELD_BIT(17)), 0);
+   nir_def *integer_clamps = nir_ieq_imm(b,
+      nir_iand_imm(b, nir_ior(b, min_fixed, max_fixed), 63), 0);
+   nir_def *eligible = nir_iand(b, mip_linear, isotropic_normalized);
+   eligible = nir_iand(b, eligible, integer_clamps);
+   eligible = nir_iand(b, eligible, nir_ine_imm(b, fixed_bias, 0));
+
+   /* LOD zero is the boundary between magnification and minification.
+    * Their spatial filters must agree when used to reconstruct a blend.
+    */
+   nir_def *mag = nir_iand_imm(b, nir_ushr_imm(b, word1, 4), 3);
+   nir_def *min = nir_iand_imm(b, nir_ushr_imm(b, word1, 6), 3);
+   eligible = nir_iand(b, eligible, nir_ieq(b, mag, min));
+
+   /* This branch depends only on sampler state and is uniform for the draw.
+    * Keep zero-bias samples on the original path, including GLES samplers.
+    */
+   nir_push_if(b, eligible);
+   nir_def *bias = nir_fmul_imm(b, nir_i2f32(b, fixed_bias), 1.0f / 256.0f);
+   nir_def *lod;
+   nir_def *ddx = NULL;
+   nir_def *ddy = NULL;
+   if (implicit_lod) {
+      pco_smp_params footprint = *params;
+      footprint.sample_coeffs = true;
+      footprint.sample_components = 0;
+      nir_def *coeffs = &pco_emit_nir_smp(b, &footprint)->def;
+      nir_def *whole = nir_channel(b, coeffs, ROGUE_SMP_COEFF_LOD_DVAL_PRE_CLAMP);
+      nir_def *fraction = nir_channel(b, coeffs, ROGUE_SMP_COEFF_TFRAC_PRE_CLAMP);
+      whole = nir_fadd_imm(b, nir_fround_even(b, nir_fmul_imm(b, whole, 255.0f)), -128.0f);
+      fraction = nir_fmul_imm(b, nir_fround_even(b, nir_fmul_imm(b, fraction, 255.0f)),
+                             1.0f / 256.0f);
+      lod = nir_fadd(b, whole, fraction);
+      ddx = nir_ddx_fine(b, params->coords);
+      ddy = nir_ddy_fine(b, params->coords);
+   } else {
+      lod = nir_fadd(b, params->lod_replace, bias);
+   }
+
+   nir_def *clamped = nir_fclamp(b, lod, min_lod, max_lod);
+   nir_def *base = nir_ffloor(b, clamped);
+   nir_def *frac = nir_fadd(b, clamped, nir_fneg(b, base));
+   pco_smp_params level = *params;
+   nir_def *a;
+   if (implicit_lod) {
+      /* Convert a change in log2 LOD to a scale factor on the footprint.
+       * Adding it to the per-pixel bias can overflow before DADJUST is added.
+       */
+      nir_def *lower_bias = nir_fadd(b, params->lod_bias, nir_fadd(b, base, nir_fneg(b, lod)));
+      nir_def *scale = nir_fexp2(b, lower_bias);
+      level.lod_bias = NULL;
+      level.lod_ddx = nir_fmul(b, ddx, scale);
+      level.lod_ddy = nir_fmul(b, ddy, scale);
+      a = &pco_emit_nir_smp(b, &level)->def;
+      level.lod_ddx = nir_fmul_imm(b, level.lod_ddx, 2.0f);
+      level.lod_ddy = nir_fmul_imm(b, level.lod_ddy, 2.0f);
+   } else {
+      level.lod_replace = nir_fadd(b, base, nir_fneg(b, bias));
+      a = &pco_emit_nir_smp(b, &level)->def;
+      level.lod_replace = nir_fadd_imm(b, level.lod_replace, 1.0f);
+   }
+   nir_def *c = &pco_emit_nir_smp(b, &level)->def;
+   nir_def *filtered = nir_fadd(b,
+      nir_fmul(b, a, nir_fadd_imm(b, nir_fneg(b, frac), 1.0f)),
+      nir_fmul(b, c, frac));
+
+   /* At exact or clamped LODs retain the hardware's original sample. */
+   nir_def *at_level = &pco_emit_nir_smp(b, params)->def;
+   filtered = nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.0f), frac), filtered, at_level);
+
+   nir_push_else(b, NULL);
+   nir_def *hw = &pco_emit_nir_smp(b, params)->def;
+   nir_pop_if(b, NULL);
+   nir_progress(true, b->impl, nir_metadata_none);
+   return nir_if_phi(b, filtered, hw);
+}
+
 /**
  * \brief Lowers a texture instruction.
  *
@@ -828,6 +929,14 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
    case nir_texop_txd:
    case nir_texop_txl: {
       params.sample_components = tex->def.num_components;
+      if (data->common.native_texture_fetch &&
+          ((tex->op == nir_texop_txb && b->shader->info.stage == MESA_SHADER_FRAGMENT) ||
+           (tex->op == nir_texop_txl && b->shader->info.stage == MESA_SHADER_VERTEX)) &&
+          tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->dest_type == nir_type_float32 &&
+          !tex->is_array && !tex->is_shadow && !tex->is_sparse && !params.proj) {
+         result = lower_native_biased_mip_filter(b, &params, tex->op == nir_texop_txb);
+         break;
+      }
       bool omit_alpha = filtered_sample_components(b->shader, tex, &params,
                                                    state->components_read) <
                         params.sample_components;
