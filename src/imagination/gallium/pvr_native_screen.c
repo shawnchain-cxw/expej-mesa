@@ -3952,8 +3952,9 @@ static void native_set_framebuffer(struct pipe_context *base, const struct pipe_
             /* Explicit-flush exports are synchronized by flush_resource before
              * external access. Keep the clear deferred across a framebuffer bind.
              */
-            if (target->shared && target->shared->explicit_flush_exported &&
-                !target->shared->implicit_flush_required)
+            if ((!target->shared && !target->scanout) ||
+                (target->shared && target->shared->explicit_flush_exported &&
+                 !target->shared->implicit_flush_required))
                continue;
 #endif
             native_materialize_clear(screen, target);
