@@ -238,9 +238,9 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2])
 
    nir_intrinsic_instr *output = (nir_intrinsic_instr *)store;
    b.cursor = nir_before_instr(&output->instr);
-   nir_def *sum = NULL;
-   unsigned emitted = 0;
    const float bias = 12582912.0f;
+   nir_def *acc[2] = {nir_imm_float(&b, bias), nir_imm_float(&b, -bias)};
+   unsigned emitted = 0;
    b.fp_math_ctrl = nir_fp_no_fast_math;
    for (unsigned i = 0; i < count; i++) {
       nir_def *result = &reads[i].tex->def;
@@ -260,16 +260,14 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2])
          result = &tex->def;
          texels = util_bitcount(group->members);
       }
-      /* At +/- 1.5 * 2^23 both adjacent FP32 values are one unit apart.
-       * The fused operation rounds the UNORM8 neighborhood sum to an exact
-       * integer. Alternate the offset so that every partial integer sum,
-       * including the offset, remains exactly representable. */
-      float offset = (emitted++ & 1) ? -bias : bias;
-      nir_def *term = nir_ffma(&b, nir_imm_float(&b, 255.0f * texels), result, nir_imm_float(&b, offset));
-      sum = sum ? nir_fadd(&b, sum, term) : term;
+      /* FP32 spacing remains one throughout both accumulator ranges.
+       * Fusing each product with the previous integer rounds just once,
+       * recovering the UNORM8 texel sum while accumulating it. The
+       * opposite offsets cancel exactly after the two independent chains. */
+      unsigned chain = emitted++ & 1;
+      acc[chain] = nir_ffma(&b, nir_imm_float(&b, 255.0f * texels), result, acc[chain]);
    }
-   if (emitted & 1)
-      sum = nir_fadd_imm(&b, sum, -bias);
+   nir_def *sum = nir_fadd(&b, acc[0], acc[1]);
    sum = nir_fmul(&b, nir_imm_float(&b, weights[0] / 255.0f), sum);
    nir_def *outputs[4];
    for (unsigned c = 0; c < 4; c++)
