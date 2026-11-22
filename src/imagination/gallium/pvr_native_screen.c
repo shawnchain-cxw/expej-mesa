@@ -6173,6 +6173,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
           variant->filter.varying == filter.varying &&
           variant->filter.point_unit == filter.point_unit &&
           variant->filter.box_mode == filter.box_mode &&
+          variant->filter.render_only == filter.render_only &&
           variant->filter.extent[0] == filter.extent[0] &&
           variant->filter.extent[1] == filter.extent[1]))
          break;
@@ -6371,7 +6372,7 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
       nir_opt_copy_prop(packed);
       nir_opt_cse(packed);
       nir_opt_dce(packed);
-      if (pvr_point_filter(packed, filter.extent, filter.box_mode, &variant->compiled.box) &&
+      if (pvr_point_filter(packed, filter.extent, filter.box_mode, filter.render_only, &variant->compiled.box) &&
           (!pvr_native_compile_graphics(screen->compiler, ctx->vs, ctx->gs, packed, geometry_query,
                                        ordered_xfb, layered, depth_clamp, ve->formats, vd, fd, ctx->blend,
                                        color, filter.box_mode ? -1 : texture_alpha,
@@ -9026,7 +9027,9 @@ static bool native_fill_box_sums(const struct native_resource *src, const struct
 static bool native_same_box_key(const struct native_box_key *a, const struct native_box_key *b)
 {
    return a->revision == b->revision && a->program == b->program &&
-          !memcmp(&a->box, &b->box, sizeof(a->box)) &&
+          a->box.left == b->box.left && a->box.top == b->box.top &&
+          a->box.width == b->box.width && a->box.height == b->box.height &&
+          a->box.store_scale == b->box.store_scale && a->box.render_color == b->box.render_color &&
           !memcmp(a->wrap, b->wrap, sizeof(a->wrap)) &&
           !memcmp(a->swizzle, b->swizzle, sizeof(a->swizzle));
 }
@@ -9038,8 +9041,8 @@ static bool native_box_texture_locked(struct native_screen *screen, const struct
    const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[slot];
    const struct pipe_sampler_state *sampler = ctx->fragment_samplers.samplers[slot];
    const struct native_resource *src = (const struct native_resource *)view->texture;
-   if (!native_owns_resource(&screen->base, &src->base) || src->twiddled || src->compression_header ||
-       !src->revision || src->pending_clear || src->texture_maps || src->write_maps || !src->bo.map ||
+   if (!native_owns_resource(&screen->base, &src->base) ||
+       !src->revision || src->pending_clear || src->texture_maps || src->write_maps ||
        ctx->vs->info.writes_memory || view->format != src->base.format || src->base.last_level ||
        src->base.depth0 != 1 || src->base.array_size != 1 || src->base.nr_storage_samples > 1 ||
        (src->base.bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)) ||
@@ -9058,8 +9061,11 @@ static bool native_box_texture_locked(struct native_screen *screen, const struct
    unsigned pitch = align(width * 4, 64), plane_height = single_plane ? height : 2 * height;
    if (plane_height > 2048 || !pvr_native_fbc_extent_supported(width, plane_height) ||
        !PVR_HAS_FEATURE(&screen->info, tpu_image_state_v2) ||
-       PVR_GET_FEATURE_VALUE(&screen->info, fbcdc_algorithm, 0) != 50 ||
-       src->stride < width * 4 || (size_t)src->stride * height > src->bo.size)
+       PVR_GET_FEATURE_VALUE(&screen->info, fbcdc_algorithm, 0) != 50)
+      return false;
+   if (!box->render_color &&
+       (src->twiddled || src->compression_header || !src->bo.map ||
+        src->stride < width * 4 || (size_t)src->stride * height > src->bo.size))
       return false;
    if (box->render_color && !ctx->fragment_state->filter_id)
       ctx->fragment_state->filter_id = ++screen->resource_revision;
@@ -9082,7 +9088,11 @@ static bool native_box_texture_locked(struct native_screen *screen, const struct
          return false;
       }
       if (box->render_color) {
-         *prepare = key;
+         /* Try once per stable key, including unsupported internal draws. */
+         if (cache->uses == 3) {
+            ++cache->uses;
+            *prepare = key;
+         }
          return false;
       }
       if (screen->render.batch.count || !native_finish_draws_locked(screen))
@@ -9518,11 +9528,12 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
           s->min_img_filter == PIPE_TEX_FILTER_NEAREST && s->mag_img_filter == PIPE_TEX_FILTER_NEAREST &&
           s->min_mip_filter == PIPE_TEX_MIPFILTER_NONE && !s->compare_mode && !s->unnormalized_coords &&
           s->max_anisotropy <= 1 && s->reduction_mode == PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE &&
-          (s->wrap_s == PIPE_TEX_WRAP_REPEAT || s->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_EDGE) &&
-          (s->wrap_t == PIPE_TEX_WRAP_REPEAT || s->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_EDGE)) {
+          channel_wrap(s->wrap_s) && channel_wrap(s->wrap_t)) {
          const unsigned extent[] = {view->texture->width0, view->texture->height0};
          if (native_point_centers(ctx, draw, topology, draw_info, indexed, extent)) {
             shader_filter.point_unit = slot + 1;
+            shader_filter.render_only = s->wrap_s == PIPE_TEX_WRAP_MIRROR_REPEAT ||
+                                        s->wrap_t == PIPE_TEX_WRAP_MIRROR_REPEAT;
             memcpy(shader_filter.extent, extent, sizeof(extent));
          }
       }
@@ -11029,9 +11040,9 @@ static void native_render_filter_locked(struct native_screen *screen, struct nat
    copy->vertices[0] = &vertex.base;
    copy->color[0] = &dst.base;
    copy->fragment_samplers = ctx->fragment_samplers;
-   if (native_draw_locked(screen, copy, NULL, &(struct pipe_draw_start_count_bias){.count = 3},
-                          PVR_NATIVE_TRI_LIST, NULL, NULL, 0, 0, 0, 0) &&
-       native_finish_draws_locked(screen)) {
+   bool drew = native_draw_locked(screen, copy, NULL, &(struct pipe_draw_start_count_bias){.count = 3},
+                                  PVR_NATIVE_TRI_LIST, NULL, NULL, 0, 0, 0, 0);
+   if (native_finish_draws_locked(screen) && drew) {
       cache->key = *key;
       cache->header = dst.compression_header;
    }

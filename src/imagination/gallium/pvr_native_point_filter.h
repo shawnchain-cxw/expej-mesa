@@ -91,7 +91,7 @@ pvr_point_sampler(const nir_shader *fs)
          nir_op op = nir_instr_as_alu(instr)->op;
          if (!nir_op_is_vec_or_mov(op) && op != nir_op_fadd && op != nir_op_fmul &&
              op != nir_op_ffma && op != nir_op_fneg && op != nir_op_fabs &&
-             op != nir_op_fcanonicalize && op != nir_op_fsat)
+             op != nir_op_fcanonicalize && op != nir_op_fsat && op != nir_op_fmin && op != nir_op_fmax)
             return 0;
          break;
       }
@@ -172,7 +172,7 @@ pvr_point_sample_expression(nir_scalar value, unsigned *budget)
 
 static inline bool
 pvr_point_filter(nir_shader *fs, const unsigned extent[2], enum pvr_native_box_mode mode,
-                 struct pvr_point_box *box)
+                 bool render_only, struct pvr_point_box *box)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(fs);
    nir_block *block = nir_start_block(impl);
@@ -236,6 +236,8 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2], enum pvr_native_box_m
       nir_opt_dce(fs);
       return true;
    }
+   if (render_only)
+      return false;
    nir_scalar original[4];
    double weights[PVR_POINT_MAX_READS] = {0};
    unsigned mask = 0;

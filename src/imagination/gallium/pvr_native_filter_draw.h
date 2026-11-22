@@ -14,6 +14,7 @@ struct pvr_native_filter_draw_key {
    unsigned extent[2];
    unsigned point_unit;
    enum pvr_native_box_mode box_mode;
+   bool render_only;
 };
 
 static inline const nir_variable *
