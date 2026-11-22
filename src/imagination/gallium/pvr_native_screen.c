@@ -401,7 +401,7 @@ struct native_screen {
          struct pvr_point_box box;
          uint8_t wrap[2], swizzle[4];
       } key, observed;
-      unsigned uses;
+      unsigned uses, header;
    } box_cache;
    struct native_filter_cache {
       struct pvr_native_bo bo;
@@ -8961,11 +8961,13 @@ static unsigned box_index(int i, int size, unsigned wrap)
 }
 
 static bool native_fill_box_sums(const struct native_resource *src, const struct native_box_key *key,
-                                 uint16_t *destination, unsigned pitch)
+                                 uint8_t *destination, unsigned pitch)
 {
    const struct pvr_point_box *box = &key->box;
    const unsigned width = src->base.width0, height = src->base.height0;
    const uint8_t *pixels = src->bo.map;
+   const unsigned shift = util_logbase2_ceil(box->width * box->height);
+   uint8_t *low = destination + (size_t)pitch * height;
    uint16_t (*columns)[4] = calloc(width, sizeof(*columns));
    if (!columns)
       return false;
@@ -8986,12 +8988,16 @@ static bool native_fill_box_sums(const struct native_resource *src, const struct
       for (unsigned x = 0; x < width; ++x) {
          unsigned left = box_index((int)x + box->left, width, key->wrap[0]);
          unsigned right = box_index((int)(x + box->width) + box->left, width, key->wrap[0]);
-         for (unsigned c = 0; c < 4; ++c)
-            destination[4 * x + c] = sum[key->swizzle[c]];
+         for (unsigned c = 0; c < 4; ++c) {
+            unsigned value = sum[key->swizzle[c]];
+            destination[4 * x + c] = value >> shift;
+            low[4 * x + c] = value & BITFIELD_MASK(shift);
+         }
          for (unsigned c = 0; c < 4; ++c)
             sum[c] = sum[c] - columns[left][c] + columns[right][c];
       }
-      destination += pitch / sizeof(*destination);
+      destination += pitch;
+      low += pitch;
       unsigned top = box_index((int)y + box->top, height, key->wrap[1]);
       unsigned bottom = box_index((int)(y + box->height) + box->top, height, key->wrap[1]);
       const uint8_t *drop = pixels + top * src->stride, *add = pixels + bottom * src->stride;
@@ -9032,10 +9038,11 @@ static bool native_box_texture_locked(struct native_screen *screen, const struct
       if (ctx->color[i] == &src->base || (screen->render.batch.count && screen->render.batch.colors[i] == src))
          return false;
    unsigned width = src->base.width0, height = src->base.height0;
-   unsigned pitch = align(width * 8, 64);
-   size_t bytes = (size_t)pitch * height;
-   if (bytes > 8 * 1024 * 1024 || src->stride < width * 4 ||
-       (size_t)src->stride * height > src->bo.size)
+   unsigned pitch = align(width * 4, 64), plane_height = 2 * height;
+   if (plane_height > 2048 || !pvr_native_fbc_extent_supported(width, plane_height) ||
+       !PVR_HAS_FEATURE(&screen->info, tpu_image_state_v2) ||
+       PVR_GET_FEATURE_VALUE(&screen->info, fbcdc_algorithm, 0) != 50 ||
+       src->stride < width * 4 || (size_t)src->stride * height > src->bo.size)
       return false;
    const struct native_box_key key = {
       .revision = src->revision, .box = *box, .wrap = {sampler->wrap_s, sampler->wrap_t},
@@ -9056,23 +9063,50 @@ static bool native_box_texture_locked(struct native_screen *screen, const struct
       }
       if (screen->render.batch.count || !native_finish_draws_locked(screen))
          return false;
-      cache->key.revision = 0;
-      if (cache->bo.size < bytes) {
-         struct pvr_native_bo next = {0};
-         if (native_create_resource_bo_locked(screen, &next, align(bytes, page_size),
-                                              DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
-            return false;
-         if (!native_compute_free_buffer(screen, &cache->bo))
-            screen->lost = true;
-         cache->bo = next;
-      }
-      if (!cache->bo.map || !native_fill_box_sums(src, &key, cache->bo.map, pitch))
+      /* Transfer the two independent byte planes as ordinary RGBA8. The
+       * integer sampler can read the exact same physical bits losslessly. */
+      struct native_resource upload = {
+         .base = {.target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+                  .width0 = width, .height0 = plane_height, .depth0 = 1, .array_size = 1},
+         .stride = pitch,
+      };
+      size_t body = align(native_mip_layout(&upload.base, 1, NULL), page_size);
+      if (!body || body > 8 * 1024 * 1024)
          return false;
+      unsigned header = align(body / 32, page_size);
+      if (native_create_resource_bo_locked(screen, &upload.bo, align((size_t)pitch * plane_height, page_size),
+                                           DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
+         return false;
+      bool ok = upload.bo.map && native_fill_box_sums(src, &key, upload.bo.map, pitch);
+      if (ok && cache->bo.size < body + header) {
+         struct pvr_native_bo next = {0};
+         ok = !native_create_resource_bo_locked(screen, &next, body + header, 0);
+         if (ok) {
+            if (!native_compute_free_buffer(screen, &cache->bo))
+               screen->lost = true;
+            cache->bo = next;
+         }
+      }
+      if (ok) {
+         struct native_resource target = {
+            .base = upload.base, .bo = cache->bo, .twiddled = true, .compression_header = header,
+         };
+         const struct pipe_box region = {.width = width, .height = plane_height, .depth = 1};
+         cache->key.revision = 0;
+         ok = !native_transfer_copy_locked(screen, &target, &upload, &region, &region, &region, false,
+                                           false, false, upload.base.format, upload.base.format, NULL) &&
+              native_finish_draws_locked(screen);
+      }
+      native_compute_free_buffer(screen, &upload.bo);
+      if (!ok)
+         return false;
+      cache->header = header;
       cache->key = key;
    }
    const struct pvr_native_texture_info info = {
-      .address = cache->bo.address, .width = width, .height = height, .pitch = pitch,
-      .levels = 1, .samples = 1, .format = PIPE_FORMAT_R16G16B16A16_UINT,
+      .address = cache->bo.address + cache->header, .width = width, .height = plane_height,
+      .levels = 1, .samples = 1, .format = PIPE_FORMAT_R8G8B8A8_UINT,
+      .twiddled = true, .fbc = PVR_NATIVE_FBC_8X8,
       .swizzle = {0, 1, 2, 3}, .wrap_s = native_wrap(sampler->wrap_s), .wrap_t = native_wrap(sampler->wrap_t),
    };
    return pvr_native_encode_texture(texture, &info);

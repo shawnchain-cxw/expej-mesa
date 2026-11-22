@@ -258,11 +258,19 @@ pvr_point_filter(nir_shader *fs, const unsigned extent[2], bool cached, struct p
    b.cursor = nir_before_instr(&output->instr);
    nir_def *sum;
    if (cached) {
-      nir_tex_instr *tex = nir_instr_as_tex(nir_instr_clone(fs, &reads[0].tex->instr));
-      tex->dest_type = nir_type_uint32;
-      tex->src[0].src = nir_src_for_ssa(uv);
-      nir_builder_instr_insert(&b, &tex->instr);
-      sum = nir_u2f32(&b, &tex->def);
+      /* The two byte planes contain disjoint bits of the exact sum. Both
+       * positions stay on texel centers in the double-height image. */
+      nir_def *x = nir_channel(&b, uv, 0);
+      nir_def *y = nir_fmul_imm(&b, nir_channel(&b, uv, 1), 0.5f);
+      nir_def *planes[2];
+      for (unsigned plane = 0; plane < 2; ++plane) {
+         nir_tex_instr *tex = nir_instr_as_tex(nir_instr_clone(fs, &reads[0].tex->instr));
+         tex->dest_type = nir_type_uint32;
+         tex->src[0].src = nir_src_for_ssa(nir_vec2(&b, x, plane ? nir_fadd_imm(&b, y, 0.5f) : y));
+         nir_builder_instr_insert(&b, &tex->instr);
+         planes[plane] = &tex->def;
+      }
+      sum = nir_u2f32(&b, nir_ior(&b, nir_ishl_imm(&b, planes[0], util_logbase2_ceil(count)), planes[1]));
    } else {
       const float bias = 12582912.0f;
       nir_def *acc[2] = {nir_imm_float(&b, bias), nir_imm_float(&b, -bias)};
