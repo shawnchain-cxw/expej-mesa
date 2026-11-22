@@ -1490,6 +1490,7 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
               templ->format == PIPE_FORMAT_Z24X8_UNORM && samples == 1 &&
               (bind & PIPE_BIND_DEPTH_STENCIL) && !(bind & (external | PIPE_BIND_SHADER_IMAGE)) &&
               MIN2(templ->width0, templ->height0) >= 32 &&
+              pvr_native_fbc_extent_supported(templ->width0, templ->height0) &&
               pvr_get_packed_bvnc(&screen->info) == PVR_BVNC_PACK(36, 56, 104, 183)) {
       /* Keep ordinary storage until a full clear makes the previous
        * contents disposable. Both layouts live in the same private BO. */
@@ -10180,6 +10181,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       width == color->base.width0 && height == color->base.height0;
    bool track_depth_bounds = z_only_render && depth_slice && depth_slice->pending_clear &&
       !depth_slice->shadow_offset && depth && !depth->base.last_level && depth->base.array_size == 1 &&
+      !ctx->vs->info.vs.window_space_position &&
+      !(ctx->vs->info.outputs_written & (VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER)) &&
       !ctx->depth_layer && !ctx->depth_level && width == depth->base.width0 &&
       height == depth->base.height0;
    if (!batch->count && !load_color && !restore_snapshot && !snapshot_copy && !scratch &&
