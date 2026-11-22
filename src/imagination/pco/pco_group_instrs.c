@@ -10947,6 +10947,40 @@ static void rename_final_iterator_result(pco_block *block, unsigned *offset)
    }
 }
 
+/* A completed entry iterator drains the request counter and records W.
+ * Two subsequent texture instructions that only read this W and write
+ * disjoint result registers can share the second instruction's drain. */
+static void batch_entry_samples(pco_block *block, unsigned *offset)
+{
+   pco_igrp *entry = pco_first_igrp(block);
+   pco_igrp *one = pco_next_igrp(entry);
+   pco_igrp *two = one ? pco_next_igrp(one) : NULL;
+   if (!two || pvr_get_packed_bvnc(block->parent_func->parent_shader->ctx->dev_info) !=
+                  PVR_BVNC_PACK(36, 56, 104, 183) ||
+       entry->hdr.alutype != PCO_ALUTYPE_CONTROL || one->hdr.alutype != PCO_ALUTYPE_CONTROL ||
+       two->hdr.alutype != PCO_ALUTYPE_CONTROL || entry->hdr.cc != PCO_CC_E1_ZX ||
+       one->hdr.cc != PCO_CC_E1_ZX || two->hdr.cc != PCO_CC_E1_ZX)
+      return;
+   pco_instr *d = entry->instrs[PCO_OP_PHASE_CTRL], *a = one->instrs[PCO_OP_PHASE_CTRL];
+   pco_instr *b = two->instrs[PCO_OP_PHASE_CTRL];
+   if ((d->op != PCO_OP_DITRP && d->op != PCO_OP_DITR) ||
+       a->op != PCO_OP_ITRSMP || b->op != PCO_OP_ITRSMP ||
+       !pco_instr_has_default_exec(d) || !pco_instr_has_default_exec(a) || !pco_instr_has_default_exec(b) ||
+       pco_instr_get_sched(d) != PCO_SCHED_WDF || pco_instr_get_sched(a) != PCO_SCHED_WDF ||
+       pco_instr_get_sched(b) != PCO_SCHED_WDF || pco_instr_get_persp(a) != PCO_PERSP_MUL_STORED ||
+       pco_instr_get_persp(b) != PCO_PERSP_MUL_STORED ||
+       !has_known_reuse_spans(a) || !has_known_reuse_spans(b) ||
+       !pco_refs_are_equal(a->src[0], b->src[0], true) || !pco_refs_are_equal(a->src[0], d->src[0], true) ||
+       overlaps_temp(a->dest[0], b->dest[0]))
+      return;
+   pco_foreach_instr_src(src, b)
+      if (overlaps_temp(*src, a->dest[0]))
+         return;
+   pco_instr_set_sched(a, PCO_SCHED_NONE);
+   one->variant.instr[PCO_OP_PHASE_CTRL].control = pco_itrsmp_variant(a);
+   recalculate_group_layout(block, offset);
+}
+
 bool pco_group_instrs(pco_shader *shader)
 {
    pco_builder b;
@@ -11161,8 +11195,10 @@ bool pco_group_instrs(pco_shader *shader)
       }
       if (shader->stage == MESA_SHADER_FRAGMENT && !shader->is_internal &&
           shader->data.fs.native_iterated_sampling && list_is_singular(&shader->funcs) &&
-          list_is_singular(&func->body) && pco_cf_node_head(&func->body) == &igrp->parent_block->cf_node)
+          list_is_singular(&func->body) && pco_cf_node_head(&func->body) == &igrp->parent_block->cf_node) {
          rename_final_iterator_result(igrp->parent_block, &offset_bytes);
+         batch_entry_samples(igrp->parent_block, &offset_bytes);
+      }
       calc_align_padding(igrp, &offset_bytes);
    }
 
