@@ -1655,11 +1655,25 @@ pvr_is_render_area_tile_aligned(const struct pvr_cmd_buffer *cmd_buffer,
           render_area->extent.width == iview->vk.extent.width;
 }
 
-/* A TFBC attachment's PBE store writes whole compressed blocks, so with a
- * partial render area the pixels around it must be loaded into the tile
- * buffer whatever the attachment's loadOp (the in-area clear is then a draw,
- * see pvr_perform_start_of_render_attachment_clear()).
- */
+/* The PBE rounds its clip to compression blocks and clamps it at the
+ * view edge. Preserve neighbours only if that rounding adds real pixels. */
+static bool
+pvr_fbc_store_needs_neighbors(const VkRect2D *area,
+                              const struct pvr_image_view *view)
+{
+   const enum pvr_fbc_layout fbc = pvr_image_view_get_image(view)->fbc;
+   if (!fbc)
+      return false;
+
+   uint32_t right = area->offset.x + area->extent.width;
+   uint32_t bottom = area->offset.y + area->extent.height;
+   uint32_t x_mask = pvr_fbc_block_width(fbc) - 1;
+   uint32_t y_mask = pvr_fbc_block_height(fbc) - 1;
+   return (area->offset.x & x_mask) || (area->offset.y & y_mask) ||
+          (right != view->vk.extent.width && (right & x_mask)) ||
+          (bottom != view->vk.extent.height && (bottom & y_mask));
+}
+
 static bool
 pvr_render_needs_fbc_load(const struct pvr_cmd_buffer *cmd_buffer,
                           const struct pvr_renderpass_hwsetup_render *hw_render)
@@ -1675,8 +1689,7 @@ pvr_render_needs_fbc_load(const struct pvr_cmd_buffer *cmd_buffer,
          info->attachments[hw_render->color_init[i].index];
 
       if (hw_render->color_init[i].op != VK_ATTACHMENT_LOAD_OP_LOAD &&
-          pvr_image_view_get_image(iview)->fbc &&
-          !pvr_is_render_area_tile_aligned(cmd_buffer, iview))
+          pvr_fbc_store_needs_neighbors(&info->render_area, iview))
          return true;
    }
 
@@ -1730,8 +1743,7 @@ pvr_subpass_needs_fbc_load(const struct pvr_cmd_buffer *cmd_buffer,
          continue;
 
       iview = info->attachments[attachment_idx];
-      if (pvr_image_view_get_image(iview)->fbc &&
-          !pvr_is_render_area_tile_aligned(cmd_buffer, iview))
+      if (pvr_fbc_store_needs_neighbors(&info->render_area, iview))
          return true;
    }
 
