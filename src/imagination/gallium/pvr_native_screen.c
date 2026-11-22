@@ -1454,6 +1454,15 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       !(templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
       MIN2(templ->width0, templ->height0) >= 8 &&
       pvr_get_packed_bvnc(&screen->info) == PVR_BVNC_PACK(36, 56, 104, 183);
+   /* Keep small CPU-updated images cheap to map. Larger, already-twiddled
+    * sampler images with ordinary GPU usage can use the same lossless
+    * block layout as render targets without changing their texture order. */
+   bool compress_sampled_color = templ->target == PIPE_TEXTURE_2D &&
+      bind == private_color && templ->flags == PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY &&
+      (templ->usage == PIPE_USAGE_DEFAULT || templ->usage == PIPE_USAGE_IMMUTABLE) &&
+      size >= 128 * 1024 && size <= 4 * 1024 * 1024;
+   bool compress_rgbx = compress_sampled_color &&
+      (templ->format == PIPE_FORMAT_R8G8B8X8_UNORM || templ->format == PIPE_FORMAT_B8G8R8X8_UNORM);
    if (array || cube) {
       res->image_layer_stride = size;
       /* The shader's layer offset is calculated in a 32-bit register. */
@@ -1468,10 +1477,8 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       size = align(res->compression_header + native_image_offset(res, templ->last_level + 1, 0), page_size);
       res->pending_clear = res->pristine_clear = true;
    } else if (!scanout_fbc && !volume &&
-       (templ->format == PIPE_FORMAT_R8G8B8A8_UNORM || templ->format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
-       /* Texture uploads would stage and copy the entire compressed image
-        * even when the CPU updates only a small rectangle. */
-       !(templ->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) &&
+       (compress_rgbx || templ->format == PIPE_FORMAT_R8G8B8A8_UNORM || templ->format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
+       (!(templ->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) || compress_sampled_color) &&
        !(bind & PIPE_BIND_SHADER_IMAGE) &&
        samples == 1 && res->twiddled && !templ->last_level &&
        pvr_native_fbc_extent_supported(templ->width0, templ->height0) &&
