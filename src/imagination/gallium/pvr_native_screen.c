@@ -10749,7 +10749,9 @@ static void native_cache_scalar_upload(struct native_screen *screen, struct nati
        dst->base.last_level || src->base.last_level || dst->base.nr_samples > 1 ||
        src->base.nr_samples > 1 || src->base.format != dst->base.format ||
        dst->base.flags != PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY ||
-       (dst->base.format != PIPE_FORMAT_R8G8B8X8_UNORM && dst->base.format != PIPE_FORMAT_B8G8R8X8_UNORM))
+       dst->base.bind != (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) ||
+       (!native_blit_rgba8(dst->base.format) && dst->base.format != PIPE_FORMAT_R8G8B8X8_UNORM &&
+        dst->base.format != PIPE_FORMAT_B8G8R8X8_UNORM))
       return;
 #ifdef HAVE_POWERVR
    if (dst->shared || dst->scanout || src->shared || src->scanout)
@@ -10759,11 +10761,39 @@ static void native_cache_scalar_upload(struct native_screen *screen, struct nati
    if (w < 32 || h < 32 || !util_is_power_of_two_nonzero(w) || !util_is_power_of_two_nonzero(h) ||
        (uint64_t)w * h > 1024 * 1024 || src->stride < w * 4)
       return;
-   for (unsigned y = 0; y < h; y++) {
+   bool rgbx = !native_blit_rgba8(dst->base.format);
+   bool gray = rgbx, opaque = true;
+   for (unsigned y = 0; y < h && (gray || opaque); y++) {
       const uint8_t *row = (const uint8_t *)src->bo.map + (size_t)y * src->stride;
-      for (unsigned x = 0; x < w; x++, row += 4)
-         if (row[0] != row[1] || row[0] != row[2])
-            return;
+      for (unsigned x = 0; x < w; x++, row += 4) {
+         gray &= row[0] == row[1] && row[0] == row[2];
+         opaque &= rgbx || row[3] == 255;
+      }
+      if (rgbx && !gray)
+         break;
+   }
+   if (!gray) {
+      /* Opaque full-color sample images can use an ordinary native tiled
+       * backing without a compression-header lookup. This initial upload
+       * has finished all GPU work; retain a single authoritative image. */
+      if (!opaque)
+         return;
+      struct pvr_native_bo tiled = {0};
+      if (native_create_resource_bo_locked(screen, &tiled, align(4u * w * h, page_size),
+                                           DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
+         return;
+      const struct pipe_box rect = {.width = w, .height = h, .depth = 1};
+      native_twiddle_store_32(tiled.map, src->bo.map, src->stride, &rect, MIN2(w, h));
+      struct pvr_native_bo previous = dst->bo;
+      dst->bo = tiled;
+      dst->compression_header = 0;
+      dst->twiddled = true;
+      dst->stride = 0;
+      dst->pristine_clear = dst->pending_clear = false;
+      dst->revision = ++screen->resource_revision;
+      if (!native_compute_free_buffer(screen, &previous))
+         screen->lost = true;
+      return;
    }
    if (native_create_resource_bo_locked(screen, &dst->scalar_image, align(w * h, page_size),
                                         DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
