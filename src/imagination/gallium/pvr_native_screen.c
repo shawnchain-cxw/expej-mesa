@@ -2011,8 +2011,15 @@ static bool native_resource_get_handle(struct pipe_screen *base, struct pipe_con
       if (handle->type == WINSYS_HANDLE_TYPE_FD) {
          struct drm_prime_handle prime = {.handle = res->bo.handle, .flags = DRM_CLOEXEC | DRM_RDWR};
          ok = !pvr_native_ioctl(screen->fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime);
-         if (ok)
+         if (ok) {
             handle->handle = prime.fd;
+            /* The caller owns the exported fd. Retain an independent
+             * reference for importing dependencies and publishing writes
+             * from the first render after export. If duplication fails
+             * the existing flush path still waits for completion. */
+            if (res->shared->dma_fd < 0)
+               res->shared->dma_fd = fcntl(prime.fd, F_DUPFD_CLOEXEC, 0);
+         }
       } else if (screen->ro) {
          ok = res->scanout && renderonly_get_handle(res->scanout, handle);
       } else {
