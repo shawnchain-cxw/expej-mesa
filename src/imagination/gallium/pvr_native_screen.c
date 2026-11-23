@@ -412,6 +412,7 @@ struct native_screen {
    uint64_t compute_va;
    uint32_t compute_sync;
    uint32_t timestamp_tail;
+   struct pvr_native_bo idle_timestamp_page;
    struct native_vertex_cache vertex_cache;
    struct pvr_native_bo culled_indices[render_slots];
    uint64_t cull_upload[render_slots], cull_serial;
@@ -596,6 +597,7 @@ struct native_query {
    enum pipe_query_type type;
    uint32_t timestamp_sync;
    bool complete;
+   bool timestamp_read;
 };
 
 struct native_color_slice {
@@ -8194,16 +8196,16 @@ static struct pipe_query *native_create_query(struct pipe_context *base, unsigne
    if (timestamp) {
       struct drm_syncobj_create sync = {0};
       mtx_lock(&screen->mutex);
-      uint64_t address = util_vma_heap_alloc(&screen->general, page_size, page_size);
-      bool ok = address && !pvr_native_bo_create(screen->fd, screen->vm, address, page_size,
-                                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
-                                                 &query->counters);
+      query->counters = screen->idle_timestamp_page;
+      screen->idle_timestamp_page = (struct pvr_native_bo){0};
+      bool ok = query->counters.handle ||
+                !native_create_resource_bo_locked(screen, &query->counters, page_size,
+                                                  DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS);
       if (ok) {
+         *(uint64_t *)query->counters.map = 0;
          ok = !pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_CREATE, &sync);
          if (!ok)
             native_compute_free_buffer(screen, &query->counters);
-      } else if (address) {
-         util_vma_heap_free(&screen->general, address, page_size);
       }
       mtx_unlock(&screen->mutex);
       if (!ok) {
@@ -8264,6 +8266,7 @@ static bool native_end_query(struct pipe_context *base, struct pipe_query *q)
    mtx_lock(&screen->mutex);
    struct native_query **binding = native_query_binding(ctx, query);
    if (query->timestamp_sync) {
+      query->timestamp_read = false;
       bool ok = native_submit_timestamp(ctx, query);
       query->complete = ok;
       mtx_unlock(&screen->mutex);
@@ -8295,6 +8298,7 @@ static bool native_get_query_result(struct pipe_context *base, struct pipe_query
          return false;
       atomic_thread_fence(memory_order_acquire);
       result->u64 = *(const uint64_t *)query->counters.map;
+      query->timestamp_read = true;
       return result->u64 != 0;
    }
    if (query->type == PIPE_QUERY_PRIMITIVES_GENERATED) {
@@ -8354,7 +8358,12 @@ static void native_destroy_query(struct pipe_context *base, struct pipe_query *q
       mtx_lock(&screen->mutex);
       pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_DESTROY,
                        &(struct drm_syncobj_destroy){.handle = query->timestamp_sync});
-      native_compute_free_buffer(screen, &query->counters);
+      /* A successful result wait covers the last GPU write. Leave pending
+       * queries on the normal destruction path without waiting for them. */
+      if (query->timestamp_read && !screen->idle_timestamp_page.handle)
+         screen->idle_timestamp_page = query->counters;
+      else
+         native_compute_free_buffer(screen, &query->counters);
       mtx_unlock(&screen->mutex);
    } else if (query->counters.address) {
       mtx_lock(&screen->mutex);
@@ -13609,6 +13618,7 @@ static void native_screen_destroy(struct pipe_screen *base)
    native_finish_draws_locked(screen);
    native_compute_fini(screen);
    free(screen->idle_buffer_transfer);
+   native_compute_free_buffer(screen, &screen->idle_timestamp_page);
    native_compute_free_buffer(screen, &screen->box_cache.bo);
    native_compute_free_buffer(screen, &screen->filter_cache.bo);
    if (screen->channel_cache.image) {
