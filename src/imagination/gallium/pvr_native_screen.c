@@ -1193,7 +1193,9 @@ static bool native_can_retire_texture(const struct native_resource *res)
    return resource->target == PIPE_TEXTURE_2D && !resource->last_level &&
           resource->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
           resource->nr_samples <= 1 && resource->nr_storage_samples <= 1 &&
-          res->twiddled && !res->compression_header && res->bo.size <= 4 * 1024 * 1024;
+          (res->twiddled || (resource->flags == PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY &&
+                             !res->scanout_fbc && res->bo.map)) &&
+          !res->compression_header && res->bo.size <= 4 * 1024 * 1024;
 }
 
 static bool native_can_cache_texture(const struct native_resource *res, size_t size)
@@ -1481,7 +1483,9 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
        */
       size_t tiled_size = native_mip_layout(templ, 1, NULL);
       size_t linear_size = align((size_t)linear_stride * templ->height0, page_size);
-      if (linear_size + MAX2(tiled_size / 4, 1024 * 1024) <= tiled_size)
+      /* Strided sampled textures can retire behind the same render fence
+       * as tiled images, including when a full CPU upload changes size. */
+      if (linear_size + MAX2(tiled_size / 8, 64 * 1024) <= tiled_size)
          res->twiddled = false;
    }
    res->stride = depth || stencil || packed_zs || res->twiddled ? 0 : linear_stride;
