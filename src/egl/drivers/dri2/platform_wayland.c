@@ -1260,7 +1260,7 @@ create_dri_image_from_formats(struct dri2_egl_surface *dri2_surf,
 
 static void
 wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
-                     struct dri2_egl_surface *dri2_surf)
+                     struct dri2_egl_surface *dri2_surf, bool allow_spare)
 {
    MESA_TRACE_FUNC();
    bool checked_socket = false;
@@ -1269,7 +1269,7 @@ wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
    wl_display_dispatch_queue_pending(dri2_dpy->wl_dpy, dri2_surf->wl_queue);
 
    while (dri2_surf->back == NULL) {
-      for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
+      for (int i = 0; i < DRI2_COLOR_BUFFER_COUNT; i++) {
          /* Get an unlocked buffer, preferably one with a dri_buffer
           * already allocated and with minimum age.
           */
@@ -1298,6 +1298,12 @@ wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
             return;
          if (dispatched > 0)
             continue;
+      }
+
+      struct dri2_egl_buffer *spare = &dri2_surf->color_buffers[DRI2_COLOR_BUFFER_COUNT];
+      if (allow_spare && !spare->locked) {
+         dri2_surf->back = spare;
+         break;
       }
 
       /* If we don't have a buffer, then block on the server to release one for
@@ -1342,7 +1348,16 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
       dri2_dpy->formats.formats_bitmap,
       dri2_wl_visual_idx_from_pipe_format(linear_pipe_format)));
 
-   wait_for_free_buffer(dri2_dpy, dri2_surf);
+   /* Bound the nominal size of the one additional image. A separate
+    * display GPU would also need a copy of the image. */
+   const uint64_t pixels = (uint64_t) dri2_surf->base.Width * dri2_surf->base.Height;
+   const bool bounded_spare = pixels > 0 &&
+      pixels <= (8 * 1024 * 1024) / util_format_get_blocksize(pipe_format) &&
+      dri2_surf->base.SwapInterval == 0 &&
+      dri2_dpy->fd_render_gpu == dri2_dpy->fd_display_gpu;
+
+retry_buffer:
+   wait_for_free_buffer(dri2_dpy, dri2_surf, bounded_spare && !dri2_surf->wl_spare_alloc_failed);
    if (dri2_surf->back == NULL)
       return -1;
 
@@ -1485,8 +1500,14 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
       dri2_surf->back->age = 0;
    }
 
-   if (dri2_surf->back->dri_image == NULL)
-      return -1;
+   if (dri2_surf->back->dri_image == NULL) {
+      if (dri2_surf->back != &dri2_surf->color_buffers[DRI2_COLOR_BUFFER_COUNT])
+         return -1;
+      /* Keep serving the surface from its normal pool under memory pressure. */
+      dri2_surf->wl_spare_alloc_failed = true;
+      dri2_surf->back = NULL;
+      goto retry_buffer;
+   }
 
    loader_wayland_buffer_set_flow(&dri2_surf->back->wayland_buffer, flow);
    dri2_surf->back->locked = true;
@@ -2903,7 +2924,7 @@ swrast_update_buffers(struct dri2_egl_surface *dri2_surf)
 
    /* else choose any another free location */
    while (!dri2_surf->back) {
-      for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
+      for (int i = 0; i < DRI2_COLOR_BUFFER_COUNT; i++) {
          if (!dri2_surf->color_buffers[i].locked) {
             dri2_surf->back = &dri2_surf->color_buffers[i];
             if (dri2_surf->back->wayland_buffer.buffer)

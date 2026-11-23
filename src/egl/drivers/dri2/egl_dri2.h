@@ -305,6 +305,8 @@ struct dri2_egl_context {
    struct dri_context *dri_context;
 };
 
+enum { DRI2_COLOR_BUFFER_COUNT = 4 };
+
 struct dri2_egl_surface {
    _EGLSurface base;
    struct dri_drawable *dri_drawable;
@@ -336,6 +338,7 @@ struct dri2_egl_surface {
    int format;
    bool resized;
    bool received_dmabuf_feedback;
+   bool wl_spare_alloc_failed;
 #endif
 
 #ifdef HAVE_DRM_PLATFORM
@@ -360,7 +363,13 @@ struct dri2_egl_surface {
 #endif
       bool locked;
       int age;
-   } color_buffers[4], *back, *current;
+   } *back, *current;
+#ifdef HAVE_WAYLAND_PLATFORM
+   /* Hardware Wayland may use one spare under pressure. */
+   struct dri2_egl_buffer color_buffers[DRI2_COLOR_BUFFER_COUNT + 1];
+#else
+   struct dri2_egl_buffer color_buffers[DRI2_COLOR_BUFFER_COUNT];
+#endif
 #endif
 
 #ifdef HAVE_ANDROID_PLATFORM

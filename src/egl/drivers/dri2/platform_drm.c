@@ -76,7 +76,7 @@ release_buffer(struct gbm_surface *_surf, struct gbm_bo *bo)
    struct gbm_dri_surface *surf = gbm_dri_surface(_surf);
    struct dri2_egl_surface *dri2_surf = surf->dri_private;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
+   for (unsigned i = 0; i < DRI2_COLOR_BUFFER_COUNT; i++) {
       if (dri2_surf->color_buffers[i].bo == bo) {
          dri2_surf->color_buffers[i].locked = false;
          break;
@@ -90,7 +90,7 @@ has_free_buffers(struct gbm_surface *_surf)
    struct gbm_dri_surface *surf = gbm_dri_surface(_surf);
    struct dri2_egl_surface *dri2_surf = surf->dri_private;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++)
+   for (unsigned i = 0; i < DRI2_COLOR_BUFFER_COUNT; i++)
       if (!dri2_surf->color_buffers[i].locked)
          return 1;
 
@@ -206,7 +206,7 @@ dri2_drm_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
 
    driDestroyDrawable(dri2_surf->dri_drawable);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
+   for (unsigned i = 0; i < DRI2_COLOR_BUFFER_COUNT; i++) {
       if (dri2_surf->color_buffers[i].bo)
          gbm_bo_destroy(dri2_surf->color_buffers[i].bo);
    }
@@ -223,7 +223,7 @@ destroy_oldest_unused_bo(struct dri2_egl_surface *dri2_surf)
    int max_age = 0;
    struct dri2_egl_buffer *oldest_buffer = NULL;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
+   for (unsigned i = 0; i < DRI2_COLOR_BUFFER_COUNT; i++) {
       if (dri2_surf->color_buffers[i].locked ||
           dri2_surf->back == &dri2_surf->color_buffers[i] ||
           dri2_surf->current == &dri2_surf->color_buffers[i])
@@ -251,7 +251,7 @@ get_back_bo(struct dri2_egl_surface *dri2_surf)
    int min_age = 0, max_age = 0;
 
    if (dri2_surf->back == NULL) {
-      for (unsigned i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
+      for (unsigned i = 0; i < DRI2_COLOR_BUFFER_COUNT; i++) {
          if (!dri2_surf->color_buffers[i].locked) {
             int age = dri2_surf->color_buffers[i].age;
 
@@ -375,7 +375,7 @@ dri2_drm_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
 
    if (dri2_surf->current)
       _eglError(EGL_BAD_SURFACE, "dri2_swap_buffers");
-   for (unsigned i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++)
+   for (unsigned i = 0; i < DRI2_COLOR_BUFFER_COUNT; i++)
       if (dri2_surf->color_buffers[i].age > 0)
          dri2_surf->color_buffers[i].age++;
 
