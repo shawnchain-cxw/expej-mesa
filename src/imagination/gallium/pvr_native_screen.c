@@ -1464,7 +1464,11 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    res->twiddled = samples > 1 || depth_texture || cube || array || volume || line || templ->last_level ||
                   (!depth && !buffer && (bind & private_color) == private_color &&
                    !(bind & external));
-   const unsigned linear_stride = buffer ? templ->width0 : align(templ->width0 * cpp, 64);
+   /* The stride descriptor counts whole texels. Aligning only the byte
+    * count can split a 96-bit texel at the end of a row.
+    */
+   const unsigned texels_per_alignment = 64u >> __builtin_ctz(cpp | 64u);
+   const unsigned linear_stride = buffer ? templ->width0 : align(templ->width0, texels_per_alignment) * cpp;
    if (res->twiddled && templ->target == PIPE_TEXTURE_2D && samples == 1 &&
        templ->nr_samples <= 1 && cpp == 4 && !templ->last_level &&
        !depth && !stencil && !packed_zs && !(bind & PIPE_BIND_SHADER_IMAGE) &&
