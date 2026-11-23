@@ -1263,6 +1263,7 @@ wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
                      struct dri2_egl_surface *dri2_surf)
 {
    MESA_TRACE_FUNC();
+   bool checked_socket = false;
 
    /* There might be a buffer release already queued that wasn't processed */
    wl_display_dispatch_queue_pending(dri2_dpy->wl_dpy, dri2_surf->wl_queue);
@@ -1283,6 +1284,21 @@ wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
 
       if (dri2_surf->back)
          break;
+
+      /* A release may already be on the socket rather than in the EGL
+       * queue. Dispatch available events once before requesting a reply.
+       * Keep the roundtrip for compositors that have not flushed releases. */
+      if (!checked_socket) {
+         const struct timespec no_wait = {0};
+         checked_socket = true;
+         int dispatched = wl_display_dispatch_queue_timeout(dri2_dpy->wl_dpy,
+                                                           dri2_surf->wl_queue,
+                                                           &no_wait);
+         if (dispatched < 0)
+            return;
+         if (dispatched > 0)
+            continue;
+      }
 
       /* If we don't have a buffer, then block on the server to release one for
        * us, and try again. wl_display_dispatch_queue will process any pending
