@@ -1515,10 +1515,15 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    /* Keep small CPU-updated images cheap to map. Larger, already-twiddled
     * sampler images with ordinary GPU usage can use the same lossless
     * block layout as render targets without changing their texture order. */
+   /* Uploading to FBC requires a separate render and a fence. Avoid that
+    * conversion when padding the tiled sampler allocation costs more than
+    * one eighth of its body. Direct tiled uploads can retire asynchronously. */
+   const uint64_t sampled_bytes = (uint64_t)templ->width0 * templ->height0 * cpp;
    bool compress_sampled_color = templ->target == PIPE_TEXTURE_2D &&
       bind == private_color && templ->flags == PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY &&
       (templ->usage == PIPE_USAGE_DEFAULT || templ->usage == PIPE_USAGE_IMMUTABLE) &&
-      size >= 128 * 1024 && size <= 4 * 1024 * 1024;
+      size >= 128 * 1024 && size <= 4 * 1024 * 1024 &&
+      sampled_bytes >= size - size / 8;
    bool compress_rgbx = compress_sampled_color &&
       (templ->format == PIPE_FORMAT_R8G8B8X8_UNORM || templ->format == PIPE_FORMAT_B8G8R8X8_UNORM);
    if (array || cube) {
