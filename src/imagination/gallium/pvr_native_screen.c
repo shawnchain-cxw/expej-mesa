@@ -591,6 +591,8 @@ struct native_query {
    struct pvr_native_bo counters;
    struct pipe_resource *xfb_counters;
    uint64_t primitives;
+   unsigned xfb_mask, xfb_room;
+   unsigned xfb_start[PIPE_MAX_SO_BUFFERS], xfb_step[PIPE_MAX_SO_BUFFERS];
    enum pipe_query_type type;
    uint32_t timestamp_sync;
    bool complete;
@@ -4699,6 +4701,57 @@ static void native_destroy_stream_output_target(struct pipe_context *base,
    free(output);
 }
 
+/* A stream query can span several bindings and primitive modes. The hardware
+ * tally includes primitives presented after a binding fills. Account at the
+ * boundaries where Gallium already needs the resolved write cursors.
+ */
+static void native_finish_emitted_range(struct native_context *ctx)
+{
+   struct native_query *q = ctx->primitives_emitted;
+   if (!q || !q->xfb_mask)
+      return;
+   uint32_t *stats = ((struct native_resource *)q->xfb_counters)->bo.map;
+   unsigned written = MIN2(stats[0], q->xfb_room);
+   q->primitives += written;
+   if (written != stats[0]) {
+      u_foreach_bit(i, q->xfb_mask) {
+         struct native_stream_output_target *target = (struct native_stream_output_target *)ctx->xfb_targets[i];
+         uint32_t *cursor = ((struct native_resource *)target->counter)->bo.map;
+         *cursor = q->xfb_start[i] + written * q->xfb_step[i];
+      }
+   }
+   stats[0] = stats[1] = 0;
+   q->xfb_mask = 0;
+}
+
+static bool native_prepare_emitted_range(struct native_screen *screen, struct native_context *ctx,
+                                          const nir_xfb_info *xfb)
+{
+   struct native_query *q = ctx->primitives_emitted;
+   unsigned steps[PIPE_MAX_SO_BUFFERS] = {0};
+   u_foreach_bit(i, xfb->buffers_written) {
+      steps[i] = xfb->buffers[i].stride * ctx->xfb_vertices;
+      if (!ctx->xfb_targets[i] || !steps[i])
+         return false;
+   }
+   if (q->xfb_mask == xfb->buffers_written && !memcmp(steps, q->xfb_step, sizeof(steps)))
+      return true;
+   if (!native_finish_draws_locked(screen))
+      return false;
+   native_finish_emitted_range(ctx);
+   q->xfb_room = UINT_MAX;
+   u_foreach_bit(i, xfb->buffers_written) {
+      struct native_stream_output_target *target = (struct native_stream_output_target *)ctx->xfb_targets[i];
+      uint32_t *cursor = ((struct native_resource *)target->counter)->bo.map;
+      unsigned start = MIN2(*cursor, target->base.buffer_size);
+      q->xfb_start[i] = start;
+      q->xfb_room = MIN2(q->xfb_room, (target->base.buffer_size - start) / steps[i]);
+   }
+   memcpy(q->xfb_step, steps, sizeof(steps));
+   q->xfb_mask = xfb->buffers_written;
+   return true;
+}
+
 static void native_set_stream_output_targets(struct pipe_context *base, unsigned count,
                                               struct pipe_stream_output_target **targets,
                                               const unsigned *offsets, enum mesa_prim mode)
@@ -4713,6 +4766,7 @@ static void native_set_stream_output_targets(struct pipe_context *base, unsigned
    mtx_lock(&screen->mutex);
    bool ready = native_finish_draws_locked(screen);
    if (ready) {
+      native_finish_emitted_range(ctx);
       for (unsigned i = 0; i < count; i++) {
          struct native_stream_output_target *output = (struct native_stream_output_target *)targets[i];
          if (output && offsets[i] != UINT_MAX)
@@ -8200,6 +8254,8 @@ static bool native_end_query(struct pipe_context *base, struct pipe_query *q)
       return ok;
    }
    bool ok = *binding == query && native_finish_draws_locked(screen);
+   if (ok && query->type == PIPE_QUERY_PRIMITIVES_EMITTED)
+      native_finish_emitted_range(ctx);
    if (*binding == query)
       *binding = NULL;
    query->complete = ok;
@@ -8231,8 +8287,7 @@ static bool native_get_query_result(struct pipe_context *base, struct pipe_query
       return true;
    }
    if (query->type == PIPE_QUERY_PRIMITIVES_EMITTED) {
-      /* STM SRC1 stores primitives written in the low dword. */
-      result->u64 = *(uint32_t *)((struct native_resource *)query->xfb_counters)->bo.map;
+      result->u64 = query->primitives;
       return true;
    }
    uint32_t samples = *(uint32_t *)query->counters.map;
@@ -8249,8 +8304,14 @@ static void native_set_active_query_state(struct pipe_context *base, bool enable
    struct native_context *ctx = (struct native_context *)base;
    struct native_screen *screen = (struct native_screen *)base->screen;
    mtx_lock(&screen->mutex);
-   if (ctx->queries_enabled != enable && (ctx->query || ctx->primitives_emitted || ctx->primitives_generated))
-      native_submit_draws_locked(screen);
+   if (ctx->queries_enabled != enable && (ctx->query || ctx->primitives_emitted || ctx->primitives_generated)) {
+      if (ctx->primitives_emitted && ctx->primitives_emitted->xfb_mask) {
+         if (native_finish_draws_locked(screen))
+            native_finish_emitted_range(ctx);
+      } else {
+         native_submit_draws_locked(screen);
+      }
+   }
    ctx->queries_enabled = enable;
    mtx_unlock(&screen->mutex);
 }
@@ -9937,6 +9998,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       return native_draw_failure("shader private storage");
    const pco_vs_data *xfb_output = &raster->vs;
    bool capture = ctx->xfb_count && xfb_output->xfb_info;
+   if (capture && ctx->queries_enabled && ctx->primitives_emitted &&
+       !native_prepare_emitted_range(screen, ctx, xfb_output->xfb_info))
+      return false;
    if (discard && !capture && !geometry_query && !ctx->vs->info.writes_memory &&
        (!ctx->gs || !ctx->gs->info.writes_memory))
       return true;
