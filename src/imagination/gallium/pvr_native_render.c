@@ -1016,10 +1016,8 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
        raster_outputs != 4 + varying_components(&info->varying) +
                          __builtin_popcount(info->clip_planes) +
                          (raster_topology == PVR_NATIVE_POINT_LIST) ||
-       (geometry && (info->xfb ||
-                     (raster_topology != PVR_NATIVE_POINT_LIST &&
-                      raster_topology != PVR_NATIVE_LINE_STRIP &&
-                      raster_topology != PVR_NATIVE_TRI_STRIP))) ||
+       (geometry && raster_topology != PVR_NATIVE_POINT_LIST &&
+        raster_topology != PVR_NATIVE_LINE_STRIP && raster_topology != PVR_NATIVE_TRI_STRIP) ||
        info->texture_slots > PVR_NATIVE_SAMPLERS || (!!info->texture_slots != !!info->texture) ||
        info->fragment_constant_dwords > PVR_NATIVE_FRAGMENT_STATE_DWORDS ||
        info->fragment_literal_dwords > PVR_NATIVE_FRAGMENT_LITERAL_DWORDS ||
