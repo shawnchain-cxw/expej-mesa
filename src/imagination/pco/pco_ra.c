@@ -989,6 +989,21 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * with independent values and explicit copies before spilling. */
       if (!ctx->separate_vectors && _mesa_hash_table_u64_num_entries(overrides)) {
          ctx->separate_vectors = true;
+         /* COMP normally aliases its entire input. Keep only the needed
+          * lanes live when a wide result (for example a raw texture read)
+          * would otherwise occupy a contiguous range until its last use. */
+         pco_foreach_instr_in_func_safe (instr, func) {
+            if (instr->op != PCO_OP_COMP || pco_ref_get_chans(instr->src[0]) <= 4)
+               continue;
+            pco_ref dest = instr->dest[0];
+            unsigned chans = pco_ref_get_chans(dest);
+            if (chans > 4)
+               continue;
+            instr->dest[0] = pco_ref_new_ssa_clone(func, dest);
+            pco_builder b = pco_builder_create(func, pco_cursor_after_instr(instr));
+            pco_mbyp(&b, dest, instr->dest[0], .rpt = chans);
+         }
+         pco_index(func->parent_shader, false);
          ralloc_free(ra_regs);
          return false;
       }
