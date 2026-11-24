@@ -769,8 +769,21 @@ static bool native_texture_is_array(enum pipe_texture_target target)
 
 static bool native_vertex_format_supported(enum pipe_format format)
 {
-   if (format == PIPE_FORMAT_B8G8R8A8_UNORM)
+   /* Vertex DMA fetches whole words. PCO unpacks integer channels from
+    * those words and supplies the missing components in the vertex shader.
+    */
+   switch (format) {
+   case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
       return true;
+   default:
+      break;
+   }
 
    const unsigned bytes = util_format_get_blocksize(format);
    const unsigned components = util_format_get_nr_components(format);
