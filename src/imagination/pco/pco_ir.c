@@ -77,14 +77,14 @@ static const pco_instr *interpolated_component(pco_instr **defs, pco_ref ref,
    return NULL;
 }
 
-static pco_func *native_interpolation_func(pco_shader *shader)
+static pco_func *native_interpolation_func(pco_shader *shader, bool entry_only)
 {
    if (shader->stage != MESA_SHADER_FRAGMENT || !shader->data.fs.native_iterated_sampling ||
        shader->data.fs.rasterization_samples != 1 ||
        !list_is_singular(&shader->funcs))
       return NULL;
    pco_func *func = pco_entrypoint(shader);
-   if (!list_is_singular(&func->body) ||
+   if (list_is_empty(&func->body) || (!entry_only && !list_is_singular(&func->body)) ||
        pco_cf_node_head(&func->body)->type != PCO_CF_NODE_TYPE_BLOCK)
       return NULL;
    return func;
@@ -129,14 +129,17 @@ static bool reuse_sample_xy(pco_instr **defs, pco_ref *coord,
 /* Reuse packed coordinates or fuse direct interpolation into the read. */
 static bool pco_fuse_iterated_sampling(pco_shader *shader)
 {
-   pco_func *func = native_interpolation_func(shader);
+   pco_func *func = native_interpolation_func(shader, true);
    if (!func)
       return false;
 
    pco_instr **defs = rzalloc_array(NULL, pco_instr *, func->next_ssa);
    const pco_instr *previous_xy = NULL;
    bool progress = false;
-   pco_foreach_instr_in_func_safe (sample, func) {
+   /* Both interpolation and sampling precede any branch. The first block's
+    * local SSA definitions also dominate every use considered for XY reuse. */
+   pco_block *entry = pco_cf_node_as_block(pco_cf_node_head(&func->body));
+   pco_foreach_instr_in_block_safe (sample, entry) {
       pco_foreach_instr_dest_ssa (dest, sample)
          defs[dest->val] = sample;
       if (sample->op != PCO_OP_SMP ||
@@ -742,7 +745,7 @@ static bool pure_sample_arithmetic(const pco_instr *i)
 static bool pair_ssa_texture_reads(pco_shader *shader)
 {
    enum { max_ssa = 4096, window = 32 };
-   pco_func *func = native_interpolation_func(shader);
+   pco_func *func = native_interpolation_func(shader, false);
    if (!func || func->next_ssa > max_ssa)
       return false;
 
