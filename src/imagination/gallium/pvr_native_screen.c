@@ -1207,10 +1207,15 @@ static bool native_can_cache_texture(const struct native_resource *res, size_t s
    const struct pipe_resource *resource = &res->base;
    const unsigned color = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
    const unsigned depth = PIPE_BIND_DEPTH_STENCIL;
+   /* Retirement checks for shared handles and waits for the last GPU use.
+    * Its worker clears the entire CPU-mapped BO, including any 16x4 header.
+    * After that only the allocation size matters to its next owner. */
+   bool reusable_layout = (!res->scanout_fbc && !res->compression_header) ||
+                          (res->legacy_linear_scanout && res->scanout_fbc &&
+                           resource->bind == color && res->bo.map);
    return resource->target == PIPE_TEXTURE_2D && !resource->last_level &&
           resource->nr_samples <= 1 && resource->nr_storage_samples <= 1 &&
-          !res->scanout_fbc && !res->compression_header &&
-          size >= native_cached_texture_min && size <= native_cached_texture_max &&
+          reusable_layout && size >= native_cached_texture_min && size <= native_cached_texture_max &&
           (resource->bind == color ||
            (!res->depth_texture && (resource->bind == depth ||
                                     resource->bind == (depth | PIPE_BIND_SAMPLER_VIEW))));
@@ -2245,10 +2250,10 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       }
    }
    mtx_lock(&screen->mutex);
+   res->compress_on_clear = false;
    /* The GPU only reads private vertex and index buffers. A CPU read
     * can share the contents with pending draws without submitting them.
     */
-   res->compress_on_clear = false;
    const unsigned vertex_input = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER;
    bool vertex_buffer = resource->target == PIPE_BUFFER &&
                         (resource->bind & vertex_input) && !(resource->bind & ~vertex_input) &&
