@@ -107,7 +107,7 @@ _Static_assert(sizeof(struct pvr_native_draw_memory) + 63 +
                (PVR_NATIVE_VERTEX_CONSTANT_DWORDS +
                 PVR_NATIVE_SAMPLERS * PVR_NATIVE_TEXTURE_STATE_DWORDS +
                 PVR_NATIVE_UBO_DWORDS + PVR_NATIVE_SAMPLERS +
-                PCO_MAX_FS_LITERAL_DWORDS) * sizeof(uint32_t) <= render_command_stride,
+                PCO_DEFAULT_LITERAL_DWORDS) * sizeof(uint32_t) <= render_command_stride,
                "Native draw state and vertex shared data must fit in one command slot");
 
 enum {
@@ -195,7 +195,7 @@ struct native_render_batch {
    uint32_t vertex_textures[PVR_NATIVE_SAMPLERS][PVR_NATIVE_TEXTURE_STATE_DWORDS];
    uint32_t vertex_ubos[PVR_NATIVE_UBO_DWORDS];
    uint32_t vertex_array_strides[PVR_NATIVE_SAMPLERS];
-   uint32_t vertex_literals[PCO_MAX_FS_LITERAL_DWORDS];
+   uint32_t vertex_literals[PCO_DEFAULT_LITERAL_DWORDS];
    uint32_t flags;
    unsigned count, vertex_constant_dwords, vertex_texture_slots;
    unsigned vertex_literal_dwords, vertex_ubo_dwords, vertex_array_count;
@@ -6384,7 +6384,7 @@ static bool native_shader_layout(struct native_shader_pair *pair,
        vs->common.vtxins != ve->dwords + (pair->gs != NULL) +
                                          vs->common.sys_vals[SYSTEM_VALUE_VERTEX_ID].count +
                                          vs->common.sys_vals[SYSTEM_VALUE_INSTANCE_ID].count ||
-       vertex_literals.count > PCO_MAX_FS_LITERAL_DWORDS ||
+       vertex_literals.count > PCO_DEFAULT_LITERAL_DWORDS ||
        (vertex_literals.count && vertex_literals.start != vertex_shared) ||
        (vs->vs.uniform_results.count &&
         vs->vs.uniform_results.start != vertex_shared + vertex_literals.count) ||
@@ -10534,7 +10534,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
                     (PVR_NATIVE_VERTEX_CONSTANT_DWORDS + PVR_NATIVE_SAMPLERS * PVR_NATIVE_TEXTURE_STATE_DWORDS +
                      PVR_NATIVE_UBO_DWORDS + PVR_NATIVE_SAMPLERS * (1 + PVR_NATIVE_SAMPLER_STATE_DWORDS) +
                   PVR_NATIVE_SSBO_DWORDS + PVR_NATIVE_IMAGE_STATE_DWORDS + 6 + 2 * PVR_NATIVE_SPILL_DWORDS +
-                     PCO_MAX_FS_LITERAL_DWORDS) *
+                     PCO_DEFAULT_LITERAL_DWORDS) *
                      sizeof(uint32_t) <= render_command_stride - sizeof(struct pvr_native_xfb_scratch),
                      "Vertex constants and stream-out scratch must fit in the command slot.");
       struct pvr_native_xfb_state xfb = {
@@ -10627,7 +10627,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
                  (PVR_NATIVE_VERTEX_CONSTANT_DWORDS + PVR_NATIVE_SAMPLERS * PVR_NATIVE_TEXTURE_STATE_DWORDS +
                   PVR_NATIVE_UBO_DWORDS + PVR_NATIVE_SAMPLERS * (1 + PVR_NATIVE_SAMPLER_STATE_DWORDS) +
                   PVR_NATIVE_SSBO_DWORDS + PVR_NATIVE_IMAGE_STATE_DWORDS + 6 + 2 * PVR_NATIVE_SPILL_DWORDS +
-                     PCO_MAX_FS_LITERAL_DWORDS) *
+                     PCO_DEFAULT_LITERAL_DWORDS) *
                   sizeof(uint32_t) <= render_command_stride,
                  "Vertex constants must fit in the draw command slot.");
    const unsigned vertex_texture_slots = util_last_bit(resources->textures.vertex);

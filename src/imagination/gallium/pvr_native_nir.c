@@ -2863,7 +2863,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
        * GS descriptors after the VS data and any preloaded constants.
        */
       unsigned gs_base = v.common.shareds;
-      gs_base += PCO_MAX_FS_LITERAL_DWORDS;
+      gs_base += PCO_DEFAULT_LITERAL_DWORDS;
       geometry_texture_base = align(gs_base, 4);
       geometry_array_base = geometry_texture_base +
          util_last_bit(geometry_textures) * PVR_NATIVE_TEXTURE_STATE_DWORDS;
@@ -3018,7 +3018,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
          f.common.fs_literal_capacity = MIN2(PCO_MAX_FS_LITERAL_DWORDS, PVR_NATIVE_FRAGMENT_LITERAL_DWORDS);
          if (v.common.shareds < 128) {
             v.common.fs_literals.start = v.common.shareds;
-            v.common.fs_literal_capacity = MIN2(PCO_MAX_FS_LITERAL_DWORDS, 128 - v.common.shareds);
+            v.common.fs_literal_capacity = MIN2(PCO_DEFAULT_LITERAL_DWORDS, 128 - v.common.shareds);
          }
       }
       *vs = pco_compile_shader(ctx, vert, &v, scratch);

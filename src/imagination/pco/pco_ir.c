@@ -316,7 +316,7 @@ static bool pco_extract_uniform_products(pco_shader *shader)
     * Allocate it before the preamble's outputs so the ranges do not overlap.
     */
    pco_range *literals = &data->fs_literals;
-   if (literals->count < PCO_MAX_FS_LITERAL_DWORDS &&
+   if (literals->count < PCO_DEFAULT_LITERAL_DWORDS &&
        literals->start + literals->count == data->shareds &&
        data->shareds < 128 - product_count) {
       data->fs_literal_values[literals->count++] = fui(0.9f);

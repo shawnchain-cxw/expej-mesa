@@ -262,7 +262,8 @@ typedef struct _pco_ubo_preload {
    unsigned start; /** First shared register, allocated by the driver. */
 } pco_ubo_preload;
 
-#define PCO_MAX_FS_LITERAL_DWORDS 16U
+#define PCO_DEFAULT_LITERAL_DWORDS 16U
+#define PCO_MAX_FS_LITERAL_DWORDS 32U
 
 /** PCO common data. */
 typedef struct _pco_common_data {

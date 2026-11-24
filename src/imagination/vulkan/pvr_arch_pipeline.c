@@ -3208,7 +3208,7 @@ static void pvr_setup_fs_literals(pco_data *data,
    if (buffers >= PVR_PDS_MAX_BUFFERS)
       return;
 
-   common->fs_literal_capacity = MIN2(PCO_MAX_FS_LITERAL_DWORDS,
+   common->fs_literal_capacity = MIN2(PCO_DEFAULT_LITERAL_DWORDS,
                                      max_shareds - common->shareds);
 }
 
