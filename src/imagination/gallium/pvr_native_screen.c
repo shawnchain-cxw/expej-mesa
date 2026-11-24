@@ -100,7 +100,8 @@ enum {
                                 BITFIELD_BIT(MESA_PRIM_QUAD_STRIP) |
                                 BITFIELD_BIT(MESA_PRIM_POLYGON) |
                                 BITFIELD_BIT(MESA_PRIM_LINES_ADJACENCY) |
-                                BITFIELD_BIT(MESA_PRIM_LINE_STRIP_ADJACENCY),
+                                BITFIELD_BIT(MESA_PRIM_LINE_STRIP_ADJACENCY) |
+                                BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP_ADJACENCY),
 };
 
 _Static_assert(sizeof(struct pvr_native_draw_memory) + 63 +
@@ -7158,8 +7159,11 @@ static bool native_color_load_state(const struct pvr_native_color_surface *color
 
 static bool native_upload_background(pco_shader *program, void *code, unsigned *temps)
 {
-   if (!program || !pco_shader_binary_size(program) || pco_shader_binary_size(program) > background_usc_size)
+   if (!program || !pco_shader_binary_size(program) || pco_shader_binary_size(program) > background_usc_size) {
+      fprintf(stderr, "PowerVR background program size %u, slot size %u\n",
+              program ? (unsigned)pco_shader_binary_size(program) : 0, background_usc_size);
       return false;
+   }
    memcpy(code, pco_shader_binary_data(program), pco_shader_binary_size(program));
    *temps = pco_shader_data(program)->common.temps;
    return true;

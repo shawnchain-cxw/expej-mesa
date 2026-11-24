@@ -354,14 +354,18 @@ def trisadj(f: 'T.TextIO', intype, outtype, inpv, outpv, pr):
 def tristripadj(f: 'T.TextIO', intype, outtype, inpv, outpv, pr):
     preamble(f, intype, outtype, inpv, outpv, pr, out_prim=OUT_TRIS, prim='tristripadj')
     f.write('  for (i = start, j = 0; j < out_nr; i+=2, j+=6) {\n')
-    f.write('    if (i % 4 == 0) {\n')
+    # Interior edges use the opposite vertex of the neighbouring triangle.
+    # Only the two strip ends use the explicitly supplied adjacent vertex.
+    f.write('    unsigned prev = j == 0 ? i+1 : i-2;\n')
+    f.write('    unsigned next = out_nr - j == 6 ? i+5 : i+6;\n')
+    f.write('    if (((i - start) & 2) == 0) {\n')
     f.write('      /* even triangle */\n')
     do_triadj(f, intype, outtype, 'out+j',
-              'i+0', 'i+1', 'i+2', 'i+3', 'i+4', 'i+5', inpv, outpv )
+              'i+0', 'prev', 'i+2', 'next', 'i+4', 'i+3', inpv, outpv )
     f.write('    } else {\n')
     f.write('      /* odd triangle */\n')
     do_triadj(f, intype, outtype, 'out+j',
-              'i+2', 'i-2', 'i+0', 'i+3', 'i+4', 'i+6', inpv, outpv )
+              'i+2', 'prev', 'i+0', 'i+3', 'i+4', 'next', inpv, outpv )
     f.write('    }\n')
     f.write('  }\n')
     postamble(f)
