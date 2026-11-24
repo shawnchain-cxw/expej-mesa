@@ -3115,7 +3115,7 @@ static int native_try_transfer_copy(struct pipe_context *ctx, const struct pipe_
        target->z + (int64_t)target->depth > dst->base.array_size ||
        dst->base.nr_samples > 1 || dst->base.nr_storage_samples > 1 ||
        (resolve ? (scaled || (src->base.nr_samples != 2 && src->base.nr_samples != 4)) :
-                  (src->base.nr_storage_samples > 1 || dst->compression_header)) ||
+                  (src->base.nr_storage_samples > 1 || (dst->compression_header && (!full || scaled)))) ||
        (scaled && blit->filter != PIPE_TEX_FILTER_NEAREST && blit->filter != PIPE_TEX_FILTER_LINEAR) ||
        (src->compression_header && !src->scanout_fbc) ||
        (!present_resolve && (dst->base.bind & external)) ||
@@ -3139,6 +3139,13 @@ static int native_try_transfer_copy(struct pipe_context *ctx, const struct pipe_
                               source->y, source->height, src->base.height0, flip_y,
                               scissor.miny, scissor.maxy, &clip.y, &clip.height))
       return 0;
+
+   /* Source clipping can make a nominally full blit a partial write. Keep
+    * existing compressed blocks intact in that case. The transfer encoder
+    * checks the block alignment of the resulting PBE store. */
+   if (!resolve && dst->compression_header &&
+       (clip.x || clip.y || clip.width != target->width || clip.height != target->height))
+      return -ENOTSUP;
 
    mtx_lock(&screen->mutex);
    int ret = 0;
