@@ -113,10 +113,9 @@ _Static_assert(sizeof(struct pvr_native_draw_memory) + 63 +
 
 enum {
    render_pds = 0x40000, render_usc = 0x40000, context_programs = 0x30000,
-   shader_slot = 16384, background_usc = 2 * shader_slot,
-   background_usc_size = 2048, eot_usc = background_usc + background_usc_size,
-   eot_usc_size = page_size - background_usc_size,
-   usc_slot_size = 2 * shader_slot + page_size,
+   shader_slot = 16384, usc_slot_size = 2 * shader_slot,
+   background_usc_size = shader_slot, eot_usc_size = page_size,
+   tile_program_stride = background_usc_size + eot_usc_size,
    full_render_slots = 2, full_render_draws = 256,
    /* Keep 32 fence lifetimes while fitting medium batches in a single
     * slot. Splitting a batch can require reloading its attachments. */
@@ -127,7 +126,8 @@ enum {
    render_draws = full_render_slots * full_render_draws + short_render_slots * short_render_draws,
    local_draws_per_slot = 8,
    shared_command_draws = render_draws - render_slots * local_draws_per_slot,
-   usc_cache_offset = render_draws * usc_slot_size, usc_cache_slots = 64,
+   tile_program_offset = render_draws * usc_slot_size,
+   usc_cache_offset = tile_program_offset + render_slots * tile_program_stride, usc_cache_slots = 64,
    large_usc_offset = 0x5000000,
    large_usc_slot_size = 1024 * 1024,
    scissor_offset = render_draws * render_command_stride,
@@ -10703,11 +10703,13 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          return false;
    }
    uint64_t state = render->commands.address + slot * render_command_stride;
-   uint8_t *code = (uint8_t *)render->usc.map + slot * usc_slot_size;
+   /* A render batch shares the first draw's background and end-of-tile
+    * programs. Its slot is reusable only after its fragment fence. */
+   unsigned tile_offset = tile_program_offset + render->next_slot * tile_program_stride;
+   uint8_t *tile_code = (uint8_t *)render->usc.map + tile_offset;
    uint8_t *mem = (uint8_t *)render->commands.map + slot * render_command_stride;
    uint8_t *pds = (uint8_t *)render->pds.map + slot * page_size;
    unsigned pds_offset = render_pds + slot * page_size;
-   unsigned usc_offset = render_usc + slot * usc_slot_size;
    struct pvr_native_xfb_packets xfb_packets;
    if (capture) {
       const size_t scratch_offset = render_command_stride - sizeof(struct pvr_native_xfb_scratch);
@@ -10782,7 +10784,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          return native_draw_failure("multi-attachment end of tile");
    }
    if (load_color && color_count > 1) {
-      if (!native_prepare_mrt_load(screen, surfaces, &color_layout, tile_addresses, code + background_usc,
+      if (!native_prepare_mrt_load(screen, surfaces, &color_layout, tile_addresses, tile_code,
                                                &background_temps, color_load, &background_dwords))
          return native_draw_failure("multi-attachment load or end of tile");
    } else if (load_color) {
@@ -10794,7 +10796,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
             background.fbc = PVR_NATIVE_FBC_8X8;
          }
       }
-      if (!native_prepare_color_load(screen, &background, code + background_usc,
+      if (!native_prepare_color_load(screen, &background, tile_code,
                                      &background_temps, color_load))
          return native_draw_failure("color load operation");
    }
@@ -11177,7 +11179,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       .fragment_literal_dwords = fs->common.fs_literals.count,
       .fragment_literals = fs->common.fs_literals.count ? fs->common.fs_literal_values : NULL,
       .pds_offset = pds_offset, .vertex_usc = vertex_usc, .fragment_usc = fragment_usc,
-      .background_usc = usc_offset + background_usc, .eot_usc = usc_offset + eot_usc,
+      .background_usc = render_usc + tile_offset, .eot_usc = render_usc + tile_offset + background_usc_size,
 
       .viewport = &viewport,
       .texture = resources->textures.fragment ? textures[0] : NULL,
@@ -11195,8 +11197,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    native_write_private_buffer(info.fragment_scratch, &screen->fragment_scratch, fs->common.scratch != 0);
    uint32_t index_list[8];
    unsigned index_words = 0;
-   if (!native_prepare_draw(batch, (void *)mem, (void *)pds, code + background_usc,
-                             code + eot_usc, &commands, &info, index_list, &index_words))
+   if (!native_prepare_draw(batch, (void *)mem, (void *)pds, tile_code,
+                             tile_code + background_usc_size, &commands, &info, index_list, &index_words))
       return native_draw_failure("command encoding");
    /* Both paths initialize the same tile registers. A full overwrite
     * makes the initial color unobservable, so retain the ordinary partial
