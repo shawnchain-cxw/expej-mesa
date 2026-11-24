@@ -578,6 +578,9 @@ struct native_shader_variant {
    BITSET_DECLARE(refined_fragment_words, PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS);
    unsigned uniform_observations, specialization_attempts;
    unsigned fragment_refinement_draws;
+   struct native_shader_pair stable_fragment_pair;
+   uint32_t stable_fragment_words[PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS];
+   unsigned stable_fragment_draws;
    unsigned samples, sample_mask;
 };
 
@@ -4788,6 +4791,7 @@ static void native_discard_shader_variants(struct native_context *ctx, const voi
          variant->mesh_parent = NULL;
          native_free_shader_pair(&variant->specialized);
          native_free_shader_pair(&variant->refined);
+         native_free_shader_pair(&variant->stable_fragment_pair);
          free(variant);
       } else {
          ctx->variants[kept++] = variant;
@@ -6445,6 +6449,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
       variant->mesh_parent = NULL;
       native_free_shader_pair(&variant->specialized);
       native_free_shader_pair(&variant->refined);
+      native_free_shader_pair(&variant->stable_fragment_pair);
    } else if (!variant) {
       variant = malloc(sizeof(*variant));
       if (!variant)
@@ -6738,6 +6743,58 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
       return pair;
    native_free_shader_pair(pair);
    return variant->specialized.vs ? &variant->specialized : &variant->compiled;
+}
+
+/* A large fragment program can use the same material for many draws after
+ * its original observation window. Cache one fragment-only specialization.
+ * Vertex uniforms remain dynamic and changes in any fragment word select
+ * the ordinary linked pair. Bound the extra compile to one per variant.
+ */
+static struct native_shader_pair *
+native_stable_fragment_pair(struct native_screen *screen, struct native_context *ctx,
+                            struct native_shader_pair *parent,
+                            const struct pvr_native_color_layout *color,
+                            const uint32_t *fragment, unsigned fd)
+{
+   struct native_shader_variant *variant = ctx->variants[0];
+   const unsigned warmup = 8;
+   if (!ctx->elements || !fd || variant->gs || ctx->tcs || ctx->tes || variant->points ||
+       variant->depth_clamp || variant->stippled || variant->layered ||
+       variant->filter.point_unit || variant->filter.varying ||
+       pco_shader_binary_size(parent->fs) < 2048)
+      return parent;
+
+   struct native_shader_pair *pair = &variant->stable_fragment_pair;
+   size_t bytes = fd * sizeof(*fragment);
+   bool matches = variant->stable_fragment_draws &&
+                  !memcmp(variant->stable_fragment_words, fragment, bytes);
+   if (variant->stable_fragment_draws == warmup)
+      return matches && pair->fs &&
+             pco_shader_binary_size(pair->fs) < pco_shader_binary_size(parent->fs) ? pair : parent;
+   if (!matches) {
+      memcpy(variant->stable_fragment_words, fragment, bytes);
+      variant->stable_fragment_draws = 1;
+      return parent;
+   }
+   if (++variant->stable_fragment_draws < warmup)
+      return parent;
+
+   struct pvr_native_specialization spec = {0};
+   native_observe_uniforms(&spec.fragment, fragment, fd, true, true);
+   unsigned vd = variant->vertex_dwords;
+   if (pvr_native_compile_pair(screen->compiler, ctx->vs, ctx->fs, ctx->elements->formats,
+                               vd, fd, ctx->blend, color, variant->texture_alpha,
+                               variant->normalized_samples, variant->lod_crossover,
+                               variant->single_level_filter, &variant->shadow, variant->halfz,
+                               false, false, 0, NULL, &spec, true, NULL,
+                               &pair->vs, &pair->fs, &pair->resources) &&
+       native_shader_layout(pair, ctx->elements,
+                            vd <= PVR_NATIVE_VERTEX_CONSTANT_DWORDS ? vd : 0, fd) &&
+       pco_shader_binary_size(pair->fs) < pco_shader_binary_size(parent->fs))
+      return pair;
+
+   native_free_shader_pair(pair);
+   return parent;
 }
 
 /* Keep uniform observation on the canonical variant. A fixed-input pair
@@ -10101,6 +10158,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       *compile_failed = true;
       return native_draw_failure("shader compilation or layout");
    }
+   if (!use_box && !pair->dynamic_filter && !pair->samples_box_sums)
+      pair = native_stable_fragment_pair(screen, ctx, pair, &color_layout, fragment, fragment_dwords);
    if (!use_box && !indexed && !robust_vertex_fetch && !batch->count && stream_count && !needs_vertex_id &&
        !ctx->gs && !ctx->tcs && !ctx->tes && !ve->has_instance_attributes && !ctx->xfb_count &&
        !ctx->vs->info.writes_memory && !depth_clamp && !ctx->variants[0]->stippled &&
