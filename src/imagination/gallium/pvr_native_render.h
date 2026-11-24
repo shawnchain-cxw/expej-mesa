@@ -102,6 +102,7 @@ struct pvr_native_color_layout {
    enum pipe_format formats[PVR_NATIVE_COLOR_ATTACHMENTS];
    unsigned offsets[PVR_NATIVE_COLOR_ATTACHMENTS];
    unsigned dwords, tile_mask, tile_count, samples, sample_mask;
+   bool ignore_sample_mask_out;
 };
 
 struct pvr_native_eot_template {

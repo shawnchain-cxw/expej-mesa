@@ -508,6 +508,10 @@ static nir_def *lower_pfo(nir_builder *b, nir_instr *instr, void *cb_data)
       }
 
       if (sem.location == FRAG_RESULT_SAMPLE_MASK) {
+         /* GL ignores the shader coverage output when multisampling is off. */
+         if (state->fs->static_state.ignore_sample_mask_out)
+            return NIR_LOWER_INSTR_PROGRESS_REPLACE;
+
          nir_def *smp_msk =
             nir_ishl(b, nir_imm_int(b, 1), nir_load_sample_id(b));
 

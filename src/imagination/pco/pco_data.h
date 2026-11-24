@@ -150,6 +150,7 @@ typedef struct _pco_fs_data {
       bool alpha_to_one_known;
       bool alpha_to_one;
       bool sample_mask_known;
+      bool ignore_sample_mask_out;
       uint16_t sample_mask;
    } static_state;
 

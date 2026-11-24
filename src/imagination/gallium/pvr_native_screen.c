@@ -600,6 +600,7 @@ struct native_shader_variant {
    struct native_recurring_material *recurring[4];
    struct native_partial_material *partial_material;
    unsigned samples, sample_mask;
+   bool ignore_sample_mask_out;
 };
 
 struct native_sampler_bindings {
@@ -6510,6 +6511,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
           variant->elements == ctx->elements && variant->blend == ctx->blend &&
           !memcmp(variant->color_formats, color->formats, sizeof(variant->color_formats)) &&
           variant->samples == color->samples && variant->sample_mask == color->sample_mask &&
+          variant->ignore_sample_mask_out == color->ignore_sample_mask_out &&
           variant->vertex_dwords == vd && variant->fragment_dwords == fd &&
           variant->texture_alpha == texture_alpha && variant->normalized_samples == normalized_samples &&
           variant->lod_crossover.vertex == lod_crossover.vertex &&
@@ -6553,6 +6555,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
       .ordered_xfb = ordered_xfb, .layered = layered,
       .lod_crossover = lod_crossover, .single_level_filter = single_level_filter, .shadow = *shadow, .depth_clamp = depth_clamp,
       .samples = color->samples, .sample_mask = color->sample_mask, .filter = filter,
+      .ignore_sample_mask_out = color->ignore_sample_mask_out,
    };
    memcpy(variant->color_formats, color->formats, sizeof(variant->color_formats));
 
@@ -10152,6 +10155,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       depth_test = stencil_test = zs_test = false;
    }
    color_layout.samples = samples;
+   color_layout.ignore_sample_mask_out =
+      (samples == 1 || !rast || !rast->multisample) && ctx->fs &&
+      (ctx->fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
    color_layout.sample_mask = sample_mask == BITFIELD_MASK(samples) ? UINT16_MAX : sample_mask;
    unsigned depth_width = zs_test ? u_minify(depth->base.width0, ctx->depth_level) : 0;
    unsigned depth_height = zs_test ? u_minify(depth->base.height0, ctx->depth_level) : 0;

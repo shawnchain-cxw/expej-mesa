@@ -2527,6 +2527,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    f.fs.static_state.alpha_to_coverage_known = true;
    f.fs.static_state.alpha_to_one_known = true;
    f.fs.static_state.sample_mask_known = true;
+   f.fs.static_state.ignore_sample_mask_out = color->ignore_sample_mask_out;
    f.fs.static_state.sample_mask = color->samples > 1 ? color->sample_mask : UINT16_MAX;
    if (blend && color->samples > 1)
       f.fs.uses.alpha_to_coverage = blend->alpha_to_coverage;
