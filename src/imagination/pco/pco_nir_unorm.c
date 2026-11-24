@@ -270,6 +270,7 @@ bool pco_guard_unorm_color(nir_shader *nir)
    const float radius = CELL_PAD * 0.875f;
    hit = nir_iand(&b, hit, nir_flt_imm(&b, distance, radius * radius));
    nir_if *guard = nir_push_if(&b, hit);
+   guard->control = nir_selection_control_dont_flatten;
    nir_def *fast = opaque && transparent
                       ? nir_bcsel(&b, clear, nir_imm_int(&b, 0), packed)
                    : opaque ? packed

@@ -327,6 +327,7 @@ typedef struct _pco_if {
    pco_func *parent_func; /** Parent function. */
    pco_ref cond; /** If condition. */
    bool pred_exec; /** Whether this if construct uses predicated execution. */
+   bool dont_flatten; /** Prefer a branch over issuing both predicated arms. */
    struct list_head prologue; /** List of pco_cf_nodes for if prologue. */
    struct list_head then_body; /** List of pco_cf_nodes for if body. */
    struct list_head interlogue; /** List of pco_cf_nodes for if interlogue. */

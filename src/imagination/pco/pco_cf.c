@@ -57,19 +57,14 @@ static inline pco_block *cf_section_create(pco_func *func,
    return block;
 }
 
-static inline bool body_has_non_preds(struct list_head *body, unsigned max_instructions)
+static inline bool body_has_non_preds(struct list_head *body)
 {
    if (list_is_empty(body))
       return false;
 
    pco_block *block = pco_cf_node_as_block(pco_cf_node_head(body));
    pco_instr *last_instr = NULL;
-   unsigned count = 0;
    pco_foreach_instr_in_block (instr, block) {
-      /* Predicated groups are still issued individually. A long fragment
-       * arm can instead be skipped by one group-wide hardware branch. */
-      if (++count > max_instructions)
-         return true;
       /* Make sure there are no instructions that read/write predicates. */
       pco_foreach_instr_src (psrc, instr) {
          if (pco_ref_is_pred(*psrc))
@@ -94,9 +89,9 @@ static inline bool body_has_non_preds(struct list_head *body, unsigned max_instr
    return last_instr->op == PCO_OP_BR;
 }
 
-static inline bool can_pred_exec(pco_if *pif, const pco_shader *shader)
+static inline bool can_pred_exec(pco_if *pif)
 {
-   if (PCO_DEBUG(NO_PRED_CF))
+   if (PCO_DEBUG(NO_PRED_CF) || pif->dont_flatten)
       return false;
 
    /* Skip if there is any nesting. */
@@ -109,10 +104,8 @@ static inline bool can_pred_exec(pco_if *pif, const pco_shader *shader)
     * pass which comes after this one, but we don't have to worry about it as if
     * there are no outstanding data fences it'll simply NOP.
     */
-   unsigned limit = shader->stage == MESA_SHADER_FRAGMENT &&
-                    shader->data.common.native_texture_fetch ? 32 : UINT_MAX;
-   if (body_has_non_preds(&pif->then_body, limit) ||
-       body_has_non_preds(&pif->else_body, limit))
+   if (body_has_non_preds(&pif->then_body) ||
+       body_has_non_preds(&pif->else_body))
       return false;
 
    return true;
@@ -429,7 +422,7 @@ static inline bool pco_lower_cf(pco_func *func)
       switch (cf_node->type) {
       case PCO_CF_NODE_TYPE_IF: {
          pco_if *pif = pco_cf_node_as_if(cf_node);
-         pif->pred_exec = can_pred_exec(pif, func->parent_shader);
+         pif->pred_exec = can_pred_exec(pif);
          util_dynarray_append(&pif_stack, pif);
 
          if (!pif->pred_exec)

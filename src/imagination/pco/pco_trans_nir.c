@@ -4019,6 +4019,9 @@ static void trans_if(trans_ctx *tctx,
                      nir_if *nif)
 {
    pco_if *pif = pco_if_create(tctx->func);
+   pif->dont_flatten = tctx->stage == MESA_SHADER_FRAGMENT &&
+                       tctx->func->parent_shader->data.common.native_texture_fetch &&
+                       nif->control == nir_selection_control_dont_flatten;
 
    pif->cf_node.flag = tctx->flag;
    pif->cf_node.parent = parent_cf_node;
