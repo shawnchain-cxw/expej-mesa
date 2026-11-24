@@ -1285,7 +1285,7 @@ static pco_instr *trans_load_global(trans_ctx *tctx,
 }
 
 static pco_instr *
-trans_store_global(trans_ctx *tctx, pco_ref data_src, pco_ref addr_src)
+trans_store_global(trans_ctx *tctx, pco_ref data_src, pco_ref addr_src, bool coherent)
 {
    unsigned chans = pco_ref_get_chans(data_src);
    unsigned bits = pco_ref_get_bits(data_src);
@@ -1312,7 +1312,7 @@ trans_store_global(trans_ctx *tctx, pco_ref data_src, pco_ref addr_src)
                       pco_ref_imm8(chans),
                       addr_data,
                       pco_ref_null(),
-                      .idf = tctx->vulkan_memory_model);
+                      .idf = tctx->vulkan_memory_model || coherent);
 
    default:
       break;
@@ -2263,7 +2263,7 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_store_global_2x32:
-      instr = trans_store_global(tctx, src[0], src[1]);
+      instr = trans_store_global(tctx, src[0], src[1], nir_intrinsic_access(intr) & ACCESS_COHERENT);
       break;
 
    case nir_intrinsic_get_ubo_size:
