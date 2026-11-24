@@ -509,7 +509,7 @@ struct native_transfer {
    struct pipe_transfer base;
    uint32_t *linear;
    struct pipe_resource *staging;
-   bool staging_dirty, tracks_texture_map;
+   bool staging_dirty, tracks_texture_map, regional_fbc;
 };
 
 struct native_vertex_elements {
@@ -694,6 +694,8 @@ static bool native_copy_color(struct pipe_context *base, struct pipe_resource *d
 static bool native_compute_free_buffer(struct native_screen *screen, struct pvr_native_bo *bo);
 static bool native_copy_color_region(struct native_screen *screen, struct native_resource *dst,
                                        struct native_resource *src, const struct pipe_box *box);
+static bool native_transfer_fbc_region(struct pipe_context *ctx, struct native_transfer *map,
+                                       struct native_resource *image, const struct pipe_box *box, bool write);
 static bool native_compute_decompress(struct pipe_context *base, struct native_resource *image);
 static bool native_make_depth_plain_locked(struct native_screen *screen, struct native_resource *res);
 #ifdef HAVE_POWERVR
@@ -2167,6 +2169,17 @@ static void native_record_alpha_mips(struct native_screen *screen,
    native_record_alpha_write(screen, res, overwritten, opaque ? overwritten : 0);
 }
 
+/* The transfer rasterizer operates on 16x16 tiles. Copy complete tiles
+ * at the edges so adjacent compressed blocks retain their previous pixels. */
+static struct pipe_box native_staging_tiles(const struct pipe_resource *image,
+                                            const struct pipe_box *box)
+{
+   unsigned x = box->x & ~15u, y = box->y & ~15u;
+   return (struct pipe_box){.x = x, .y = y, .depth = 1,
+      .width = MIN2(align(box->x + box->width, 16), image->width0) - x,
+      .height = MIN2(align(box->y + box->height, 16), image->height0) - y};
+}
+
 static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *resource,
                                 unsigned level, unsigned usage, const struct pipe_box *box,
                                 struct pipe_transfer **out_transfer)
@@ -2333,6 +2346,31 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       *out_transfer = transfer;
       return linear->bo.map;
    }
+   if (res->compression_header && !res->scanout_fbc && res->twiddled &&
+       resource->target == PIPE_TEXTURE_2D && !resource->last_level && !multisample &&
+       (box->width != width || box->height != height || (usage & PIPE_MAP_FLUSH_EXPLICIT))) {
+      struct pipe_box tiles = native_staging_tiles(resource, box);
+      struct pipe_resource temp = {
+         .target = PIPE_TEXTURE_2D, .format = resource->format,
+         .width0 = tiles.width, .height0 = tiles.height, .depth0 = 1, .array_size = 1,
+         .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR,
+      };
+      mapping->staging = native_resource_create(ctx->screen, &temp);
+      transfer->stride = box->width * util_format_get_blocksize(resource->format);
+      transfer->layer_stride = transfer->stride * box->height;
+      mapping->linear = malloc(transfer->layer_stride);
+      if (!mapping->staging || !mapping->linear ||
+          ((usage & PIPE_MAP_READ) && !native_transfer_fbc_region(ctx, mapping, res, box, false))) {
+         pipe_resource_reference(&mapping->staging, NULL);
+         free(mapping->linear);
+         free(mapping);
+         return NULL;
+      }
+      mapping->regional_fbc = true;
+      pipe_resource_reference(&transfer->resource, resource);
+      *out_transfer = transfer;
+      return mapping->linear;
+   }
    if (res->compression_header) {
       struct pipe_resource temp = {
          .target = PIPE_TEXTURE_2D, .format = resource->format, .width0 = width, .height0 = height,
@@ -2429,7 +2467,12 @@ static void native_store_staged_texture(struct pipe_context *ctx, struct native_
 static void native_texture_unmap(struct pipe_context *ctx, struct pipe_transfer *transfer)
 {
    struct native_transfer *mapping = (struct native_transfer *)transfer;
-   if (mapping->staging) {
+   if (mapping->regional_fbc) {
+      if ((transfer->usage & PIPE_MAP_WRITE) && !(transfer->usage & PIPE_MAP_FLUSH_EXPLICIT))
+         native_transfer_fbc_region(ctx, mapping, (struct native_resource *)transfer->resource,
+                                    &transfer->box, true);
+      pipe_resource_reference(&mapping->staging, NULL);
+   } else if (mapping->staging) {
       if ((transfer->usage & PIPE_MAP_WRITE) &&
           (!(transfer->usage & PIPE_MAP_FLUSH_EXPLICIT) || mapping->staging_dirty))
          native_copy_color(ctx, transfer->resource, mapping->staging);
@@ -2473,7 +2516,9 @@ static void native_transfer_flush_region(struct pipe_context *ctx, struct pipe_t
    box.x += mapped->x;
    box.y += mapped->y;
    box.z += mapped->z;
-   if (mapping->staging) {
+   if (mapping->regional_fbc) {
+      native_transfer_fbc_region(ctx, mapping, (struct native_resource *)transfer->resource, &box, true);
+   } else if (mapping->staging) {
       struct native_resource *staging = (struct native_resource *)mapping->staging;
       uint8_t *dst = (uint8_t *)staging->bo.map + box.y * staging->stride + box.x * 4;
       const uint8_t *src = (const uint8_t *)mapping->linear + region->y * transfer->stride + region->x * 4;
@@ -2960,6 +3005,50 @@ static bool native_copy_color_region(struct native_screen *screen, struct native
                  native_finish_draws_locked(screen);
    mtx_unlock(&screen->mutex);
    return copied;
+}
+
+/* Keep the resource's GPU address and FBC layout stable across CPU maps.
+ * Read fresh edge pixels at writeback, under the same lock as the store. Two
+ * disjoint maps or explicit flushes may touch the same compression block. */
+static bool native_transfer_fbc_region(struct pipe_context *ctx, struct native_transfer *map,
+                                       struct native_resource *image, const struct pipe_box *box, bool write)
+{
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *staging = (struct native_resource *)map->staging;
+   struct pipe_box tiles = native_staging_tiles(&image->base, box);
+   const struct pipe_box local = {.width = tiles.width, .height = tiles.height, .depth = 1};
+   const struct pipe_box *mapped = &map->base.box;
+   unsigned cpp = util_format_get_blocksize(image->base.format);
+   uint8_t *cpu = (uint8_t *)map->linear + (box->y - mapped->y) * map->base.stride +
+                  (box->x - mapped->x) * cpp;
+   uint8_t *pixels = (uint8_t *)staging->bo.map + (box->y - tiles.y) * staging->stride +
+                     (box->x - tiles.x) * cpp;
+   enum pipe_format fmt = image->base.format;
+   bool entire_tiles = box->width == tiles.width && box->height == tiles.height;
+   mtx_lock(&screen->mutex);
+   bool ok = native_finish_draws_locked(screen) && native_materialize_clear(screen, image);
+   if (ok && (!write || !entire_tiles))
+      ok = !native_transfer_copy_locked(screen, staging, image, &tiles, &local, &local,
+                                        false, false, false, fmt, fmt, NULL) &&
+           native_finish_draws_locked(screen);
+   if (ok) {
+      for (int row = 0; row < box->height; row++) {
+         if (write)
+            memcpy(pixels, cpu, box->width * cpp);
+         else
+            memcpy(cpu, pixels, box->width * cpp);
+         pixels += staging->stride;
+         cpu += map->base.stride;
+      }
+      if (write)
+         ok = !native_transfer_copy_locked(screen, image, staging, &local, &tiles, &tiles,
+                                           false, false, false, fmt, fmt, NULL) &&
+              native_finish_draws_locked(screen);
+   }
+   if (!ok && write)
+      screen->lost = true;
+   mtx_unlock(&screen->mutex);
+   return ok;
 }
 
 static int native_try_transfer_copy(struct pipe_context *ctx, const struct pipe_blit_info *blit,
