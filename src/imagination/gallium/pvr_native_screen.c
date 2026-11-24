@@ -552,6 +552,12 @@ struct native_shader_pair {
    struct pvr_native_shader_resources resources;
 };
 
+struct native_recurring_material {
+   uint32_t words[32];
+   unsigned observations;
+   struct native_shader_pair pair;
+};
+
 struct native_shader_variant {
    const nir_shader *vs, *gs, *fs;
    struct native_compute_state *compute;
@@ -583,6 +589,7 @@ struct native_shader_variant {
    struct native_shader_pair stable_fragment_pair;
    uint32_t stable_fragment_words[PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS];
    unsigned stable_fragment_draws;
+   struct native_recurring_material *recurring[2];
    unsigned samples, sample_mask;
 };
 
@@ -4796,6 +4803,19 @@ static void native_free_mesh_pairs(struct native_shader_variant *variant)
    variant->mesh_parent = NULL;
 }
 
+static void native_free_fragment_pairs(struct native_shader_variant *variant)
+{
+   native_free_shader_pair(&variant->stable_fragment_pair);
+   for (unsigned i = 0; i < ARRAY_SIZE(variant->recurring); i++) {
+      struct native_recurring_material *entry = variant->recurring[i];
+      if (entry) {
+         native_free_shader_pair(&entry->pair);
+         free(entry);
+         variant->recurring[i] = NULL;
+      }
+   }
+}
+
 enum { native_fragment_refinement_window = 8 };
 
 static bool native_observe_refined_fragment(struct native_shader_variant *variant,
@@ -4836,7 +4856,7 @@ static void native_discard_shader_variants(struct native_context *ctx, const voi
          variant->mesh_parent = NULL;
          native_free_shader_pair(&variant->specialized);
          native_free_shader_pair(&variant->refined);
-         native_free_shader_pair(&variant->stable_fragment_pair);
+         native_free_fragment_pairs(variant);
          free(variant);
       } else {
          ctx->variants[kept++] = variant;
@@ -6494,7 +6514,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
       variant->mesh_parent = NULL;
       native_free_shader_pair(&variant->specialized);
       native_free_shader_pair(&variant->refined);
-      native_free_shader_pair(&variant->stable_fragment_pair);
+      native_free_fragment_pairs(variant);
    } else if (!variant) {
       variant = malloc(sizeof(*variant));
       if (!variant)
@@ -6802,7 +6822,7 @@ native_stable_fragment_pair(struct native_screen *screen, struct native_context 
                             const uint32_t *fragment, unsigned fd, uint64_t raster_pixels)
 {
    struct native_shader_variant *variant = ctx->variants[0];
-   const unsigned warmup = 8;
+   unsigned warmup = 8;
    if (!ctx->elements || !fd || variant->gs || ctx->tcs || ctx->tes || variant->points ||
        variant->depth_clamp || variant->stippled || variant->layered ||
        variant->filter.point_unit || variant->filter.varying ||
@@ -6814,21 +6834,44 @@ native_stable_fragment_pair(struct native_screen *screen, struct native_context 
     * area and the currently selected program rather than framebuffer size.
     */
    unsigned parent_bytes = pco_shader_binary_size(parent->fs);
-   if (parent_bytes < 2048 || raster_pixels * parent_bytes < (UINT64_C(1) << 32))
-      return parent;
    struct native_shader_pair *pair = &variant->stable_fragment_pair;
+   unsigned *observations = &variant->stable_fragment_draws;
+   uint32_t *words = variant->stable_fragment_words;
    size_t bytes = fd * sizeof(*fragment);
-   bool matches = variant->stable_fragment_draws &&
-                  !memcmp(variant->stable_fragment_words, fragment, bytes);
-   if (variant->stable_fragment_draws == warmup)
+   if (parent_bytes < 2048) {
+      /* A small texture program can still repeat uniform-only arithmetic
+       * over millions of fragments. Alternate material values get separate
+       * observations. Compile at most once per slot and verify every word
+       * (including bits of floating-point values) before selecting it. */
+      if (parent_bytes < 256 || raster_pixels < (1u << 20) ||
+          !parent->resources.textures.fragment ||
+          fd > ARRAY_SIZE(((struct native_recurring_material *)0)->words))
+         return parent;
+      unsigned bucket = _mesa_hash_data(fragment, bytes) % ARRAY_SIZE(variant->recurring);
+      struct native_recurring_material *entry = variant->recurring[bucket];
+      if (!entry) {
+         entry = calloc(1, sizeof(*entry));
+         if (!entry)
+            return parent;
+         variant->recurring[bucket] = entry;
+      }
+      pair = &entry->pair;
+      words = entry->words;
+      observations = &entry->observations;
+      warmup = 4;
+   } else if (raster_pixels * parent_bytes < (UINT64_C(1) << 32)) {
+      return parent;
+   }
+   bool matches = *observations && !memcmp(words, fragment, bytes);
+   if (*observations == warmup)
       return matches && pair->fs &&
              pco_shader_binary_size(pair->fs) < pco_shader_binary_size(parent->fs) ? pair : parent;
    if (!matches) {
-      memcpy(variant->stable_fragment_words, fragment, bytes);
-      variant->stable_fragment_draws = 1;
+      memcpy(words, fragment, bytes);
+      *observations = 1;
       return parent;
    }
-   if (++variant->stable_fragment_draws < warmup)
+   if (++*observations < warmup)
       return parent;
 
    struct pvr_native_specialization spec = {0};
