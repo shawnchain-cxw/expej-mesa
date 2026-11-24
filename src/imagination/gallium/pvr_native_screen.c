@@ -554,7 +554,7 @@ struct native_shader_pair {
 
 struct native_recurring_material {
    uint32_t words[32];
-   unsigned observations;
+   unsigned observations, hash;
    struct native_shader_pair pair;
 };
 
@@ -589,7 +589,7 @@ struct native_shader_variant {
    struct native_shader_pair stable_fragment_pair;
    uint32_t stable_fragment_words[PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS];
    unsigned stable_fragment_draws;
-   struct native_recurring_material *recurring[2];
+   struct native_recurring_material *recurring[4];
    unsigned samples, sample_mask;
 };
 
@@ -6847,18 +6847,35 @@ native_stable_fragment_pair(struct native_screen *screen, struct native_context 
           !parent->resources.textures.fragment ||
           fd > ARRAY_SIZE(((struct native_recurring_material *)0)->words))
          return parent;
-      unsigned bucket = _mesa_hash_data(fragment, bytes) % ARRAY_SIZE(variant->recurring);
-      struct native_recurring_material *entry = variant->recurring[bucket];
+      const unsigned hash = _mesa_hash_data(fragment, bytes);
+      unsigned slot = 0;
+      warmup = 4;
+      for (unsigned i = 0; i < ARRAY_SIZE(variant->recurring); ++i) {
+         const struct native_recurring_material *candidate = variant->recurring[i];
+         if (!candidate ||
+             (candidate->hash == hash && !memcmp(candidate->words, fragment, bytes))) {
+            slot = i;
+            break;
+         }
+         if (candidate->observations < variant->recurring[slot]->observations)
+            slot = i;
+      }
+      struct native_recurring_material *entry = variant->recurring[slot];
       if (!entry) {
          entry = calloc(1, sizeof(*entry));
          if (!entry)
             return parent;
-         variant->recurring[bucket] = entry;
+         variant->recurring[slot] = entry;
       }
+      /* Keep finished programs and negative compile results. Only an
+       * observation that has not reached its compile threshold can yield
+       * its slot to a previously unseen material. */
+      if (entry->observations == warmup && entry->hash != hash)
+         return parent;
+      entry->hash = hash;
       pair = &entry->pair;
       words = entry->words;
       observations = &entry->observations;
-      warmup = 4;
    } else if (raster_pixels * parent_bytes < (UINT64_C(1) << 32)) {
       return parent;
    }
