@@ -406,6 +406,8 @@ static bool pvr_native_encode_instanced_fetch(struct pvr_native_vertex_fetch *fe
    }
    if (draw->instance_id_register >= 0) {
       input.flags |= PVR_PDS_VERTEX_FLAGS_INSTANCE_ID_REQUIRED;
+      if (draw->draw_instance)
+         input.flags |= PVR_PDS_VERTEX_FLAGS_BASE_INSTANCE_VARIANT;
       input.instance_id_register = draw->instance_id_register;
    }
    if (draw->geometry) {
@@ -422,6 +424,7 @@ static bool pvr_native_encode_instanced_fetch(struct pvr_native_vertex_fetch *fe
                     sizeof(struct pvr_pds_const_map_entry_vertex_attr_ddmadt_oob_buffer_size) +
                     4 * sizeof(struct pvr_const_map_entry_literal32)) +
                    9 * sizeof(struct pvr_const_map_entry_literal32) +
+                   sizeof(struct pvr_const_map_entry_base_instance) +
                    sizeof(struct pvr_const_map_entry_doutu_address)];
    struct pvr_pds_info info = {
       .entries = (struct pvr_const_map_entry *)entries,
@@ -439,6 +442,10 @@ static bool pvr_native_encode_instanced_fetch(struct pvr_native_vertex_fetch *fe
       const struct pvr_const_map_entry *entry = (const void *)next;
       uint32_t *constant = fetch->data + entry->const_offset;
       switch (entry->type) {
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_BASE_INSTANCE:
+         *constant = draw->draw_instance;
+         next += sizeof(struct pvr_const_map_entry_base_instance);
+         break;
       case PVR_PDS_CONST_MAP_ENTRY_TYPE_LITERAL32: {
          const struct pvr_const_map_entry_literal32 *literal = (const void *)next;
          *constant = literal->literal_value;

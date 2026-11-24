@@ -5945,14 +5945,23 @@ static unsigned native_vertex_streams(const struct native_context *ctx,
       unsigned stride = ve->attrs[i].stride;
       unsigned dwords = ve->attrs[i].dwords;
       unsigned divisor = stride ? ve->attrs[i].divisor : 0;
-      unsigned first_index = divisor ? start_instance : draw->start;
-      unsigned last_relative_index = divisor ? (draw_instance + instances - 1) / divisor : draw->count - 1;
+      uint64_t first_index = divisor ? start_instance : draw->start;
+      unsigned last_relative_index = divisor ? (instances - 1) / divisor : draw->count - 1;
+      /* Each replay is a single hardware instance. Resolve its logical
+       * instance-rate attribute before the PDS starts its counter at zero. */
+      bool replay_attribute = divisor && draw_instance;
+      if (replay_attribute) {
+         assert(instances == 1);
+         first_index += draw_instance / divisor;
+      }
       uint64_t first = (uint64_t)ctx->vertex_offset[buffer] + ve->attrs[i].offset + (uint64_t)first_index * stride;
       uint64_t end = first + (uint64_t)last_relative_index * stride + dwords * 4;
       if (end > res->base.width0 && !zero_address)
          return 0;
       unsigned size = first < res->base.width0 ? res->base.width0 - first : 0;
       uint64_t address = size >= dwords * 4 ? res->bo.address + first : zero_address;
+      if (replay_attribute)
+         stride = divisor = 0;
       if (size < dwords * 4) {
          /* No complete attribute is available at any index. */
          size = dwords * 4;
