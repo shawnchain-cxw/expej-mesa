@@ -10243,12 +10243,17 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
     * Keep the old render boundary for feedback, visibility and side effects,
     * and start a fresh job before the four-bit pass number wraps. */
    bool can_order_tile_passes = samples == 1 && color_count == 1 &&
-      pvr_native_is_triangle(raster_topology) && !reads_color && !depth_feedback &&
+      pvr_native_is_triangle(raster_topology) && !depth_feedback &&
+      (!reads_color || (!punch_through && ctx->blend && ctx->blend->rt[0].blend_enable)) &&
       !stencil_test && !(ctx->query && ctx->queries_enabled) && !pre_raster_work && !discard &&
       !fs->common.uses.side_effects && !fs->common.uses.atomics;
-   if (batch->count && ((batch->reads_color && !reads_color) ||
-                        batch->depth_feedback != depth_feedback ||
-                        (batch->punch_through != punch_through &&
+   /* Opaque primitives may run before translucent ones within an ISP
+    * pass. Advance the pass before a later opaque draw can overwrite
+    * a destination read by earlier blending. */
+   bool next_tile_pass = (batch->reads_color && !reads_color) ||
+                         batch->punch_through != punch_through;
+   if (batch->count && (batch->depth_feedback != depth_feedback ||
+                        (next_tile_pass &&
                          (!can_order_tile_passes || !batch->can_order_tile_passes ||
                           batch->isp_user_pass == 15))) &&
        !native_submit_draws_locked(screen))
@@ -10929,7 +10934,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       /* A first draw can initialize an attachment with undefined contents. */
       .load_depth = depth_slice && depth_slice->valid && !depth_slice->pending_clear,
       .reads_color = reads_color,
-      .isp_user_pass = batch->count ? batch->isp_user_pass + (batch->punch_through != punch_through) : 0,
+      .isp_user_pass = batch->count ? batch->isp_user_pass + next_tile_pass : 0,
       .punch_through = punch_through,
       .depth_feedback = depth_feedback,
       .depth_range = depth_clamp ? depth_range : NULL,
@@ -11127,7 +11132,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       }
       batch->streams.geometry[8] = MAX2(batch->streams.geometry[8], commands.geometry[8]);
       batch->flags |= flags;
-      batch->reads_color |= reads_color;
+      batch->reads_color = reads_color;
       batch->samples_depth |= samples_depth;
    } else {
       batch->index_room = 0;
