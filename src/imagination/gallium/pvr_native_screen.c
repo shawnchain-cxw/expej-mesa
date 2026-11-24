@@ -558,6 +558,13 @@ struct native_recurring_material {
    struct native_shader_pair pair;
 };
 
+/* A material may animate a few uniforms while its remaining transform stays
+ * fixed. Keep one partial variant, with exact bit checks on every baked word. */
+struct native_partial_material {
+   struct native_recurring_material material;
+   uint32_t fixed;
+};
+
 struct native_shader_variant {
    const nir_shader *vs, *gs, *fs;
    struct native_compute_state *compute;
@@ -590,6 +597,7 @@ struct native_shader_variant {
    uint32_t stable_fragment_words[PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS];
    unsigned stable_fragment_draws;
    struct native_recurring_material *recurring[4];
+   struct native_partial_material *partial_material;
    unsigned samples, sample_mask;
 };
 
@@ -4806,6 +4814,11 @@ static void native_free_mesh_pairs(struct native_shader_variant *variant)
 static void native_free_fragment_pairs(struct native_shader_variant *variant)
 {
    native_free_shader_pair(&variant->stable_fragment_pair);
+   if (variant->partial_material) {
+      native_free_shader_pair(&variant->partial_material->material.pair);
+      free(variant->partial_material);
+      variant->partial_material = NULL;
+   }
    for (unsigned i = 0; i < ARRAY_SIZE(variant->recurring); i++) {
       struct native_recurring_material *entry = variant->recurring[i];
       if (entry) {
@@ -6810,6 +6823,81 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
    return variant->specialized.vs ? &variant->specialized : &variant->compiled;
 }
 
+static struct native_shader_pair *
+native_compile_material_pair(struct native_screen *screen, struct native_context *ctx,
+                             struct native_shader_pair *parent, struct native_shader_pair *pair,
+                             const struct pvr_native_color_layout *color, unsigned fd,
+                             const struct pvr_native_specialization *spec)
+{
+   struct native_shader_variant *variant = ctx->variants[0];
+   unsigned vd = variant->vertex_dwords;
+   if (pvr_native_compile_pair(screen->compiler, ctx->vs, ctx->fs, ctx->elements->formats,
+                               vd, fd, ctx->blend, color, variant->texture_alpha,
+                               variant->normalized_samples, variant->lod_crossover,
+                               variant->single_level_filter, &variant->shadow, variant->halfz,
+                               false, false, 0, NULL, spec, true, NULL,
+                               &pair->vs, &pair->fs, &pair->resources) &&
+       native_shader_layout(pair, ctx->elements,
+                            vd <= PVR_NATIVE_VERTEX_CONSTANT_DWORDS ? vd : 0, fd) &&
+       pco_shader_binary_size(pair->fs) < pco_shader_binary_size(parent->fs))
+      return pair;
+
+   native_free_shader_pair(pair);
+   return parent;
+}
+
+/* Only consider near matches against an observed complete material. A change
+ * outside the fixed set immediately falls back to a regular program. At most
+ * one additional program is compiled for a linked variant's lifetime. */
+static struct native_shader_pair *
+native_partial_material_pair(struct native_screen *screen, struct native_context *ctx,
+                             struct native_shader_pair *parent,
+                             const struct pvr_native_color_layout *color,
+                             const uint32_t *fragment, unsigned fd)
+{
+   struct native_shader_variant *variant = ctx->variants[0];
+   struct native_partial_material *partial = variant->partial_material;
+   if (!partial) {
+      if (fd < 4)
+         return parent;
+      for (unsigned slot = 0; slot < ARRAY_SIZE(variant->recurring); slot++) {
+         const struct native_recurring_material *anchor = variant->recurring[slot];
+         if (!anchor || anchor->observations < 2)
+            continue;
+         uint32_t changed = 0;
+         for (unsigned i = 0; i < fd; i++)
+            if (anchor->words[i] != fragment[i])
+               changed |= BITFIELD_BIT(i);
+         if (!changed || util_bitcount(changed) > fd / 4)
+            continue;
+         partial = calloc(1, sizeof(*partial));
+         if (!partial)
+            return parent;
+         partial->fixed = BITFIELD_MASK(fd) & ~changed;
+         memcpy(partial->material.words, fragment, fd * sizeof(*fragment));
+         variant->partial_material = partial;
+         break;
+      }
+      if (!partial)
+         return parent;
+   }
+   u_foreach_bit(i, partial->fixed) {
+      if (partial->material.words[i] != fragment[i])
+         return parent;
+   }
+   struct native_shader_pair *pair = &partial->material.pair;
+   if (partial->material.observations == 3)
+      return pair->fs && pco_shader_binary_size(pair->fs) < pco_shader_binary_size(parent->fs) ? pair : parent;
+   if (++partial->material.observations < 3)
+      return parent;
+   struct pvr_native_specialization spec = {0};
+   u_foreach_bit(i, partial->fixed) {
+      spec.fragment.known[i] = true;
+      spec.fragment.words[i] = fragment[i];
+   }
+   return native_compile_material_pair(screen, ctx, parent, pair, color, fd, &spec);
+}
+
 /* A large fragment program can use the same material for many draws after
  * its original observation window. Cache one fragment-only specialization.
  * Vertex uniforms remain dynamic and changes in any fragment word select
@@ -6850,6 +6938,7 @@ native_stable_fragment_pair(struct native_screen *screen, struct native_context 
       const unsigned hash = _mesa_hash_data(fragment, bytes);
       unsigned slot = 0;
       warmup = 4;
+      struct native_shader_pair *fallback = parent;
       for (unsigned i = 0; i < ARRAY_SIZE(variant->recurring); ++i) {
          const struct native_recurring_material *candidate = variant->recurring[i];
          if (!candidate ||
@@ -6861,6 +6950,9 @@ native_stable_fragment_pair(struct native_screen *screen, struct native_context 
             slot = i;
       }
       struct native_recurring_material *entry = variant->recurring[slot];
+      if (!entry || entry->observations < warmup || entry->hash != hash ||
+          memcmp(entry->words, fragment, bytes))
+         fallback = native_partial_material_pair(screen, ctx, parent, color, fragment, fd);
       if (!entry) {
          entry = calloc(1, sizeof(*entry));
          if (!entry)
@@ -6870,9 +6962,12 @@ native_stable_fragment_pair(struct native_screen *screen, struct native_context 
       /* Keep finished programs and negative compile results. Only an
        * observation that has not reached its compile threshold can yield
        * its slot to a previously unseen material. */
-      if (entry->observations == warmup && entry->hash != hash)
-         return parent;
+      if (entry->observations == warmup &&
+          (entry->hash != hash || memcmp(entry->words, fragment, bytes)))
+         return fallback;
       entry->hash = hash;
+      if (entry->observations < warmup)
+         parent = fallback;
       pair = &entry->pair;
       words = entry->words;
       observations = &entry->observations;
@@ -6893,20 +6988,7 @@ native_stable_fragment_pair(struct native_screen *screen, struct native_context 
 
    struct pvr_native_specialization spec = {0};
    native_observe_uniforms(&spec.fragment, fragment, fd, true, true);
-   unsigned vd = variant->vertex_dwords;
-   if (pvr_native_compile_pair(screen->compiler, ctx->vs, ctx->fs, ctx->elements->formats,
-                               vd, fd, ctx->blend, color, variant->texture_alpha,
-                               variant->normalized_samples, variant->lod_crossover,
-                               variant->single_level_filter, &variant->shadow, variant->halfz,
-                               false, false, 0, NULL, &spec, true, NULL,
-                               &pair->vs, &pair->fs, &pair->resources) &&
-       native_shader_layout(pair, ctx->elements,
-                            vd <= PVR_NATIVE_VERTEX_CONSTANT_DWORDS ? vd : 0, fd) &&
-       pco_shader_binary_size(pair->fs) < pco_shader_binary_size(parent->fs))
-      return pair;
-
-   native_free_shader_pair(pair);
-   return parent;
+   return native_compile_material_pair(screen, ctx, parent, pair, color, fd, &spec);
 }
 
 /* Keep uniform observation on the canonical variant. A fixed-input pair
