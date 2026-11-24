@@ -43,7 +43,15 @@ static struct bounds value(struct expression *e, nir_scalar s)
 
 static struct bounds src(struct expression *e, nir_alu_instr *a, unsigned i)
 {
-   return value(e, nir_get_scalar(a->src[i].src.ssa, a->src[i].swizzle[0]));
+   struct bounds v =
+      value(e, nir_get_scalar(a->src[i].src.ssa, a->src[i].swizzle[0]));
+   /* A denormal operand can flush before arithmetic, including when a
+    * large multiplier would otherwise make its result normal. */
+   if (v.lo > 0.0 && v.lo < FLT_MIN)
+      v.lo = 0.0;
+   if (v.hi < 0.0 && v.hi > -FLT_MIN)
+      v.hi = 0.0;
+   return v;
 }
 
 /* Outward error, including flush-to-zero, the host bound calculation and
@@ -60,6 +68,10 @@ static double outward(double x, bool up, double units)
 
 static struct bounds product(struct bounds a, struct bounds b)
 {
+   /* Zero may be inside an interval rather than at one of its endpoints. */
+   if ((a.lo <= 0.0 && a.hi >= 0.0 && (isinf(b.lo) || isinf(b.hi))) ||
+       (b.lo <= 0.0 && b.hi >= 0.0 && (isinf(a.lo) || isinf(a.hi))))
+      return UNKNOWN;
    double p[] = { a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi };
    struct bounds r = { p[0], p[0] };
    for (unsigned i = 0; i < ARRAY_SIZE(p); ++i) {
@@ -69,6 +81,15 @@ static struct bounds product(struct bounds a, struct bounds b)
       r.hi = fmax(r.hi, p[i]);
    }
    return r;
+}
+
+static struct bounds sum(struct bounds a, struct bounds b)
+{
+   if ((a.lo == -INFINITY && b.hi == INFINITY) ||
+       (b.lo == -INFINITY && a.hi == INFINITY))
+      return UNKNOWN;
+   return (struct bounds){ outward(a.lo + b.lo, false, 3.0),
+                           outward(a.hi + b.hi, true, 3.0) };
 }
 
 static double log_bound(double x, bool up)
@@ -148,12 +169,10 @@ static struct bounds evaluate(struct expression *e, nir_alu_instr *alu)
          p.lo = outward(p.lo, false, 2.0);
          p.hi = outward(p.hi, true, 2.0);
       }
-      return (struct bounds){ outward(p.lo + c.lo, false, 3.0),
-                              outward(p.hi + c.hi, true, 3.0) };
+      return sum(p, c);
    }
    case nir_op_fadd:
-      return (struct bounds){ outward(a.lo + b.lo, false, 3.0),
-                              outward(a.hi + b.hi, true, 3.0) };
+      return sum(a, b);
    default:
       return UNKNOWN;
    }
