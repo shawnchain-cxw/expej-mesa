@@ -2133,6 +2133,47 @@ static void finish_nir_order(nir_shader *nir)
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
 
+/* A strict min/max with one finite literal can select that literal on
+ * unordered inputs in the same comparison that chooses the extremum.
+ * Do this after algebraic optimization so the ordered select reaches
+ * instruction selection intact. */
+static bool fold_ordered_float_bound(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   if (alu->op != nir_op_bcsel || alu->def.bit_size != 32 || alu->def.num_components != 1)
+      return false;
+   nir_scalar select = nir_get_scalar(&alu->def, 0);
+   nir_scalar unordered = nir_scalar_chase_alu_src(select, 0);
+   nir_scalar literal = nir_scalar_chase_alu_src(select, 1);
+   nir_scalar extremum = nir_scalar_chase_alu_src(select, 2);
+   if (!nir_scalar_is_alu(unordered) || nir_scalar_alu_op(unordered) != nir_op_fneu ||
+       !nir_scalar_is_const(literal) || !nir_scalar_is_alu(extremum))
+      return false;
+   nir_op op = nir_scalar_alu_op(extremum);
+   if (op != nir_op_fmin && op != nir_op_fmax)
+      return false;
+   nir_scalar x = nir_scalar_chase_alu_src(unordered, 0);
+   if (x.def->bit_size != 32 || !nir_scalar_equal(x, nir_scalar_chase_alu_src(unordered, 1)))
+      return false;
+   nir_scalar left = nir_scalar_chase_alu_src(extremum, 0);
+   nir_scalar right = nir_scalar_chase_alu_src(extremum, 1);
+   if (!nir_scalar_equal(x, left))
+      SWAP(left, right);
+   uint32_t bits = nir_scalar_as_uint(literal);
+   if (!nir_scalar_equal(x, left) || !nir_scalar_is_const(right) ||
+       nir_scalar_as_uint(right) != bits || (bits & 0x7f800000u) == 0x7f800000u)
+      return false;
+   /* A tie returns the literal. Keep the original sequence for subnormal
+    * bounds and signed-zero ties which could require the other operand. */
+   if (!(bits & 0x7f800000u) && (bits != (op == nir_op_fmin ? 0x80000000u : 0u)))
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *input = nir_channel(b, x.def, x.comp);
+   nir_def *bound = nir_imm_int(b, bits);
+   nir_def *use_input = op == nir_op_fmin ? nir_flt(b, input, bound) : nir_flt(b, bound, input);
+   nir_def_replace(&alu->def, nir_bcsel(b, use_input, input, bound));
+   return true;
+}
+
 void pco_schedule_fragment_alternative(nir_shader *nir)
 {
    const nir_schedule_options schedule = { .threshold = 16 };
@@ -2194,6 +2235,11 @@ void pco_postprocess_nir_with_alternative(pco_ctx *ctx, nir_shader *nir,
    }
 
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && data->common.native_texture_fetch &&
+       !nir_is_denorm_preserve(nir->info.float_controls_execution_mode, 32)) {
+      NIR_PASS(_, nir, nir_shader_alu_pass, fold_ordered_float_bound,
+               nir_metadata_control_flow, NULL);
+   }
 
    /* Temporary: lower phi undefs to zero because at this stage we don't want to
     * lower *all* undefs to zero, but still want to avoid undefined behaviour...
