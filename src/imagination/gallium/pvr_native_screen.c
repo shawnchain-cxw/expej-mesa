@@ -2359,8 +2359,10 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       transfer->stride = box->width * util_format_get_blocksize(resource->format);
       transfer->layer_stride = transfer->stride * box->height;
       mapping->linear = malloc(transfer->layer_stride);
+      bool preserve = (usage & PIPE_MAP_READ) ||
+                      !(usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE));
       if (!mapping->staging || !mapping->linear ||
-          ((usage & PIPE_MAP_READ) && !native_transfer_fbc_region(ctx, mapping, res, box, false))) {
+          (preserve && !native_transfer_fbc_region(ctx, mapping, res, box, false))) {
          pipe_resource_reference(&mapping->staging, NULL);
          free(mapping->linear);
          free(mapping);
@@ -3033,12 +3035,12 @@ static bool native_transfer_fbc_region(struct pipe_context *ctx, struct native_t
            native_finish_draws_locked(screen);
    if (ok) {
       for (int row = 0; row < box->height; row++) {
+         uint8_t *staging_row = pixels + (size_t)row * staging->stride;
+         uint8_t *cpu_row = cpu + (size_t)row * map->base.stride;
          if (write)
-            memcpy(pixels, cpu, box->width * cpp);
+            memcpy(staging_row, cpu_row, box->width * cpp);
          else
-            memcpy(cpu, pixels, box->width * cpp);
-         pixels += staging->stride;
-         cpu += map->base.stride;
+            memcpy(cpu_row, staging_row, box->width * cpp);
       }
       if (write)
          ok = !native_transfer_copy_locked(screen, image, staging, &local, &tiles, &tiles,
