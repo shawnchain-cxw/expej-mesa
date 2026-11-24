@@ -201,6 +201,7 @@ struct native_render_batch {
    unsigned vertex_literal_dwords, vertex_ubo_dwords, vertex_array_count;
    uint32_t vertex_gather_mask;
    bool reads_color, samples_depth, punch_through, depth_feedback, depth_bias_enabled;
+   bool writes_zs;
    bool can_order_tile_passes;
    uint8_t isp_user_pass;
    bool fragment_accesses_buffers, external_shader_writes, geometry_can_overlap;
@@ -7242,6 +7243,18 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    struct pipe_scissor_state store = batch->color_writeback;
    const struct native_resource *first_color = batch->colors[0];
    struct native_depth_slice *zs = batch->depth_slice;
+   /* A read-only test against a deferred clear leaves the attachment
+    * uniformly clear. Keep that value for the next job. Partial renders
+    * retain their normal backing store for tile spills. */
+   bool keep_zs_clear = zs && zs->pending_clear && !batch->writes_zs &&
+      !batch->external_shader_writes && !batch->depth->texture_maps && !zs->shadow_offset &&
+      !(batch->depth->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
+                                   PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHADER_IMAGE));
+#ifdef HAVE_POWERVR
+   keep_zs_clear = keep_zs_clear && !batch->depth->shared;
+#endif
+   if (keep_zs_clear)
+      pvr_native_discard_fragment_zs(batch->streams.fragment);
    bool depth_only = (batch->streams.fragment[8] & PVR_NATIVE_ZLS_ONLY_RENDER) &&
                      first_color == (struct native_resource *)batch->ctx->depth_only_color;
    bool track_depth = zs && zs->pending_clear && batch->depth &&
@@ -7459,7 +7472,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
             color->snapshot_copy->storage_revision = color->revision;
       }
    }
-   if (batch->depth_slice) {
+   if (batch->depth_slice && !keep_zs_clear) {
       zs->stored_revision = track_depth ? batch->depth->revision : 0;
       if (track_depth) {
          zs->stored_clear = zs->clear_value;
@@ -11138,6 +11151,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->samples_depth = samples_depth;
       batch->flags = flags;
    }
+   batch->writes_zs = (batch->count && batch->writes_zs) || depth_state.write || stencil_test;
    if (!snapshot_coverage && snapshot->valid && snapshot->owner == targets[0]) {
       struct pipe_scissor_state damage;
       if (color_count != 1 || primary != 0 || samples != 1 ||
