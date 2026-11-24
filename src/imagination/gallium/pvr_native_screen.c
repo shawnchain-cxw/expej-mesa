@@ -6754,16 +6754,23 @@ static struct native_shader_pair *
 native_stable_fragment_pair(struct native_screen *screen, struct native_context *ctx,
                             struct native_shader_pair *parent,
                             const struct pvr_native_color_layout *color,
-                            const uint32_t *fragment, unsigned fd)
+                            const uint32_t *fragment, unsigned fd, uint64_t raster_pixels)
 {
    struct native_shader_variant *variant = ctx->variants[0];
    const unsigned warmup = 8;
    if (!ctx->elements || !fd || variant->gs || ctx->tcs || ctx->tes || variant->points ||
        variant->depth_clamp || variant->stippled || variant->layered ||
        variant->filter.point_unit || variant->filter.varying ||
-       pco_shader_binary_size(parent->fs) < 2048)
+       parent == &variant->mesh_pair || parent == &variant->varying_pair)
       return parent;
 
+   /* Compiling another linked pair in a draw is only worthwhile when there
+    * is substantial fragment work to amortize it. Use the clipped raster
+    * area and the currently selected program rather than framebuffer size.
+    */
+   unsigned parent_bytes = pco_shader_binary_size(parent->fs);
+   if (parent_bytes < 2048 || raster_pixels * parent_bytes < (UINT64_C(1) << 32))
+      return parent;
    struct native_shader_pair *pair = &variant->stable_fragment_pair;
    size_t bytes = fd * sizeof(*fragment);
    bool matches = variant->stable_fragment_draws &&
@@ -10158,8 +10165,6 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       *compile_failed = true;
       return native_draw_failure("shader compilation or layout");
    }
-   if (!use_box && !pair->dynamic_filter && !pair->samples_box_sums)
-      pair = native_stable_fragment_pair(screen, ctx, pair, &color_layout, fragment, fragment_dwords);
    if (!use_box && !indexed && !robust_vertex_fetch && !batch->count && stream_count && !needs_vertex_id &&
        !ctx->gs && !ctx->tcs && !ctx->tes && !ve->has_instance_attributes && !ctx->xfb_count &&
        !ctx->vs->info.writes_memory && !depth_clamp && !ctx->variants[0]->stippled &&
@@ -10168,6 +10173,11 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       native_vertex_constants(&screen->vertex_cache, ve, draw->count, stream_count,
                               vertex_streams, owners, &inputs);
       pair = native_select_mesh_pair(screen, ctx, pair, &color_layout, &inputs, vertex);
+   }
+   if (!use_box && !discard && !pair->dynamic_filter && !pair->samples_box_sums) {
+      uint64_t raster_pixels = (uint64_t)(max[0] - min[0]) * (max[1] - min[1]);
+      pair = native_stable_fragment_pair(screen, ctx, pair, &color_layout, fragment,
+                                         fragment_dwords, raster_pixels);
    }
    /* The cost of retained shader loops can depend on runtime data.
     * Submit each such draw separately to bound cumulative job runtime.
