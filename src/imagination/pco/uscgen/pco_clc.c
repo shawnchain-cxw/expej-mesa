@@ -406,7 +406,10 @@ static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    pco_shader *shader = pco_trans_nir(ctx, nir, data, NULL);
-   pco_process_ir(ctx, shader);
+   if (!shader || !pco_process_ir(ctx, shader)) {
+      fprintf(stderr, "Failed to compile prebuilt shader %s\n", nir->info.name ? nir->info.name : "");
+      exit(EXIT_FAILURE);
+   }
    pco_encode_ir(ctx, shader);
 
    return shader;

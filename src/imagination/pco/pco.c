@@ -90,8 +90,12 @@ static void pco_run_compile_job(void *arg)
    struct pco_compile_job *job = arg;
    job->result = pco_trans_nir(job->ctx, job->nir, job->data, job->mem_ctx);
    if (job->result) {
-      pco_process_ir(job->ctx, job->result);
-      pco_encode_ir(job->ctx, job->result);
+      if (pco_process_ir(job->ctx, job->result)) {
+         pco_encode_ir(job->ctx, job->result);
+      } else {
+         ralloc_free(job->result);
+         job->result = NULL;
+      }
    }
 }
 

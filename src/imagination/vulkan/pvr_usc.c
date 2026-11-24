@@ -76,8 +76,15 @@ static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    pco_postprocess_nir(ctx, nir, data);
 
    pco_shader *shader = pco_trans_nir(ctx, nir, data, NULL);
+   if (!shader) {
+      ralloc_free(nir);
+      return NULL;
+   }
    ralloc_steal(shader, nir);
-   pco_process_ir(ctx, shader);
+   if (!pco_process_ir(ctx, shader)) {
+      ralloc_free(shader);
+      return NULL;
+   }
    pco_encode_ir(ctx, shader);
    if (cache)
       pco_internal_shader_cache_put(ctx, key, shader);

@@ -912,7 +912,7 @@ static bool extract_vertex_uniform_math(pco_shader *shader)
    }
    pco_pre_ra_legalize(pre);
    pco_ra(pre);
-   if (pre->data.common.spilled_temps || pre->data.common.temps > 32) {
+   if (pre->ra_failed || pre->data.common.spilled_temps || pre->data.common.temps > 32) {
       ralloc_free(pre);
       goto skip;
    }
@@ -951,7 +951,7 @@ skip:
  * \param[in] ctx PCO compiler context.
  * \param[in,out] shader PCO shader.
  */
-void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
+bool pco_process_ir(pco_ctx *ctx, pco_shader *shader)
 {
    pco_validate_shader(shader, "before passes");
 
@@ -997,6 +997,8 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_schedule);
    PCO_PASS(_, shader, pco_pre_ra_legalize);
    PCO_PASS(_, shader, pco_ra);
+   if (shader->ra_failed)
+      return false;
    PCO_PASS(_, shader, pco_post_ra_legalize);
    PCO_PASS(_, shader, pco_end);
    if (shader->uniform_preamble) {
@@ -1014,4 +1016,5 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
 
    if (pco_should_print_shader(shader))
       pco_print_shader(shader, stdout, "after passes");
+   return true;
 }

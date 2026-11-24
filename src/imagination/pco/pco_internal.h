@@ -399,6 +399,7 @@ typedef struct _pco_shader {
    const char *name; /** Shader name. */
    bool is_internal; /** Whether this is an internal shader. */
    bool is_grouped; /** Whether the shader uses igrps. */
+   bool ra_failed;
    bool is_legalized; /** Whether the shader has been legalized. */
    bool allows_output_fp_rewrites; /** Immutable NIR controls during grouping. */
 

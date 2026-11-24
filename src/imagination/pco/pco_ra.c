@@ -116,6 +116,7 @@ typedef struct _pco_ra_ctx {
    unsigned spill_channels;
 
    bool done;
+   bool separate_vectors;
 } pco_ra_ctx;
 
 /**
@@ -666,7 +667,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
 
       /* Can't override vec ssa sources if they're referenced more than once. */
-      if (vec_has_repeated_ssas(instr))
+      if (ctx->separate_vectors || vec_has_repeated_ssas(instr))
          continue;
 
       pco_ref dest = instr->dest[0];
@@ -984,6 +985,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    bool allocated = ra_allocate(ra_graph);
    bool force_spill = false;
    if (!allocated || force_spill) {
+      /* Joining vector lifetimes can prevent a legal assignment. Retry
+       * with independent values and explicit copies before spilling. */
+      if (!ctx->separate_vectors && _mesa_hash_table_u64_num_entries(overrides)) {
+         ctx->separate_vectors = true;
+         ralloc_free(ra_regs);
+         return false;
+      }
       if (!ctx->spilling_setup) {
          ctx->spill_inst_addr_comps[0] = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
          ctx->spill_inst_addr_comps[1] = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
@@ -1027,8 +1035,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
          unsigned spill_index = ra_get_best_spill_node(ra_graph);
          if (spill_index == ~0) {
-            fprintf(stderr, "FATAL: Failed to get best spill node.\n");
-            abort();
+            fprintf(stderr, "PowerVR register allocation exhausted in %s shader (%u temporary registers, %u SSA values).\n",
+                    mesa_shader_stage_name(func->parent_shader->stage), ctx->allocable_temps, num_ssas);
+            func->parent_shader->ra_failed = true;
+            ctx->done = true;
+            ralloc_free(ra_regs);
+            return false;
          }
 
          spill(spill_index, widths[spill_index], func, ctx);
@@ -1358,6 +1370,8 @@ bool pco_ra(pco_shader *shader)
       ctx.done = false;
       while (!ctx.done)
          progress |= pco_ra_func(func, &ctx);
+      if (shader->ra_failed)
+         return false;
 
       shader->data.common.temps = MAX2(shader->data.common.temps, func->temps);
       shader->data.common.vtxins =
