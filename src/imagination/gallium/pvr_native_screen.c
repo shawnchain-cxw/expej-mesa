@@ -496,7 +496,7 @@ struct native_resource {
    uint32_t clear_color[PVR_NATIVE_COLOR_OUTPUT_DWORDS];
    unsigned write_maps, texture_maps;
    bool pristine_clear, pending_clear, stream_upload, twiddled, depth_texture, scanout_fbc;
-   bool legacy_linear_scanout;
+   bool legacy_linear_scanout, compress_on_clear;
    bool gpu_accessed, depth_compressed;
 #ifdef HAVE_POWERVR
    struct renderonly_scanout *scanout;
@@ -1396,10 +1396,13 @@ static int native_create_resource_bo_locked(struct native_screen *screen,
    return ret;
 }
 
+enum native_allocation_layout { native_implicit, native_explicit_linear, native_explicit_fbc };
+
 static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
-                                                      const struct pipe_resource *templ, bool scanout_fbc)
+                       const struct pipe_resource *templ, enum native_allocation_layout layout)
 {
    struct native_screen *screen = (struct native_screen *)base;
+   bool scanout_fbc = layout == native_explicit_fbc;
    bool buffer = templ->target == PIPE_BUFFER;
    unsigned samples = MAX2(templ->nr_storage_samples, 1);
    bool cube = templ->target == PIPE_TEXTURE_CUBE || templ->target == PIPE_TEXTURE_CUBE_ARRAY;
@@ -1594,6 +1597,18 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
          }
       }
    }
+#ifdef HAVE_POWERVR
+   /* Keep strided GL textures directly mappable. Reserve the 16x4 header
+    * for large private images; a full GPU clear can then start compressed
+    * storage without allocating, copying or exposing a new layout.
+    */
+   if (layout == native_implicit && !res->twiddled && !res->compression_header &&
+       bind == private_color && templ->flags == PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY &&
+       size >= 4 * 1024 * 1024 && native_fbc_modifier_resource(screen, templ)) {
+      res->compress_on_clear = true;
+      size += align((size_t)res->stride * templ->height0 / 32, 256);
+   }
+#endif
    size = align(size, page_size);
    res->stream_upload = buffer && templ->usage == PIPE_USAGE_STREAM &&
                         (templ->flags & PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE) && size <= 8 * 1024 * 1024;
@@ -1650,14 +1665,14 @@ static struct pipe_resource *native_resource_create(struct pipe_screen *base,
    struct native_screen *screen = (struct native_screen *)base;
    if (!screen->ro && (templ->bind & PIPE_BIND_SCANOUT) &&
        (templ->bind & PIPE_BIND_RENDER_TARGET) && native_fbc_modifier_resource(screen, templ)) {
-      struct pipe_resource *resource = native_resource_alloc(base, templ, true);
+      struct pipe_resource *resource = native_resource_alloc(base, templ, native_explicit_fbc);
       if (resource) {
          ((struct native_resource *)resource)->legacy_linear_scanout = true;
          return resource;
       }
    }
 #endif
-   return native_resource_alloc(base, templ, false);
+   return native_resource_alloc(base, templ, native_implicit);
 }
 
 #ifdef HAVE_POWERVR
@@ -1728,18 +1743,18 @@ static struct pipe_resource *native_resource_create_with_modifiers(struct pipe_s
     * consumers that carry modifiers through signed EGL attributes.
     * Use the negotiated linear layout for these explicit scanout requests. */
    if (linear && !screen->ro && (templ->bind & PIPE_BIND_SCANOUT))
-      return native_resource_alloc(base, templ, false);
+      return native_resource_alloc(base, templ, native_explicit_linear);
 
    if (fbc && native_fbc_modifier_resource(screen, templ)) {
       /* Keep negotiated buffers exportable even when legacy GBM does not
        * pass GBM_BO_USE_SCANOUT to the modifier allocator. */
       struct pipe_resource share = *templ;
       share.bind |= PIPE_BIND_SHARED;
-      struct pipe_resource *res = native_resource_alloc(base, &share, true);
+      struct pipe_resource *res = native_resource_alloc(base, &share, native_explicit_fbc);
       if (res)
          return res;
    }
-   return linear ? native_resource_alloc(base, templ, false) : NULL;
+   return linear ? native_resource_alloc(base, templ, native_explicit_linear) : NULL;
 }
 #endif
 
@@ -2233,6 +2248,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    /* The GPU only reads private vertex and index buffers. A CPU read
     * can share the contents with pending draws without submitting them.
     */
+   res->compress_on_clear = false;
    const unsigned vertex_input = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER;
    bool vertex_buffer = resource->target == PIPE_BUFFER &&
                         (resource->bind & vertex_input) && !(resource->bind & ~vertex_input) &&
@@ -13385,6 +13401,15 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
             }
             bool clipped = width != u_minify(target->base.width0, slice.level) ||
                            height != u_minify(target->base.height0, slice.level);
+#ifdef HAVE_POWERVR
+            if (target->compress_on_clear && !clipped && !scissor &&
+                !target->gpu_accessed && !target->shared && !target->scanout &&
+                !target->texture_maps && !target->write_maps) {
+               target->compress_on_clear = false;
+               target->scanout_fbc = target->legacy_linear_scanout = true;
+               target->compression_header = align((size_t)target->stride * height / 32, 256);
+            }
+#endif
             const bool snapshot_storage_known = screen->snapshot.owner == target &&
                screen->snapshot.storage_revision == target->revision;
             const bool copy_storage_known = target->snapshot_copy &&
