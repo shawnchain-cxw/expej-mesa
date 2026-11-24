@@ -47,7 +47,8 @@ pco_shader *pvr_native_compile_mrt_eot(pco_ctx *ctx, const struct pvr_device_inf
                                         unsigned attachment_count, unsigned spill_count,
                                         const uint64_t *tile_addresses);
 pco_shader *pvr_native_compile_color_scale(pco_ctx *ctx, bool fixed_mip);
-pco_shader *pvr_native_compile_color_copy(pco_ctx *ctx);
+enum pvr_native_copy_coords { PVR_COPY_DIRECT, PVR_COPY_FLIP_Y, PVR_COPY_AFFINE };
+pco_shader *pvr_native_compile_color_copy(pco_ctx *ctx, enum pvr_native_copy_coords coords);
 pco_shader *pvr_native_compile_color_resolve(pco_ctx *ctx, enum pipe_format format, unsigned samples);
 pco_shader *pvr_native_compile_color_ms_load(pco_ctx *ctx, enum pipe_format format, unsigned samples);
 

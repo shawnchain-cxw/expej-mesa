@@ -437,7 +437,8 @@ struct native_screen {
    int fd;
    uint32_t vm, transfer, sync;
    uint32_t signaled_sync;
-   unsigned mip_shader_temps[2], copy_shader_temps;
+   unsigned mip_shader_temps[2], copy_shader_temps[PVR_COPY_AFFINE + 1];
+   unsigned copy_shader_offset[PVR_COPY_AFFINE + 1];
    bool fixed_mip_unavailable;
    unsigned resolve_temps[2];
    struct {
@@ -2810,7 +2811,7 @@ static bool native_prepare_copy_program(struct native_screen *screen)
    if (screen->copy_usc.handle)
       return true;
 
-   pco_shader *shader = pvr_native_compile_color_copy(screen->compiler);
+   pco_shader *shader = pvr_native_compile_color_copy(screen->compiler, PVR_COPY_AFFINE);
    if (!shader || !pco_shader_binary_size(shader) || pco_shader_binary_size(shader) > page_size / 2) {
       ralloc_free(shader);
       return false;
@@ -2829,8 +2830,22 @@ static bool native_prepare_copy_program(struct native_screen *screen)
       screen->copy_slots[i].sync = sync.handle;
    }
    memcpy(screen->copy_usc.map, pco_shader_binary_data(shader), pco_shader_binary_size(shader));
-   screen->copy_shader_temps = pco_shader_data(shader)->common.temps;
+   screen->copy_shader_temps[PVR_COPY_AFFINE] = pco_shader_data(shader)->common.temps;
+   unsigned next = ALIGN_POT(pco_shader_binary_size(shader), 64);
    ralloc_free(shader);
+   /* Keep the resolve programs in the second half. An optional program
+    * which does not fit simply leaves its copies on the affine path. */
+   for (unsigned mode = PVR_COPY_DIRECT; mode < PVR_COPY_AFFINE; mode++) {
+      shader = pvr_native_compile_color_copy(screen->compiler, mode);
+      unsigned bytes = shader ? pco_shader_binary_size(shader) : 0;
+      if (bytes && next + bytes <= page_size / 2) {
+         memcpy((uint8_t *)screen->copy_usc.map + next, pco_shader_binary_data(shader), bytes);
+         screen->copy_shader_offset[mode] = next;
+         screen->copy_shader_temps[mode] = pco_shader_data(shader)->common.temps;
+         next += ALIGN_POT(bytes, 64);
+      }
+      ralloc_free(shader);
+   }
    return true;
 
 fail:
@@ -2884,8 +2899,15 @@ static int native_transfer_copy_locked(struct native_screen *screen, struct nati
    if (!native_materialize_clear(screen, src))
       return -EIO;
 
-   uint32_t usc = copy_program_offset;
-   unsigned temps = screen->copy_shader_temps;
+   enum pvr_native_copy_coords mode = PVR_COPY_AFFINE;
+   if (samples == 1 && !flip_x && source->x == target->x && source->width == target->width &&
+       source->height == target->height && (flip_y || source->y == target->y)) {
+      enum pvr_native_copy_coords unit = flip_y ? PVR_COPY_FLIP_Y : PVR_COPY_DIRECT;
+      if (screen->copy_shader_offset[unit])
+         mode = unit;
+   }
+   uint32_t usc = copy_program_offset + screen->copy_shader_offset[mode];
+   unsigned temps = screen->copy_shader_temps[mode];
    if (samples > 1 && !native_prepare_resolve_program(screen, native_color_output_format(dst_format),
                                                      samples, &usc, &temps))
       return screen->lost ? -EIO : -ENOTSUP;
@@ -2943,6 +2965,8 @@ static int native_transfer_copy_locked(struct native_screen *screen, struct nati
    data->shared[9] = fui(scale_y);
    data->shared[10] = fui(source->x + (flip_x ? source->width : 0) - target->x * scale_x);
    data->shared[11] = fui(source->y + (flip_y ? source->height : 0) - target->y * scale_y);
+   if (mode == PVR_COPY_FLIP_Y)
+      data->shared[8] = data->shared[11];
    stream[2] = pds_offset;
    stream[3] = pds_offset + offsetof(struct pvr_native_pixel_program, uniform_code);
    stream[5] = pds_offset + offsetof(struct pvr_native_pixel_program, uniform_data);

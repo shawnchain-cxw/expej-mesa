@@ -1326,6 +1326,9 @@ static pco_shader *native_compile_color_read(pco_ctx *ctx, enum pipe_format form
    nir_def *coords = nir_channels(&b, nir_load_var(&b, pos), 3);
    if (volume) {
       coords = native_volume_coords(&b, coords, PVR_NATIVE_TEXTURE_STATE_DWORDS);
+   } else if (coord_words == 1) {
+      nir_def *origin = nir_load_preamble(&b, 1, 32, .base = PVR_NATIVE_TEXTURE_STATE_DWORDS);
+      coords = nir_vec2(&b, nir_channel(&b, coords, 0), nir_fsub(&b, origin, nir_channel(&b, coords, 1)));
    } else if (coord_words && !fixed_mip) {
       coords = nir_fmul(&b, coords, nir_load_preamble(&b, 2, 32, .base = PVR_NATIVE_TEXTURE_STATE_DWORDS));
    }
@@ -1384,9 +1387,10 @@ pco_shader *pvr_native_compile_color_scale(pco_ctx *ctx, bool fixed_mip)
                                     false, 1, false, fixed_mip);
 }
 
-pco_shader *pvr_native_compile_color_copy(pco_ctx *ctx)
+pco_shader *pvr_native_compile_color_copy(pco_ctx *ctx, enum pvr_native_copy_coords coords)
 {
-   return native_compile_color_read(ctx, PIPE_FORMAT_R8G8B8A8_UNORM, 4, false, 1, false, false);
+   const unsigned words = coords == PVR_COPY_DIRECT ? 0 : coords == PVR_COPY_FLIP_Y ? 1 : 4;
+   return native_compile_color_read(ctx, PIPE_FORMAT_R8G8B8A8_UNORM, words, false, 1, false, false);
 }
 
 pco_shader *pvr_native_compile_color_resolve(pco_ctx *ctx, enum pipe_format format, unsigned samples)
