@@ -204,6 +204,9 @@ enum pco_image_meta {
 
 /* High bit of PCO_IMAGE_META_PCK_INFO for native Gallium storage images. */
 #define PCO_IMAGE_META_NATIVE_BOUND (1U << 31)
+/* Two-dimensional integer views reuse the buffer-only size word. A positive
+ * value is a byte pitch; a negative value encodes the tiled square's side. */
+#define PCO_IMAGE_META_2D_LAYOUT PCO_IMAGE_META_BUFFER_ELEMS
 
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {

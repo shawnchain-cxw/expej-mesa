@@ -8142,6 +8142,11 @@ native_write_images(struct native_screen *screen, const struct pipe_image_view v
       }
       memcpy(shared + slot, words, 4 * sizeof(uint32_t));
       uint32_t *meta = shared + slot + 4;
+      meta[PCO_IMAGE_META_2D_LAYOUT] = 0;
+      if (!volume && (view->format == PIPE_FORMAT_R32_UINT || view->format == PIPE_FORMAT_R32_SINT)) {
+         unsigned side = util_next_power_of_two(MIN2(tex.width, tex.height));
+         meta[PCO_IMAGE_META_2D_LAYOUT] = tex.twiddled ? 0u - side : tex.pitch;
+      }
       meta[PCO_IMAGE_META_LAYER_SIZE] = res->image_layer_stride;
       meta[PCO_IMAGE_META_Z_SLICE] = slice ? first + 1 : 0;
       meta[PCO_IMAGE_META_PCK_INFO] = pack | PCO_IMAGE_META_NATIVE_BOUND;

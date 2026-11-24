@@ -1278,7 +1278,8 @@ static pco_instr *trans_load_global(trans_ctx *tctx,
                  pco_ref_drc(PCO_DRC_0),
                  pco_ref_imm8(chans),
                  addr,
-                 .mcu_cache_mode_ld = tctx->vulkan_memory_model
+                 .mcu_cache_mode_ld = (tctx->vulkan_memory_model ||
+                                       (nir_intrinsic_access(intr) & ACCESS_COHERENT))
                                         ? PCO_MCU_CACHE_MODE_LD_BYPASS
                                         : PCO_MCU_CACHE_MODE_LD_NORMAL);
 }

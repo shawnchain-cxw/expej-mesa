@@ -1111,6 +1111,21 @@ static nir_def *native_image_coord_in_bounds(nir_builder *b,
    return nir_iand(b, in_bounds, native_image_bound(b, tex_meta));
 }
 
+static nir_def *
+native_image_word_offset(nir_builder *b, nir_def *coords, nir_def *layout)
+{
+   nir_def *x = nir_channel(b, coords, 0);
+   nir_def *y = nir_channel(b, coords, 1);
+   nir_def *side = nir_ineg(b, layout);
+   nir_def *mask = nir_iadd_imm(b, side, -1);
+   nir_def *within = nir_interleave(b, nir_i2i16(b, nir_iand(b, y, mask)),
+                                    nir_i2i16(b, nir_iand(b, x, mask)));
+   nir_def *block = nir_iand(b, nir_ior(b, x, y), nir_inot(b, mask));
+   nir_def *tiled = nir_imul_imm(b, nir_iadd(b, within, nir_imul(b, block, side)), 4);
+   nir_def *linear = nir_iadd(b, nir_imul(b, y, layout), nir_imul_imm(b, x, 4));
+   return nir_bcsel(b, nir_ilt_imm(b, layout, 0), tiled, linear);
+}
+
 static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
 {
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -1434,6 +1449,13 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
          twiddled_offset =
             nir_imul_imm(b, twiddled_offset, util_format_get_blocksize(format));
 
+         if (native) {
+            nir_def *meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
+                                                 .desc_set = desc_set, .binding = binding);
+            nir_def *layout = nir_channel(b, meta, PCO_IMAGE_META_2D_LAYOUT);
+            twiddled_offset = nir_bcsel(b, nir_ine_imm(b, layout, 0),
+                                        native_image_word_offset(b, coords, layout), twiddled_offset);
+         }
          if (is_array)
             array_index = nir_channel(b, coords, 2);
 
@@ -1535,6 +1557,7 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
 
    bool native = data->common.native_texture_fetch;
    nir_def *meta = NULL;
+   nir_def *word = NULL;
    if (native) {
       /* Check API coordinates before translating buffer and cube images. */
       meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
@@ -1543,6 +1566,23 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
                                                     coords, tex_state, meta);
       data->common.uses.usclib = true;
       nir_push_if(b, valid);
+      if (intr->intrinsic == nir_intrinsic_image_deref_load && !ia &&
+          image_dim == GLSL_SAMPLER_DIM_2D && !is_array && !msaa &&
+          (format == PIPE_FORMAT_R32_UINT || format == PIPE_FORMAT_R32_SINT) &&
+          (nir_intrinsic_access(intr) & ACCESS_COHERENT)) {
+         /* Image atomics run on the memory unit. The texture sampler can
+          * return a stale word immediately after an atomic in the same lane. */
+         nir_def *layout = nir_channel(b, meta, PCO_IMAGE_META_2D_LAYOUT);
+         nir_push_if(b, nir_ine_imm(b, layout, 0));
+         nir_def *base = usclib_tex_state_address(b, tex_state);
+         nir_def *address = nir_uadd64_32(b, nir_channel(b, base, 0), nir_channel(b, base, 1),
+                                          native_image_word_offset(b, coords, layout));
+         nir_def *r = nir_load_global_2x32(b, 1, 32, address, .access = nir_intrinsic_access(intr),
+                                           .align_mul = 4, .align_offset = 0);
+         word = nir_trim_vector(b, nir_vec4(b, r, nir_imm_int(b, 0), nir_imm_int(b, 0),
+                                            nir_imm_int(b, 1)), intr->def.num_components);
+         nir_push_else(b, NULL);
+      }
    }
 
    /* Special case, override buffers to be 2D. */
@@ -1694,6 +1734,15 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
 
    nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
 
+   if (word) {
+      nir_pop_if(b, NULL);
+      nir_def *value = nir_if_phi(b, word, &smp->def);
+      nir_push_else(b, NULL);
+      nir_def *zero = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
+      nir_pop_if(b, NULL);
+      nir_progress(true, b->impl, nir_metadata_none);
+      return nir_if_phi(b, value, zero);
+   }
    if (intr->intrinsic == nir_intrinsic_image_deref_load)
       return &smp->def;
 
