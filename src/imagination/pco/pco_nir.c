@@ -2234,6 +2234,10 @@ void pco_postprocess_nir_with_alternative(pco_ctx *ctx, nir_shader *nir,
       }
    }
 
+   if (alternative && data->common.native_texture_fetch &&
+       !nir_is_denorm_preserve(nir->info.float_controls_execution_mode, 32))
+      NIR_PASS(_, nir, pco_guard_unorm_color);
+
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
    if (nir->info.stage == MESA_SHADER_FRAGMENT && data->common.native_texture_fetch &&
        !nir_is_denorm_preserve(nir->info.float_controls_execution_mode, 32)) {

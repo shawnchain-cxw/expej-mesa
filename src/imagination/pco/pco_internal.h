@@ -30,6 +30,8 @@
 #include "util/shader_stats.h"
 #include "util/u_queue.h"
 #include "pco_ops.h"
+
+bool pco_guard_unorm_color(nir_shader *nir);
 #include "spirv/nir_spirv.h"
 #include "util/compiler.h"
 #include "util/hash_table.h"
