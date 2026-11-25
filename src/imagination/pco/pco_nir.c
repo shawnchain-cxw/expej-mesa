@@ -2181,6 +2181,49 @@ void pco_schedule_fragment_alternative(nir_shader *nir)
    finish_nir_order(nir);
 }
 
+/* A scalar register snapshot at a branch can keep the register and its copy
+ * live across the entire loop. Delay a read to its consumer only if the CFG
+ * has a single path back to the original read and no store on that path. */
+static bool can_delay_register_read(nir_intrinsic_instr *load, nir_instr *consumer)
+{
+   nir_intrinsic_instr *reg = nir_reg_get_decl(load->src[0].ssa);
+   nir_block *block = consumer->block;
+   for (unsigned depth = 0; depth < 8; depth++) {
+      nir_foreach_reg_store(use, reg) {
+         nir_instr *store = nir_src_parent_instr(use);
+         if (store->block == block &&
+             (block != consumer->block || store->index < consumer->index) &&
+             (block != load->instr.block || store->index > load->instr.index))
+            return false;
+      }
+      if (block == load->instr.block)
+         return true;
+      if (nir_block_num_preds(block) != 1)
+         return false;
+      block = *_nir_pred_iter_begin(block);
+   }
+   return false;
+}
+
+static bool delay_register_read(nir_builder *b, nir_intrinsic_instr *load, void *unused)
+{
+   if (load->intrinsic != nir_intrinsic_load_reg || load->def.num_components != 1)
+      return false;
+   bool changed = false;
+   nir_foreach_use_safe(use, &load->def) {
+      nir_instr *consumer = nir_src_parent_instr(use);
+      if (consumer->block == load->instr.block || consumer->type == nir_instr_type_phi ||
+          !can_delay_register_read(load, consumer))
+         continue;
+      b->cursor = nir_before_instr(consumer);
+      nir_instr *copy = nir_instr_clone(b->shader, &load->instr);
+      nir_builder_instr_insert(b, copy);
+      nir_src_rewrite(use, &nir_instr_as_intrinsic(copy)->def);
+      changed = true;
+   }
+   return changed;
+}
+
 /**
  * \brief Runs post-processing passes on a NIR shader.
  *
@@ -2257,6 +2300,22 @@ void pco_postprocess_nir_with_alternative(pco_ctx *ctx, nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_move_vec_src_uses_to_dest, false);
    NIR_PASS(_, nir, nir_opt_dce);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && data->common.native_texture_fetch) {
+      nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+      unsigned registers = 0;
+      nir_foreach_instr(instr, nir_start_block(entry)) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_decl_reg)
+            registers++;
+      }
+      if (registers >= 64) {
+         nir_index_instrs(entry);
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, delay_register_read,
+                  nir_metadata_control_flow, NULL);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
 
    progress = false;
    NIR_PASS(progress, nir, nir_opt_rematerialize_compares);
