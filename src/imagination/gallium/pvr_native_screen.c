@@ -554,6 +554,17 @@ struct native_tess_stage_entry {
    bool has_memory_effects;
 };
 
+struct native_tess_mesh_key {
+   uint32_t levels[6];
+   uint8_t domain, partitioning, points, ccw;
+};
+
+struct native_tess_mesh {
+   struct native_tess_mesh_key key;
+   unsigned count;
+   struct pipe_resource *coords, *offsets, *indices;
+};
+
 struct native_shader_pair {
    pco_shader *vs, *gs, *fs;
    uint32_t vs_hash, fs_hash;
@@ -706,6 +717,8 @@ struct native_context {
    /* Keep common render-state working sets resident across frames. */
    struct native_tess_stage_entry tess_stages[native_tess_stage_count][4];
    unsigned tess_next[native_tess_stage_count];
+   struct native_tess_mesh tess_meshes[8];
+   unsigned tess_mesh_next;
    nir_shader *tess_capture_fs;
    struct native_shader_variant *variants[48];
    struct native_uniforms vertex_uniforms, geometry_uniforms, fragment_uniforms;
@@ -13346,6 +13359,9 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
       [coord_data] = NULL, [offset_data] = NULL, [index_data] = NULL,
    };
    bool ok = false;
+   bool generated_mesh = false;
+   unsigned total = 0;
+   struct native_tess_mesh_key mesh_key = {0};
    if (!buffers[vertex_data] || !buffers[patch_data] || !buffers[params_data] || !buffers[counts_data])
       goto cleanup;
 
@@ -13415,18 +13431,42 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
    memcpy(ctx->vertex_ssbos, original_vertex_ssbos, sizeof(original_vertex_ssbos));
    if (!captured || !capture_complete ||
        !native_tess_control_locked(screen, ctx, control, patches_per_instance, instances, buffers[vertex_data],
-                                   buffers[patch_data], &input_indices) ||
-       !native_tessellator_execute(screen, ctx->priority, count_program, params_res->bo.address, patches) ||
-       /* A one-element inclusive prefix sum is already in the count buffer. */
-       (patches > 1 && !native_tessellator_execute(screen, ctx->priority, CS_TESS_PREFIX_COMMON,
-                                                    params_res->bo.address, 1))) {
+                                   buffers[patch_data], &input_indices)) {
       mtx_unlock(&screen->mutex);
       goto cleanup;
    }
 
-   /* Only the total is read back for buffer sizing and the VDM draw count. */
-   const uint32_t *counts = ((const struct native_resource *)buffers[counts_data])->bo.map;
-   unsigned total = counts[patches - 1];
+   /* For patch zero, the poly tessellator only consumes the six levels and
+    * primitive modes. TCS writes have completed. Application patch outputs
+    * stay in the fresh patch buffer and are read by the TES on every draw. */
+   struct native_tess_mesh *cached = NULL;
+   if (patches == 1) {
+      const struct native_resource *patch = (const struct native_resource *)buffers[patch_data];
+      memcpy(mesh_key.levels, patch->bo.map, sizeof(mesh_key.levels));
+      mesh_key.domain = domain;
+      mesh_key.partitioning = params->partitioning;
+      mesh_key.points = params->points_mode;
+      mesh_key.ccw = params->ccw;
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->tess_meshes); ++i) {
+         struct native_tess_mesh *mesh = &ctx->tess_meshes[i];
+         if (mesh->indices && !memcmp(&mesh->key, &mesh_key, sizeof(mesh_key))) {
+            cached = mesh;
+            break;
+         }
+      }
+   }
+   if (cached) {
+      total = cached->count;
+   } else {
+      if (!native_tessellator_execute(screen, ctx->priority, count_program, params_res->bo.address, patches) ||
+          (patches > 1 && !native_tessellator_execute(screen, ctx->priority, CS_TESS_PREFIX_COMMON,
+                                                       params_res->bo.address, 1))) {
+         mtx_unlock(&screen->mutex);
+         goto cleanup;
+      }
+      const uint32_t *counts = ((const struct native_resource *)buffers[counts_data])->bo.map;
+      total = counts[patches - 1];
+   }
    if (total > patches * native_max_tess_indices ||
        (topology == PVR_NATIVE_TRI_LIST && total % 3) ||
        (topology == PVR_NATIVE_LINE_LIST && total % 2)) {
@@ -13441,12 +13481,18 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
       ok = true;
       goto cleanup;
    }
-   mtx_unlock(&screen->mutex);
-
    if (!total) {
+      mtx_unlock(&screen->mutex);
       ok = true;
       goto cleanup;
    }
+   if (cached) {
+      pipe_resource_reference(&buffers[coord_data], cached->coords);
+      pipe_resource_reference(&buffers[offset_data], cached->offsets);
+      pipe_resource_reference(&buffers[index_data], cached->indices);
+      goto evaluate_mesh;
+   }
+   mtx_unlock(&screen->mutex);
    buffers[coord_data] = native_tess_buffer(base, PIPE_BIND_SHADER_BUFFER, (uint64_t)total * 8);
    buffers[offset_data] = native_tess_buffer(base, PIPE_BIND_SHADER_BUFFER, (uint64_t)patches * 4);
    buffers[index_data] = native_tess_buffer(base, PIPE_BIND_INDEX_BUFFER | PIPE_BIND_SHADER_BUFFER,
@@ -13461,7 +13507,9 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
    params->index_buffer = pvr_native_tess_buffer_address(base, buffers[index_data]);
    if (!native_tessellator_execute(screen, ctx->priority, emit_program, params_res->bo.address, patches))
       goto finish;
+   generated_mesh = patches == 1;
 
+evaluate_mesh:
    ctx->vs = evaluate->nir;
    if (discard) {
       ctx->fs = ctx->tess_capture_fs;
@@ -13479,7 +13527,8 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
    ctx->vertex_ssbos[PVR_NATIVE_TESS_COORDS] = native_tess_binding(buffers[coord_data]);
    ctx->vertex_ssbos[PVR_NATIVE_TESS_OFFSETS] = native_tess_binding(buffers[offset_data]);
    const struct native_indexed_draw index = {
-      .address = params->index_buffer, .size = 4, .vertex_count = patches * POLY_TES_PATCH_ID_STRIDE,
+      .address = pvr_native_tess_buffer_address(base, buffers[index_data]),
+      .size = 4, .vertex_count = patches * POLY_TES_PATCH_ID_STRIDE,
    };
    const struct pipe_draw_start_count_bias output = { .count = total };
    bool rendered = native_draw_targets_locked(screen, ctx, &output, topology, &index, NULL);
@@ -13506,6 +13555,15 @@ finish:
    mtx_unlock(&screen->mutex);
 
 cleanup:
+   if (ok && generated_mesh) {
+      struct native_tess_mesh *mesh = &ctx->tess_meshes[ctx->tess_mesh_next];
+      ctx->tess_mesh_next = (ctx->tess_mesh_next + 1) % ARRAY_SIZE(ctx->tess_meshes);
+      mesh->key = mesh_key;
+      mesh->count = total;
+      pipe_resource_reference(&mesh->coords, buffers[coord_data]);
+      pipe_resource_reference(&mesh->offsets, buffers[offset_data]);
+      pipe_resource_reference(&mesh->indices, buffers[index_data]);
+   }
    pipe_resource_reference(&index_upload, NULL);
    for (unsigned i = 0; i < ARRAY_SIZE(buffers); ++i)
       pipe_resource_reference(&buffers[i], NULL);
@@ -14001,6 +14059,11 @@ static void native_context_destroy(struct pipe_context *base)
       for (unsigned i = 0; i < ARRAY_SIZE(ctx->tess_stages[stage]); ++i)
          native_free_tess_stage(&ctx->tess_stages[stage][i]);
    ralloc_free(ctx->tess_capture_fs);
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->tess_meshes); ++i) {
+      pipe_resource_reference(&ctx->tess_meshes[i].coords, NULL);
+      pipe_resource_reference(&ctx->tess_meshes[i].offsets, NULL);
+      pipe_resource_reference(&ctx->tess_meshes[i].indices, NULL);
+   }
 #ifdef HAVE_POWERVR
    if (ctx->primconvert)
       util_primconvert_destroy(ctx->primconvert);
