@@ -105,6 +105,7 @@ st_convert_image(const struct st_context *st, const struct gl_image_unit *u,
       img->resource = stObj->pt;
       img->u.tex.level = u->Level + stObj->Attrib.MinLevel;
       img->u.tex.single_layer_view = !u->Layered;
+      img->u.tex.is_2d_view_of_3d = stObj->pt->target == PIPE_TEXTURE_3D && !u->Layered;
       assert(img->u.tex.level <= img->resource->last_level);
       if (stObj->pt->target == PIPE_TEXTURE_3D) {
          if (u->Layered) {
@@ -113,7 +114,6 @@ st_convert_image(const struct st_context *st, const struct gl_image_unit *u,
          } else {
             img->u.tex.first_layer = u->_Layer;
             img->u.tex.last_layer = u->_Layer;
-            img->u.tex.is_2d_view_of_3d = true;
          }
       } else {
          img->u.tex.first_layer = u->_Layer + stObj->Attrib.MinLayer;
