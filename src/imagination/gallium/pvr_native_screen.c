@@ -8,6 +8,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "util/build_id.h"
+#include "util/blob.h"
 #include "util/disk_cache.h"
 #include "util/format/u_format.h"
 #include "util/hash_table.h"
@@ -37,6 +38,7 @@
 #include "common/pvr_limits.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_serialize.h"
 #include "hwdef/rogue_hw_utils.h"
 #include "pco/pco_common.h"
 #include "pco/pco_data.h"
@@ -542,6 +544,15 @@ struct native_compute_state {
    struct pvr_native_compute_resources resources;
 };
 
+/* These generated stages bake draw layout into NIR. Key the cached copy by
+ * the complete lowered representation, including XFB and shader metadata. */
+enum native_tess_stage { native_tess_vs, native_tess_cs, native_tess_tes, native_tess_stage_count };
+struct native_tess_stage_entry {
+   struct blob key;
+   nir_shader *nir;
+   struct native_compute_state compute;
+};
+
 struct native_shader_pair {
    pco_shader *vs, *gs, *fs;
    uint32_t vs_hash, fs_hash;
@@ -692,6 +703,9 @@ struct native_context {
    struct pipe_image_view vertex_images[PVR_NATIVE_IMAGES], fragment_images[PVR_NATIVE_IMAGES];
    struct pipe_image_view compute_images[PVR_NATIVE_IMAGES];
    /* Keep common render-state working sets resident across frames. */
+   struct native_tess_stage_entry tess_stages[native_tess_stage_count][4];
+   unsigned tess_next[native_tess_stage_count];
+   nir_shader *tess_capture_fs;
    struct native_shader_variant *variants[48];
    struct native_uniforms vertex_uniforms, geometry_uniforms, fragment_uniforms;
    struct native_uniform_buffer vertex_ubos[PVR_NATIVE_UBO_COUNT];
@@ -13114,15 +13128,63 @@ native_tess_binding(struct pipe_resource *buffer)
    return (struct native_uniform_buffer){ .buffer = buffer, .size = buffer->width0 };
 }
 
+static void
+native_free_tess_stage(struct native_tess_stage_entry *entry)
+{
+   ralloc_free(entry->compute.shader);
+   ralloc_free(entry->nir);
+   blob_finish(&entry->key);
+   memset(entry, 0, sizeof(*entry));
+}
+
+static struct native_tess_stage_entry *
+native_intern_tess_stage(struct native_context *ctx, enum native_tess_stage stage, nir_shader *nir)
+{
+   if (!nir)
+      return NULL;
+
+   struct blob key;
+   blob_init(&key);
+   nir_serialize(&key, nir, true);
+   if (key.out_of_memory) {
+      blob_finish(&key);
+      ralloc_free(nir);
+      return NULL;
+   }
+
+   const unsigned capacity = ARRAY_SIZE(ctx->tess_stages[stage]);
+   for (unsigned i = 0; i < capacity; ++i) {
+      struct native_tess_stage_entry *entry = &ctx->tess_stages[stage][i];
+      if (entry->nir && entry->key.size == key.size &&
+          !memcmp(entry->key.data, key.data, key.size)) {
+         blob_finish(&key);
+         ralloc_free(nir);
+         return entry;
+      }
+   }
+
+   struct native_tess_stage_entry *entry = &ctx->tess_stages[stage][ctx->tess_next[stage]];
+   ctx->tess_next[stage] = (ctx->tess_next[stage] + 1) % capacity;
+   if (entry->nir) {
+      native_discard_shader_variants(ctx, entry->nir);
+      native_free_tess_stage(entry);
+   }
+   entry->nir = nir;
+   entry->key = key;
+   return entry;
+}
+
 static bool
 native_tess_control_locked(struct native_screen *screen, struct native_context *ctx,
-                           nir_shader *nir, unsigned patches, unsigned instances, struct pipe_resource *vertices,
+                           struct native_tess_stage_entry *entry, unsigned patches, unsigned instances, struct pipe_resource *vertices,
                            struct pipe_resource *data,
                            const struct native_uniform_buffer *indices)
 {
-   struct pvr_native_compute_resources resources;
-   pco_shader *shader = pvr_native_compile_compute(screen->compiler, nir, &resources,
-                                                     screen->compute_local_mem_dwords);
+   struct native_compute_state *cs = &entry->compute;
+   if (!cs->shader)
+      cs->shader = pvr_native_compile_compute(screen->compiler, entry->nir, &cs->resources,
+                                              screen->compute_local_mem_dwords);
+   pco_shader *shader = cs->shader;
    if (!shader)
       return false;
    const pco_data *compiled = pco_shader_data(shader);
@@ -13135,11 +13197,11 @@ native_tess_control_locked(struct native_screen *screen, struct native_context *
    memcpy(buffers, ctx->tcs_ssbos, sizeof(ctx->tcs_ssbos));
    struct compute_commands *cmd = screen->compute_commands.map;
    memset(cmd->descriptors, 0, sizeof(cmd->descriptors));
-   native_compute_write_buffers(cmd->descriptors, resources.ubo, ctx->tcs_ubos,
+   native_compute_write_buffers(cmd->descriptors, cs->resources.ubo, ctx->tcs_ubos,
                                 ARRAY_SIZE(ctx->tcs_ubos));
-   native_compute_write_buffers(cmd->descriptors, resources.ssbo, buffers, ARRAY_SIZE(buffers));
+   native_compute_write_buffers(cmd->descriptors, cs->resources.ssbo, buffers, ARRAY_SIZE(buffers));
    bool ok = !compiled->cs.zero_shmem && !compiled->cs.global_shmem_bytes &&
-      native_compute_write_textures(screen, ctx, &ctx->tcs_samplers, &resources, cmd->descriptors) &&
+      native_compute_write_textures(screen, ctx, &ctx->tcs_samplers, &cs->resources, cmd->descriptors) &&
       native_finish_draws_locked(screen) &&
       native_compute_prepare_private(screen, &compiled->common, cmd->descriptors) &&
       native_compute_upload(screen, pco_shader_binary_data(shader), pco_shader_binary_size(shader), NULL) &&
@@ -13147,11 +13209,10 @@ native_tess_control_locked(struct native_screen *screen, struct native_context *
    if (ok) {
       for (unsigned i = 0; i < ARRAY_SIZE(ctx->tcs_ssbos); ++i) {
          struct native_resource *res = (struct native_resource *)ctx->tcs_ssbos[i].buffer;
-         if (res && resources.ssbo[i] != UINT32_MAX)
+         if (res && cs->resources.ssbo[i] != UINT32_MAX)
             res->revision = ++screen->resource_revision;
       }
    }
-   ralloc_free(shader);
    return ok;
 }
 
@@ -13267,20 +13328,8 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
       [counts_data] = native_tess_buffer(base, PIPE_BIND_SHADER_BUFFER, (uint64_t)patches * 4),
       [coord_data] = NULL, [offset_data] = NULL, [index_data] = NULL,
    };
-   nir_shader *capture = NULL, *control = NULL, *evaluate = NULL, *empty_fs = NULL;
    bool ok = false;
    if (!buffers[vertex_data] || !buffers[patch_data] || !buffers[params_data] || !buffers[counts_data])
-      goto cleanup;
-
-   capture = pvr_native_tess_capture(ctx->vs, first_vertex, instanced ? capture_vertices : 0);
-   control = pvr_native_tess_control(ctx->tcs, ctx->patch_vertices, info->index_size,
-                                    index_offset, input_index.min_index,
-                                    instanced ? patches_per_instance : 0, instanced ? capture_vertices : 0);
-   evaluate = pvr_native_tess_evaluate(ctx->tes, out_vertices, instanced ? patches_per_instance : 0);
-   nir_builder empty = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, pco_nir_options(),
-                                                      "tessellation vertex capture");
-   empty_fs = empty.shader;
-   if (!capture || !control || !evaluate || !empty_fs)
       goto cleanup;
 
    struct native_resource *params_res = (struct native_resource *)buffers[params_data];
@@ -13311,14 +13360,31 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
       mtx_unlock(&screen->mutex);
       goto cleanup;
    }
+   struct native_tess_stage_entry *capture = native_intern_tess_stage(ctx, native_tess_vs,
+      pvr_native_tess_capture(ctx->vs, first_vertex, instanced ? capture_vertices : 0));
+   struct native_tess_stage_entry *control = native_intern_tess_stage(ctx, native_tess_cs,
+      pvr_native_tess_control(ctx->tcs, ctx->patch_vertices, info->index_size,
+                              index_offset, input_index.min_index, instanced ? patches_per_instance : 0,
+                              instanced ? capture_vertices : 0));
+   struct native_tess_stage_entry *evaluate = native_intern_tess_stage(ctx, native_tess_tes,
+      pvr_native_tess_evaluate(ctx->tes, out_vertices, instanced ? patches_per_instance : 0));
+   if (!ctx->tess_capture_fs) {
+      nir_builder empty = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, pco_nir_options(),
+                                                         "tessellation vertex capture");
+      ctx->tess_capture_fs = empty.shader;
+   }
+   if (!capture || !control || !evaluate || !ctx->tess_capture_fs) {
+      mtx_unlock(&screen->mutex);
+      goto cleanup;
+   }
    struct pipe_rasterizer_state capture_rasterizer = ctx->rasterizer ?
       *ctx->rasterizer : (struct pipe_rasterizer_state){0};
    const struct pipe_rasterizer_state *original_rasterizer = ctx->rasterizer;
    capture_rasterizer.rasterizer_discard = true;
    ctx->rasterizer = &capture_rasterizer;
-   ctx->vs = capture;
+   ctx->vs = capture->nir;
    ctx->gs = NULL;
-   ctx->fs = empty_fs;
+   ctx->fs = ctx->tess_capture_fs;
    ctx->fragment_uniforms = (struct native_uniforms){0};
    ctx->vertex_ssbos[PVR_NATIVE_TESS_VERTEX] = native_tess_binding(buffers[vertex_data]);
    bool captured = native_draw_targets_locked(screen, ctx, &input, PVR_NATIVE_POINT_LIST,
@@ -13335,7 +13401,6 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
                                    buffers[patch_data], &input_indices) ||
        !native_tessellator_execute(screen, ctx->priority, count_program, params_res->bo.address, patches) ||
        !native_tessellator_execute(screen, ctx->priority, CS_TESS_PREFIX_COMMON, params_res->bo.address, 1)) {
-      native_discard_shader_variants(ctx, NULL);
       mtx_unlock(&screen->mutex);
       goto cleanup;
    }
@@ -13346,7 +13411,6 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
    if (total > patches * native_max_tess_indices ||
        (topology == PVR_NATIVE_TRI_LIST && total % 3) ||
        (topology == PVR_NATIVE_LINE_LIST && total % 2)) {
-      native_discard_shader_variants(ctx, NULL);
       mtx_unlock(&screen->mutex);
       goto cleanup;
    }
@@ -13354,9 +13418,6 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
 
    if (!total) {
       ok = true;
-      mtx_lock(&screen->mutex);
-      native_discard_shader_variants(ctx, NULL);
-      mtx_unlock(&screen->mutex);
       goto cleanup;
    }
    buffers[coord_data] = native_tess_buffer(base, PIPE_BIND_SHADER_BUFFER, (uint64_t)total * 8);
@@ -13374,7 +13435,7 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
    if (!native_tessellator_execute(screen, ctx->priority, emit_program, params_res->bo.address, patches))
       goto finish;
 
-   ctx->vs = evaluate;
+   ctx->vs = evaluate->nir;
    ctx->elements = NULL;
    ctx->vertex_samplers = ctx->tes_samplers;
    const struct native_uniform_buffer *defaults = &ctx->tes_ubos[0];
@@ -13409,14 +13470,9 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
    memcpy(ctx->vertex_ssbos, original_vertex_ssbos, sizeof(original_vertex_ssbos));
 
 finish:
-   native_discard_shader_variants(ctx, NULL);
    mtx_unlock(&screen->mutex);
 
 cleanup:
-   ralloc_free(capture);
-   ralloc_free(control);
-   ralloc_free(evaluate);
-   ralloc_free(empty_fs);
    pipe_resource_reference(&index_upload, NULL);
    for (unsigned i = 0; i < ARRAY_SIZE(buffers); ++i)
       pipe_resource_reference(&buffers[i], NULL);
@@ -13908,6 +13964,10 @@ static void native_context_destroy(struct pipe_context *base)
       pipe_resource_reference(&ctx->compute_images[i].resource, NULL);
    }
    native_discard_shader_variants(ctx, NULL);
+   for (unsigned stage = 0; stage < native_tess_stage_count; ++stage)
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->tess_stages[stage]); ++i)
+         native_free_tess_stage(&ctx->tess_stages[stage][i]);
+   ralloc_free(ctx->tess_capture_fs);
 #ifdef HAVE_POWERVR
    if (ctx->primconvert)
       util_primconvert_destroy(ctx->primconvert);
