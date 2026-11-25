@@ -1567,18 +1567,21 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
                                                     coords, tex_state, meta);
       data->common.uses.usclib = true;
       nir_push_if(b, valid);
+      bool buffer = image_dim == GLSL_SAMPLER_DIM_BUF;
       if ((intr->intrinsic == nir_intrinsic_image_deref_load ||
            intr->intrinsic == nir_intrinsic_image_deref_store) && !ia &&
-          image_dim == GLSL_SAMPLER_DIM_2D && !is_array && !msaa &&
+          (buffer || image_dim == GLSL_SAMPLER_DIM_2D) && !is_array && !msaa &&
           (format == PIPE_FORMAT_R32_UINT || format == PIPE_FORMAT_R32_SINT) &&
           (nir_intrinsic_access(intr) & ACCESS_COHERENT)) {
          /* Image atomics run on the memory unit. The texture sampler can
           * return a stale word immediately after an atomic in the same lane. */
          nir_def *layout = nir_channel(b, meta, PCO_IMAGE_META_2D_LAYOUT);
-         direct = nir_push_if(b, nir_ine_imm(b, layout, 0));
+         direct = nir_push_if(b, buffer ? nir_imm_true(b) : nir_ine_imm(b, layout, 0));
          nir_def *base = usclib_tex_state_address(b, tex_state);
+         nir_def *offset = buffer ? nir_imul_imm(b, coords, 4)
+                                  : native_image_word_offset(b, coords, layout);
          nir_def *address = nir_uadd64_32(b, nir_channel(b, base, 0), nir_channel(b, base, 1),
-                                          native_image_word_offset(b, coords, layout));
+                                          offset);
          if (intr->intrinsic == nir_intrinsic_image_deref_store) {
             nir_store_global_2x32(b, nir_channel(b, intr->src[3].ssa, 0), address,
                                   .access = nir_intrinsic_access(intr), .write_mask = 1,
