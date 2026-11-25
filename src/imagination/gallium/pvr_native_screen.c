@@ -551,6 +551,7 @@ struct native_tess_stage_entry {
    struct blob key;
    nir_shader *nir;
    struct native_compute_state compute;
+   bool has_memory_effects;
 };
 
 struct native_shader_pair {
@@ -13171,6 +13172,22 @@ native_intern_tess_stage(struct native_context *ctx, enum native_tess_stage stag
    }
    entry->nir = nir;
    entry->key = key;
+   if (stage == native_tess_tes) {
+      /* writes_memory also includes linked transform feedback outputs, which
+       * only affect memory while a target is active. Track other effects. */
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (nir_intrinsic_writes_external_memory(intr) ||
+                   (nir_intrinsic_has_access(intr) && (nir_intrinsic_access(intr) & ACCESS_VOLATILE)))
+                  entry->has_memory_effects = true;
+            }
+         }
+      }
+   }
    return entry;
 }
 
@@ -13400,7 +13417,9 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
        !native_tess_control_locked(screen, ctx, control, patches_per_instance, instances, buffers[vertex_data],
                                    buffers[patch_data], &input_indices) ||
        !native_tessellator_execute(screen, ctx->priority, count_program, params_res->bo.address, patches) ||
-       !native_tessellator_execute(screen, ctx->priority, CS_TESS_PREFIX_COMMON, params_res->bo.address, 1)) {
+       /* A one-element inclusive prefix sum is already in the count buffer. */
+       (patches > 1 && !native_tessellator_execute(screen, ctx->priority, CS_TESS_PREFIX_COMMON,
+                                                    params_res->bo.address, 1))) {
       mtx_unlock(&screen->mutex);
       goto cleanup;
    }
@@ -13412,6 +13431,14 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
        (topology == PVR_NATIVE_TRI_LIST && total % 3) ||
        (topology == PVR_NATIVE_LINE_LIST && total % 2)) {
       mtx_unlock(&screen->mutex);
+      goto cleanup;
+   }
+   bool discard = original_rasterizer && original_rasterizer->rasterizer_discard;
+   if (discard && !ctx->gs && !ctx->xfb_count && !evaluate->has_memory_effects) {
+      if (ctx->queries_enabled && ctx->primitives_generated)
+         ctx->primitives_generated->primitives += total / pvr_native_min_vertices(topology);
+      mtx_unlock(&screen->mutex);
+      ok = true;
       goto cleanup;
    }
    mtx_unlock(&screen->mutex);
@@ -13436,6 +13463,10 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
       goto finish;
 
    ctx->vs = evaluate->nir;
+   if (discard) {
+      ctx->fs = ctx->tess_capture_fs;
+      ctx->fragment_uniforms = (struct native_uniforms){0};
+   }
    ctx->elements = NULL;
    ctx->vertex_samplers = ctx->tes_samplers;
    const struct native_uniform_buffer *defaults = &ctx->tes_ubos[0];
@@ -13464,6 +13495,8 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
    }
    ctx->vs = original_vs;
    ctx->elements = original_elements;
+   ctx->fs = original_fs;
+   ctx->fragment_uniforms = original_fragment_uniforms;
    ctx->vertex_uniforms = original_vertex_uniforms;
    ctx->vertex_samplers = original_vertex_samplers;
    memcpy(ctx->vertex_ubos, original_vertex_ubos, sizeof(original_vertex_ubos));
