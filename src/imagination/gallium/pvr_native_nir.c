@@ -1709,6 +1709,36 @@ struct native_compute_bindings {
    bool valid;
 };
 
+/* Only shaders which select a UBO at run time need a dense table. All UBO
+ * references in that shader must address the same descriptor locations.
+ */
+static void
+native_prepare_indexed_ubos(nir_shader *nir, struct native_compute_bindings *state)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if ((intr->intrinsic != nir_intrinsic_load_ubo &&
+              intr->intrinsic != nir_intrinsic_get_ubo_size) ||
+             nir_src_is_const(intr->src[0]))
+            continue;
+
+         unsigned count = ARRAY_SIZE(state->resources->ubo);
+         pco_binding_data *desc = &state->bindings[0];
+         /* Dispatch zeroes the final descriptor, including its byte count. */
+         reserve(&desc->range, &state->data->common.shareds, 4 * (count + 1));
+         desc->range.stride = 4;
+         desc->used = true;
+         desc->descriptor_count = count + 1;
+         for (unsigned i = 0; i < count; i++)
+            state->resources->ubo[i] = desc->range.start + 4 * i;
+         return;
+      }
+   }
+}
+
 static bool
 native_lower_compute_buffer(nir_builder *b, nir_intrinsic_instr *intr, void *arg)
 {
@@ -1730,6 +1760,14 @@ native_lower_compute_buffer(nir_builder *b, nir_intrinsic_instr *intr, void *arg
       break;
    default:
       return false;
+   }
+
+   if (ubo && state->bindings[0].descriptor_count > 1) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *elem = nir_umin_imm(b, intr->src[source].ssa,
+                                   ARRAY_SIZE(state->resources->ubo));
+      nir_src_rewrite(&intr->src[source], nir_vec2(b, nir_imm_int(b, 0), elem));
+      return true;
    }
 
    if (!nir_src_is_const(intr->src[source])) {
@@ -3252,6 +3290,7 @@ pvr_native_compile_compute(pco_ctx *ctx, const nir_shader *shader,
    }
    pco_preprocess_nir(ctx, nir);
    nir_opt_constant_folding(nir);
+   native_prepare_indexed_ubos(nir, &state);
    nir_shader_intrinsics_pass(nir, native_lower_compute_buffer, nir_metadata_control_flow, &state);
    nir_shader_intrinsics_pass(nir, native_lower_storage_image, nir_metadata_control_flow, &state);
    if (!state.valid) {

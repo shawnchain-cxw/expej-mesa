@@ -137,7 +137,7 @@ bool pvr_native_compile_pair(pco_ctx *ctx, const nir_shader *vertex,
                              void *mem_ctx, pco_shader **vs, pco_shader **fs,
                              struct pvr_native_shader_resources *resources);
 
-enum { PVR_NATIVE_COMPUTE_BUFFER_DWORDS = 4 * (PVR_NATIVE_UBO_COUNT + 1 + PVR_NATIVE_SSBO_COUNT),
+enum { PVR_NATIVE_COMPUTE_BUFFER_DWORDS = 4 * (PVR_NATIVE_UBO_COUNT + 2 + PVR_NATIVE_SSBO_COUNT),
        PVR_NATIVE_COMPUTE_SHARED_DWORDS = PVR_NATIVE_COMPUTE_BUFFER_DWORDS +
           PVR_NATIVE_IMAGE_DWORDS * PVR_NATIVE_IMAGES + 4 + 3 +
           PVR_NATIVE_SAMPLERS * (PVR_NATIVE_TEXTURE_STATE_DWORDS + PVR_NATIVE_SAMPLER_STATE_DWORDS + 3) + 3 + 3 };
