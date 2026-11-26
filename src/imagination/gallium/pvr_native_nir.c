@@ -2579,6 +2579,28 @@ static bool native_specialize_varying_store(nir_builder *b, nir_intrinsic_instr 
    return true;
 }
 
+/* Bound the work of ordered, single-primitive GS replay packets. Dynamic
+ * upper bounds and nested loops retain the ordinary submission boundaries. */
+static bool native_bounded_geometry_loops(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_mode_none, 0);
+   uint64_t budget = 0;
+   nir_foreach_block(block, impl) {
+      nir_loop *loop = nir_block_get_following_loop(block);
+      if (!loop)
+         continue;
+      if (!loop->info->limiting_terminator || !loop->info->max_trip_count ||
+          loop->info->max_trip_count > 256)
+         return false;
+      for (nir_cf_node *node = loop->cf_node.parent; node; node = node->parent)
+         if (node->type == nir_cf_node_loop)
+            return false;
+      budget += (uint64_t)loop->info->instr_cost * (1 + loop->info->max_trip_count);
+   }
+   return budget <= 65536;
+}
+
 static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                                  const nir_shader *geometry, const nir_shader *fragment,
                                  bool geometry_query, bool ordered_xfb, bool layered, bool depth_clamp,
@@ -2935,6 +2957,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    unsigned geometry_texture_base = 0, geometry_array_base = 0, geometry_gather_base = 0;
    bool geometry_segmented = false;
    bool geometry_instanced = false;
+   bool bounded_geometry_replay = false;
    if (geom) {
       geometry_instanced = geom->info.gs.invocations > 1;
       const unsigned geometry_limit = pvr_native_geometry_vertex_limit(geometry);
@@ -3031,6 +3054,8 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
          nir_store_var(&b, query.primitives, nir_imm_int(&b, 0), 1);
          nir_shader_intrinsics_pass(geom, lower_geometry_query, nir_metadata_none, &query);
       }
+      if (geometry_segmented || geometry_instanced)
+         bounded_geometry_replay = native_bounded_geometry_loops(geom);
       pco_postprocess_nir(ctx, geom, &g);
       if (v.vs.vtxouts >= 32)
          native_rematerialize_geometry_inputs(geom);
@@ -3151,7 +3176,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
             .geometry_textures = geometry_textures, .geometry_arrays = geometry_arrays,
             .geometry_gathers = geometry_gathers, .geometry_texture_base = geometry_texture_base,
             .geometry_array_base = geometry_array_base, .geometry_gather_base = geometry_gather_base,
-            .geometry_instanced = geometry_instanced,
+            .geometry_instanced = geometry_instanced, .bounded_geometry_replay = bounded_geometry_replay,
             .geometry_vertices = geom ? geom->info.gs.vertices_out : 0,
             .fragment_ubos = fragment_ubos,
             .vertex_ssbos = vertex_ssbos, .fragment_ssbos = fragment_ssbos,

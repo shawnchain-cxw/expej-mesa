@@ -71,7 +71,7 @@ struct pvr_native_shader_resources {
    uint32_t geometry_textures, geometry_arrays, geometry_gathers;
    unsigned geometry_texture_base, geometry_array_base, geometry_gather_base;
    unsigned geometry_vertices;
-   bool vertex_ssbos, fragment_ssbos, geometry_segmented, geometry_instanced;
+   bool vertex_ssbos, fragment_ssbos, geometry_segmented, geometry_instanced, bounded_geometry_replay;
    unsigned vertex_image_end, fragment_image_end;
    uint32_t vertex_images[PVR_NATIVE_IMAGES], fragment_images[PVR_NATIVE_IMAGES];
 };

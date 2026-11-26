@@ -569,7 +569,7 @@ struct native_shader_pair {
    pco_shader *vs, *gs, *fs;
    uint32_t vs_hash, fs_hash;
    uint32_t vs_cached_usc, fs_cached_usc;
-   bool has_loops;
+   bool has_loops, bounded_geometry_replay;
    struct pvr_point_box box;
    bool samples_box_sums;
    const struct pvr_native_dynamic_filter *dynamic_filter;
@@ -6528,6 +6528,8 @@ static bool native_shader_layout(struct native_shader_pair *pair,
    pair->has_loops = pco_get_pvr_stats(pair->vs).rogue.loop_count ||
                      (pair->gs && pco_get_pvr_stats(pair->gs).rogue.loop_count) ||
                      pco_get_pvr_stats(pair->fs).rogue.loop_count;
+   pair->bounded_geometry_replay = pair->has_loops && pair->resources.bounded_geometry_replay &&
+      !pco_get_pvr_stats(pair->vs).rogue.loop_count && !pco_get_pvr_stats(pair->fs).rogue.loop_count;
    pair->vs_hash = _mesa_hash_data(pco_shader_binary_data(pair->vs), vsize);
    pair->fs_hash = _mesa_hash_data(pco_shader_binary_data(pair->fs), fsize);
    return true;
@@ -10458,7 +10460,11 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    /* The cost of retained shader loops can depend on runtime data.
     * Submit each such draw separately to bound cumulative job runtime.
     */
-   if (pair->has_loops && !native_submit_draws_locked(screen))
+   const bool group_replay = pair->bounded_geometry_replay && replay && !pre_raster_work &&
+                             !ctx->fs->info.writes_memory && !(ctx->queries_enabled && ctx->query);
+   const bool isolate_draw = pair->has_loops && !group_replay;
+   if ((isolate_draw || (group_replay && !gs_invocation && !gs_first_vertex)) &&
+       !native_submit_draws_locked(screen))
       return false;
    const struct pvr_native_shader_resources *resources = &pair->resources;
    uint32_t vertex_ubos[PVR_NATIVE_UBO_DWORDS];
@@ -11562,7 +11568,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          }
       }
    }
-   return !screen->lost && ((!pair->has_loops && !snapshot_copy && !screen->submitted_vertex_map) ||
+   return !screen->lost && ((!isolate_draw && (!group_replay || batch->count < 32) &&
+                             !snapshot_copy && !screen->submitted_vertex_map) ||
                             native_submit_draws_locked(screen));
 }
 
@@ -11807,7 +11814,8 @@ static bool native_draw_layer_locked(struct native_screen *screen, struct native
             }
          }
       }
-      return true;
+      /* Submit the final group before an unrelated API draw can join it. */
+      return native_submit_draws_locked(screen);
    }
    if (!unaligned)
       return native_add_snapshot_coverage(screen, ctx) &&
