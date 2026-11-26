@@ -11070,13 +11070,12 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    if (rast && rast->cull_face && pvr_native_is_triangle(raster_topology))
       viewport.cull = (rast->front_ccw ^ (rast->cull_face == PIPE_FACE_FRONT)) ? 1 : 2;
    unsigned provoking_vertex = 0;
-   if (raster->vs.f32_flat && pvr_native_is_triangle(raster_topology)) {
+   if (raster->vs.f32_flat &&
+       (pvr_native_is_triangle(raster_topology) || pvr_native_is_line(raster_topology))) {
       if (!rast || !rast->flatshade_first)
          provoking_vertex = 2;
-      else if (topology == PVR_NATIVE_TRI_FAN)
+      else if (raster_topology == PVR_NATIVE_TRI_FAN)
          provoking_vertex = 1;
-   } else if (raster->vs.f32_flat && pvr_native_is_line(raster_topology) && (!rast || !rast->flatshade_first)) {
-      provoking_vertex = 1;
    }
    unsigned front_face_op = PCO_FRONT_FACE_OP_TRUE;
    if (pvr_native_is_triangle(raster_topology) && !ctx->smooth_line)

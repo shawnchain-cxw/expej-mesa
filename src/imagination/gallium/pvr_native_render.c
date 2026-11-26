@@ -1267,6 +1267,8 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
        info->primitive_restart ? &info->restart_index : NULL,
        geometry ? geometry_state : NULL, geometry ? geometry->vs_common_units : 0, &tail))
       return false;
+   if (info->varying.flat)
+      vdm[2] |= info->varying.provoking_vertex << 1; /* VDM_STATE0.flatshade_control */
    if (info->index_split.first_count) {
       unsigned first = info->index_split.first_count, second_tail;
       assert(first < info->vertex_count && !info->geometry && !info->xfb && !info->primitive_restart &&
