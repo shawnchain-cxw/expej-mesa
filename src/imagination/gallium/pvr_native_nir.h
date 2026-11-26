@@ -59,9 +59,7 @@ struct pvr_native_texture_usage {
    uint32_t vertex, fragment;
 };
 
-/* Adjacent triangle-strip segments repeat their two boundary vertices. */
 enum {
-   PVR_NATIVE_GS_CHUNK_VERTICES = 8,
    PVR_NATIVE_GS_OUTPUT_BYTES = 2304,
 };
 
@@ -96,9 +94,11 @@ pvr_native_xfb_triangle_vertices(const nir_shader *shader)
 static inline unsigned
 pvr_native_geometry_segment_vertices(const nir_shader *shader, unsigned limit)
 {
+   /* Use the available UVS allocation on each replay. Triangle strips
+    * repeat two boundary vertices and must advance by an even count. */
    if (shader->info.gs.output_primitive == MESA_PRIM_TRIANGLE_STRIP)
-      return MIN2(PVR_NATIVE_GS_CHUNK_VERTICES, limit & ~1u);
-   return MIN2(PVR_NATIVE_GS_CHUNK_VERTICES, limit);
+      return limit & ~1u;
+   return limit;
 }
 
 void pvr_native_lower_explicit_lod_crossover(nir_shader *shader, uint32_t samplers);
