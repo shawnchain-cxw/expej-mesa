@@ -5822,7 +5822,7 @@ static bool native_texture_state(struct native_screen *screen, const struct nati
        (sampler->compare_mode && view->format != PIPE_FORMAT_Z16_UNORM &&
         view->format != PIPE_FORMAT_Z24X8_UNORM && !pvr_native_zs_float(view->format)) ||
        !isfinite(sampler->lod_bias) ||
-       (sampler->max_lod < 0 && view->target != PIPE_TEXTURE_RECT) || sampler->reduction_mode ||
+       sampler->reduction_mode ||
        (sampler->unnormalized_coords && view->target != PIPE_TEXTURE_RECT &&
         (view->texture->last_level || sampler->min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
          view->target != PIPE_TEXTURE_2D || sampler->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
@@ -5895,6 +5895,12 @@ static bool native_texture_state(struct native_screen *screen, const struct nati
       .mag_linear = sampler->mag_img_filter == PIPE_TEX_FILTER_LINEAR,
       .mip_linear = sampler->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR,
    };
+   /* The TPU has an unsigned LOD range. A negative upper bound always
+    * magnifies the base level, independently of the incoming derivatives. */
+   if (sampler->max_lod < 0) {
+      info.min_linear = info.mag_linear;
+      info.mip_linear = false;
+   }
    if (sampler->compare_mode) {
       /* A single depth texel is compared before applying the view swizzle. */
       info.swizzle[0] = PIPE_SWIZZLE_X;
