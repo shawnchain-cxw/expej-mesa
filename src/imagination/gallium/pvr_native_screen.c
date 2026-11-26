@@ -10789,24 +10789,17 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
             (const struct native_resource *)ctx->primitives_emitted->xfb_counters;
          xfb.query_address = stats->bo.address;
       }
-      unsigned capacity = UINT_MAX;
       u_foreach_bit(i, xfb_output->xfb_info->buffers_written) {
          struct native_stream_output_target *target = (struct native_stream_output_target *)ctx->xfb_targets[i];
          if (!target)
             return native_draw_failure("missing stream-output target");
          struct native_resource *buffer = (struct native_resource *)target->base.buffer;
-         unsigned primitive_bytes = xfb_output->xfb_info->buffers[i].stride * ctx->xfb_vertices;
-         assert(primitive_bytes);
-         capacity = MIN2(capacity, target->base.buffer_size / primitive_bytes);
+         uint64_t base = buffer->bo.address + target->base.buffer_offset;
          xfb.buffers[i] = (struct pvr_native_xfb_buffer){
-            .base = buffer->bo.address + target->base.buffer_offset,
+            .base = base,
+            .limit = base + (target->base.buffer_size & ~3u),
             .counter = ((struct native_resource *)target->counter)->bo.address,
          };
-      }
-      u_foreach_bit(i, xfb_output->xfb_info->buffers_written) {
-         unsigned primitive_bytes = xfb_output->xfb_info->buffers[i].stride * ctx->xfb_vertices;
-         /* Stop every stream-out buffer at the same primitive boundary. */
-         xfb.buffers[i].limit = xfb.buffers[i].base + (uint64_t)capacity * primitive_bytes;
       }
       if (!pvr_native_encode_xfb(&xfb_packets, pds + pds_start, page_size - pds_start,
                                   pds_offset + pds_start, &xfb))

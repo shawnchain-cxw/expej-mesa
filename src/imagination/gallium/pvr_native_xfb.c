@@ -91,7 +91,7 @@ static uint64_t xfb_store(const pdsc_program *program, unsigned ref, uint64_t ad
 }
 
 static void xfb_patch_init(pdsc_program *program, const struct xfb_varyings *varyings,
-                           const struct pvr_native_xfb_state *state)
+                           const struct pvr_native_xfb_state *state, uint64_t *last_primitive_cursors)
 {
    struct pvr_native_xfb_scratch *scratch = state->scratch;
    const uint64_t base = state->scratch_address;
@@ -136,6 +136,13 @@ static void xfb_patch_init(pdsc_program *program, const struct xfb_varyings *var
          .limit = buffer->limit,
       };
       scratch->persistent[i][0] = pdsc_stm_src0_pack(program, &address);
+      const uint64_t bytes = buffer->limit - buffer->base;
+      const unsigned primitive_bytes = state->vertices_per_primitive *
+                                       state->vs->xfb_info->buffers[binding].stride;
+      /* Keep SRC0's register selectors identical on both sides of the
+       * comparison. The cursor itself occupies the low 40 bits. */
+      last_primitive_cursors[i] = bytes < primitive_bytes ? 0 :
+         scratch->persistent[i][0] + (bytes - primitive_bytes);
       scratch->persistent[i][1] = 0;
       scratch->persistent[i][2] = pdsc_stm_src3_pack(program, &limit);
    }
@@ -217,11 +224,13 @@ bool pvr_native_encode_xfb(struct pvr_native_xfb_packets *packets,
    if (!mem)
       return false;
    pdsc_program *init = pdsc_precomp_xfb_init_variant(mem, 0);
-   pdsc_program *main = pdsc_xfb_main_runtime_gen(mem, 0, varyings.groups, varyings.count);
    pdsc_program *end = pdsc_precomp_xfb_end_variant(mem, 0);
    pdsc_finalize_program(init);
    pdsc_finalize_program(end);
-   xfb_patch_init(init, &varyings, state);
+   uint64_t last_primitive_cursors[PIPE_MAX_SO_BUFFERS];
+   xfb_patch_init(init, &varyings, state, last_primitive_cursors);
+   pdsc_program *main = pdsc_xfb_main_runtime_gen(mem, 0, varyings.groups, varyings.count,
+                                                  last_primitive_cursors);
    pdsc_patch_xfb_main(main, NULL, varyings.total, varyings.dma);
    xfb_patch_end(end, &varyings, state);
 

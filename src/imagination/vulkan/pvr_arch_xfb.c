@@ -417,7 +417,8 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
       pdsc_xfb_main_runtime_gen(NULL,
                                 0,
                                 xfb_shader_state->buffer_group_count,
-                                group_varying_counts);
+                                group_varying_counts,
+                                NULL);
 
    program_pds_upload->temp_size = pdsc_program_temps_used(xfb_main_prog);
 

@@ -29,7 +29,8 @@ static inline pdsc_program *
 pdsc_xfb_main_runtime_gen(void *mem_ctx,
                           enum pdsc_feature features,
                           uint32_t group_count,
-                          const uint32_t *group_varying_counts)
+                          const uint32_t *group_varying_counts,
+                          const uint64_t *last_primitive_cursors)
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "xfb_main");
    char buf[64];
@@ -64,6 +65,18 @@ pdsc_xfb_main_runtime_gen(void *mem_ctx,
                             buf,
                             PDSC_TYPE_IMM,
                             PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 + i);
+   }
+
+   /* GL requires the whole primitive to fit in every active binding. The
+    * persistent cursor includes the offset restored by the init program. */
+   pdsc_instr_t skip_stores[PVR_XFB_MAX_BUFFERS];
+   if (last_primitive_cursors) {
+      for (uint32_t g = 0; g < group_count; g++) {
+         ALLOC_VAL_CONST64(p, last, last_primitive_cursors[g]);
+         pdsc_cmp(p, stm_ptemps64[g * PVR_XFB_PTEMP_ENTRIES_PER_VARYING],
+                  last, .cop = PDSC_COP_GT);
+         skip_stores[g] = pdsc_branch_push(p, PDSC_PRED_P0, false);
+      }
    }
 
    /* Emit STMs for each group */
@@ -108,6 +121,10 @@ pdsc_xfb_main_runtime_gen(void *mem_ctx,
       varying_idx++;
    }
 
+   if (last_primitive_cursors) {
+      for (uint32_t g = 0; g < group_count; g++)
+         pdsc_branch_pop(p, skip_stores[g]);
+   }
    pdsc_halt(p);
 
    pdsc_finalize_program(p);
