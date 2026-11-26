@@ -5724,6 +5724,11 @@ static bool native_sampler_border(struct native_screen *screen, const struct pip
    union pipe_color_union color = sampler->border_color;
    if (depth) {
       util_format_pack_z_float(view->format, packed, color.f, 1);
+   } else if (util_format_has_stencil(util_format_description(view->format))) {
+      /* The sampled stencil component occupies a different byte in each
+       * packed depth/stencil layout. Border colors use that same layout. */
+      const uint8_t stencil = MIN2(color.ui[0], UINT8_MAX);
+      util_format_pack_s_8uint(view->format, packed, &stencil, 1);
    } else {
       enum pipe_format format = util_format_linear(view->format);
       if (format == PIPE_FORMAT_Z16_UNORM)
