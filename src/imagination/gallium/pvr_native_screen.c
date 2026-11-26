@@ -14537,6 +14537,10 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    caps->max_constant_buffer_size = PVR_NATIVE_UBO_MAX_BYTES;
    caps->constant_buffer_offset_alignment = sizeof(uint32_t);
    screen->nir_options = *pco_nir_options();
+   /* The TCS backend addresses its patch storage by vertex and output slot.
+    * Keep both indices through linking and program interface reflection.
+    */
+   screen->nir_options.support_indirect_outputs |= BITFIELD_BIT(MESA_SHADER_TESS_CTRL);
    /* Preserve both color sources through I/O vectorization before blending. */
    screen->nir_options.io_options |= nir_io_use_frag_result_dual_src_blend;
    screen->nir_options.lower_uniforms_to_ubo = true;
