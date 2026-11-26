@@ -10102,13 +10102,79 @@ native_cover_constant_filter(struct native_screen *screen, struct native_context
    return drawn;
 }
 
+struct native_geometry_replays {
+   unsigned ordinal, segments, stride, remaining, consumed;
+};
+
+/* One original primitive, multiple invocation/segment parameters. Keep
+ * the verified PPP, index tuple, fetch and USC programs for every replay.
+ * Each launch still gets an independent shared-register upload. All new
+ * command and parameter storage belongs to the first draw's fence slot. */
+static unsigned
+native_extend_geometry_replay(uint8_t *mem, uint8_t *pds,
+                              const struct pvr_native_draw_info *info,
+                              struct pvr_native_draw_streams *commands,
+                              const struct pvr_native_shader_resources *resources,
+                              unsigned parameter_word, const struct native_geometry_replays *range,
+                              unsigned draw_budget)
+{
+   const struct pvr_native_draw_memory *base = (const void *)mem;
+   const struct pvr_native_draw_pds *programs = (const void *)pds;
+   const unsigned command_words = commands->vdm_tail - base->vdm;
+   const unsigned shared_bytes = info->constant_dwords * sizeof(uint32_t);
+   const unsigned shared_stride = ALIGN_POT(shared_bytes, 16);
+   const unsigned base_shared = info->vertex_constants - info->state;
+   const unsigned start = ALIGN_POT(base_shared + shared_bytes, 16);
+   const unsigned pds_start = ALIGN_POT(sizeof(*programs), 16);
+   const unsigned command_bytes = command_words * sizeof(uint32_t);
+   if (start + 3 * sizeof(uint32_t) >= render_command_stride || draw_budget < 2)
+      return 1;
+
+   unsigned extra = MIN2(range->remaining, draw_budget) - 1;
+   extra = MIN2(extra, (page_size - pds_start) / 16);
+   extra = MIN2(extra, (render_command_stride - start - 3 * sizeof(uint32_t)) /
+                       (shared_stride + command_bytes));
+   if (!extra)
+      return 1;
+   unsigned stream_offset = start + extra * shared_stride;
+   uint32_t *next = (void *)(mem + stream_offset);
+   const uint64_t stream_address = info->state + stream_offset;
+   for (unsigned i = 0; i < extra; ++i) {
+      unsigned offset = start + i * shared_stride;
+      unsigned ordinal = range->ordinal + 1 + i;
+      uint32_t *shared = (void *)(mem + offset);
+      memcpy(shared, mem + base_shared, shared_bytes);
+      unsigned word = parameter_word;
+      if (resources->geometry_instanced)
+         shared[word++] = ordinal / range->segments;
+      if (resources->geometry_segmented)
+         shared[word] = (ordinal % range->segments) * range->stride;
+
+      /* A single DOUTD reads four PDS data words, aligned to 16 bytes. */
+      unsigned descriptor = pds_start + i * 16;
+      uint32_t *dma = (void *)(pds + descriptor);
+      memcpy(dma, programs->shared_data, 16);
+      uint64_t shared_address = info->state + offset;
+      dma[0] = shared_address;
+      dma[1] = shared_address >> 32;
+      memcpy(next, base->vdm, command_bytes);
+      next[1] = info->pds_offset + descriptor;
+      next += command_words;
+   }
+   memcpy(next, commands->vdm_tail, 3 * sizeof(*next));
+   commands->vdm_tail[0] = 0x80000000 | (uint32_t)(stream_address >> 32);
+   commands->vdm_tail[1] = stream_address;
+   commands->vdm_tail = next;
+   return extra + 1;
+}
+
 static bool native_emit_draw_locked(struct native_screen *screen, struct native_context *ctx,
                                const uint64_t *scratch,
                                const struct pipe_draw_start_count_bias *draw,
                                enum pvr_native_topology topology,
                                const struct native_indexed_draw *indexed, const struct pipe_draw_info *draw_info,
                                unsigned gs_primitive_base, unsigned gs_invocation, unsigned gs_first_vertex,
-                               unsigned draw_instance, bool *compile_failed)
+                               unsigned draw_instance, bool *compile_failed, struct native_geometry_replays *replays)
 {
    const struct native_vertex_elements *ve = ctx->elements ? ctx->elements : &native_empty_elements;
    enum pvr_native_topology raster_topology = topology;
@@ -11271,6 +11337,15 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    if (!native_prepare_draw(batch, (void *)mem, (void *)pds, tile_code,
                              tile_code + background_usc_size, &commands, &info, index_list, &index_words))
       return native_draw_failure("command encoding");
+   if (replays && group_replay && !reads_color && !depth_feedback && !discard &&
+       !info.vertex_preamble && !info.vertex_uniform_results && !info.xfb &&
+       !info.reuse_vertex_constants && !capture_snapshot && !snapshot_copy && !restore_snapshot) {
+      unsigned used = batch->count ? batch->count + batch->inherited_draws : 0;
+      unsigned word = raster->common.spill_info.start - resources->geometry_instanced -
+                      resources->geometry_segmented;
+      replays->consumed = native_extend_geometry_replay(mem, pds, &info, &commands, resources,
+                                                        word, replays, 32 - MIN2(used, 32));
+   }
    /* Both paths initialize the same tile registers. A full overwrite
     * makes the initial color unobservable, so retain the ordinary partial
     * render program for the final kick as well. The KMD can then share
@@ -11528,6 +11603,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->inherited_state = ctx->draw_generation;
       batch->inherited_resources = screen->resource_revision;
    }
+   if (replays)
+      batch->inherited_draws += replays->consumed - 1;
    batch->count++;
    if (capture) {
       u_foreach_bit(i, xfb_output->xfb_info->buffers_written) {
@@ -11568,7 +11645,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          }
       }
    }
-   return !screen->lost && ((!isolate_draw && (!group_replay || batch->count < 32) &&
+   return !screen->lost && ((!isolate_draw && (!group_replay || batch->count + batch->inherited_draws < 32) &&
                              !snapshot_copy && !screen->submitted_vertex_map) ||
                             native_submit_draws_locked(screen));
 }
@@ -11616,14 +11693,14 @@ static bool native_draw_locked(struct native_screen *screen, struct native_conte
    }
    bool ok = native_emit_draw_locked(screen, ctx, scratch, draw, topology, indexed, draw_info,
                                      gs_primitive_base, gs_invocation, gs_first_vertex,
-                                     draw_instance, &failed);
+                                     draw_instance, &failed, NULL);
    if (image) {
       ctx->fs = fs->original;
       ctx->fragment_samplers.textures[fs->rgb] = original;
       if (failed)
          ok = native_emit_draw_locked(screen, ctx, scratch, draw, topology, indexed, draw_info,
                                       gs_primitive_base, gs_invocation, gs_first_vertex,
-                                      draw_instance, &failed);
+                                      draw_instance, &failed, NULL);
    }
    return ok;
 }
@@ -11805,12 +11882,19 @@ static bool native_draw_layer_locked(struct native_screen *screen, struct native
                index.address = indexed->address + (uint64_t)first_input * indexed->size;
             else
                one.start = draw->start + first_input;
-            for (unsigned invocation = 0; invocation < invocations; invocation++) {
-               for (unsigned first = 0; first < last; first += stride) {
-                  if (!native_draw_locked(screen, ctx, NULL, &one, topology, indexed ? &index : NULL,
-                                          draw_info, first_input / one.count, invocation, first, instance))
-                     return false;
-               }
+            const unsigned segments = DIV_ROUND_UP(last, stride);
+            const unsigned total = invocations * segments;
+            for (unsigned ordinal = 0; ordinal < total;) {
+               struct native_geometry_replays replays = {
+                  .ordinal = ordinal, .segments = segments, .stride = stride,
+                  .remaining = total - ordinal, .consumed = 1,
+               };
+               bool failed = false;
+               if (!native_emit_draw_locked(screen, ctx, NULL, &one, topology, indexed ? &index : NULL,
+                                            draw_info, first_input / one.count, ordinal / segments,
+                                            (ordinal % segments) * stride, instance, &failed, &replays))
+                  return false;
+               ordinal += replays.consumed;
             }
          }
       }
