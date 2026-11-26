@@ -11750,7 +11750,9 @@ static bool native_draw_layer_locked(struct native_screen *screen, struct native
    const bool segmented = ctx->gs &&
       ctx->gs->info.gs.vertices_out > pvr_native_geometry_vertex_limit(ctx->gs);
    if (ctx->gs && (segmented || ctx->gs->info.gs.invocations > 1)) {
-      if (ctx->xfb_count || unaligned || (ctx->queries_enabled && ctx->primitives_generated) ||
+      /* A non-segmented invocation runs the user GS once, so its query
+       * contribution is unique. Overlapping segments would double-count. */
+      if (ctx->xfb_count || unaligned || (segmented && ctx->queries_enabled && ctx->primitives_generated) ||
           (topology != PVR_NATIVE_POINT_LIST && topology != PVR_NATIVE_LINE_LIST &&
            topology != PVR_NATIVE_LINE_LIST_ADJ && topology != PVR_NATIVE_TRI_LIST &&
            topology != PVR_NATIVE_TRI_LIST_ADJ) || (indexed && indexed->primitive_restart) ||
