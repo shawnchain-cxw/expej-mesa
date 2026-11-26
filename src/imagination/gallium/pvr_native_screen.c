@@ -5867,10 +5867,10 @@ static bool native_texture_state(struct native_screen *screen, const struct nati
       return false;
 #endif
    unsigned last = view->u.tex.last_level - view->u.tex.first_level;
-   /* Keep enough positive LOD to distinguish minification from
-    * magnification while nearest mip selection stays on the base level.
-    */
-   float lod_limit = sampler->min_mip_filter == PIPE_TEX_MIPFILTER_NONE ? 0.25f : (float)last;
+   /* A single accessible mip still uses the minification image filter when
+    * shrinking. Allow a positive LOD below the nearest-mip transition. */
+   const bool base_only = !last || sampler->min_mip_filter == PIPE_TEX_MIPFILTER_NONE;
+   float lod_limit = base_only ? 0.25f : (float)last;
    float max_lod = CLAMP(sampler->max_lod, 0.0f, lod_limit);
    float min_lod = CLAMP(sampler->min_lod, 0, max_lod);
    bool cube_face = tex->base.target == PIPE_TEXTURE_CUBE && view->target == PIPE_TEXTURE_2D;
@@ -5900,7 +5900,7 @@ static bool native_texture_state(struct native_screen *screen, const struct nati
       .unnormalized = sampler->unnormalized_coords,
       .min_linear = sampler->min_img_filter == PIPE_TEX_FILTER_LINEAR,
       .mag_linear = sampler->mag_img_filter == PIPE_TEX_FILTER_LINEAR,
-      .mip_linear = sampler->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR,
+      .mip_linear = !base_only && sampler->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR,
    };
    /* The TPU has an unsigned LOD range. A negative upper bound always
     * magnifies the base level, independently of the incoming derivatives. */
