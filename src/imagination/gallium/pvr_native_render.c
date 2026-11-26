@@ -1132,6 +1132,8 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
    if (has_varying) {
       if (!pvr_native_encode_varying(&pds->varying, &info->varying))
          return false;
+      if (info->depth_range && info->depth_bias && info->varying.z)
+         pds->varying.words[0] |= 1u << 27; /* DOUTI_SRC.depthbias for Z. */
       varying = info->pds_offset + offsetof(struct pvr_native_draw_pds, varying);
    }
    const uint32_t pixel = info->pds_offset + offsetof(struct pvr_native_draw_pds, pixel);
