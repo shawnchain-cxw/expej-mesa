@@ -7,7 +7,7 @@
 #define EXPEJ_NAME "Expej"
 #define EXPEJ_ID "expej"
 
-#define EXPEJ_GL_RELEASE "0595"
+#define EXPEJ_GL_RELEASE "0598"
 #define EXPEJ_VULKAN_RELEASE "0071"
 
 #define EXPEJ_GL_RENDERER EXPEJ_NAME " v" EXPEJ_GL_RELEASE

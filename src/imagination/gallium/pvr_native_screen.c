@@ -10347,13 +10347,13 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    float depth_range[2] = {0.0f, 1.0f};
    if (ctx->has_viewport && rast && rast->depth_clamp)
       util_viewport_zmin_zmax(&ctx->viewport, halfz, &depth_range[0], &depth_range[1]);
-   /* Clamp the slope-biased D32F depth before comparing it. Keep the
-    * ISP's ordinary depth and exponent-scaled units on its visibility path. */
-   const bool clamp_slope = depth_bias_enabled && depth_bias.slope_factor != 0.0f &&
-                            pvr_native_zs_float(depth->base.format) &&
-                            !ctx->fs->info.fs.early_fragment_tests &&
-                            !(ctx->fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH));
-   const bool depth_clamp = clamp_slope || (depth_test &&
+   /* Either bias term can move the depth outside the window range. */
+   const bool clamp_bias = depth_bias_enabled &&
+                           (depth_bias.slope_factor != 0.0f || depth_bias.constant_factor != 0.0f) &&
+                           pvr_native_zs_float(depth->base.format) &&
+                           !ctx->fs->info.fs.early_fragment_tests &&
+                           !(ctx->fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH));
+   const bool depth_clamp = clamp_bias || (depth_test &&
                             (depth_range[0] != 0.0f || depth_range[1] != 1.0f));
    double phase[2] = {0};
    const struct pvr_native_filter_draw_key filter =

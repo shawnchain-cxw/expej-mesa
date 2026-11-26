@@ -2384,7 +2384,63 @@ static bool clamp_fragment_depth_store(nir_builder *b, nir_intrinsic_instr *intr
    return true;
 }
 
-static void native_lower_depth_clamp(nir_shader *frag)
+/* The ISP aligns the derivatives to the plane origin with nine guard bits
+ * below its mantissa. Discarding low bits rounds towards negative infinity. */
+static nir_def *align_depth_slope(nir_builder *b, nir_def *slope, nir_def *origin_exp)
+{
+   const unsigned sign = 0x80000000u;
+   nir_def *magnitude = nir_iand_imm(b, slope, ~sign);
+   nir_def *exponent = nir_umax(b, nir_ushr_imm(b, magnitude, 23), nir_imm_int(b, 1));
+   nir_def *drop = nir_iadd_imm(b, nir_isub(b, origin_exp, exponent), -9);
+   nir_def *count = nir_iclamp(b, drop, nir_imm_int(b, 0), nir_imm_int(b, 23));
+   nir_def *mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), count), -1);
+   nir_def *negative = nir_ilt_imm(b, slope, 0);
+   nir_def *rounded = nir_iadd(b, slope, nir_bcsel(b, negative, mask, nir_imm_int(b, 0)));
+   rounded = nir_iand(b, rounded, nir_inot(b, mask));
+
+   /* When the whole significand falls below the alignment grid, a negative
+    * nonzero slope rounds down to one negative grid step. */
+   nir_def *step = nir_ishl_imm(b, nir_iadd_imm(b, origin_exp, -32), 23);
+   nir_def *tiny = nir_bcsel(b, nir_iand(b, negative, nir_ine_imm(b, magnitude, 0)),
+                            nir_ior_imm(b, step, sign), nir_imm_int(b, 0));
+   return nir_bcsel(b, nir_ilt_imm(b, drop, 24), rounded, tiny);
+}
+
+/* Error-free sum residual for two binary32 operands, in either magnitude order. */
+static nir_def *depth_sum_error(nir_builder *b, nir_def *x, nir_def *y, nir_def *sum)
+{
+   nir_def *y_hi = nir_fsub(b, sum, x);
+   nir_def *x_hi = nir_fsub(b, sum, y_hi);
+   return nir_fadd(b, nir_fsub(b, x, x_hi), nir_fsub(b, y, y_hi));
+}
+
+static nir_def *interpolate_isp_depth(nir_builder *b)
+{
+   nir_def *coeff = nir_load_fs_coeffs_pco(b, .component = 2,
+      .io_semantics = (nir_io_semantics){ .location = VARYING_SLOT_POS, .num_slots = 1 });
+   nir_def *xy = nir_load_tile_coord_pco(b, 2);
+   nir_def *x = nir_channel(b, xy, 0), *y = nir_channel(b, xy, 1);
+   nir_def *c = nir_channel(b, coeff, 2);
+   nir_def *origin_exp = nir_iand_imm(b, nir_ushr_imm(b, c, 23), 0xff);
+   nir_def *a = align_depth_slope(b, nir_channel(b, coeff, 0), origin_exp);
+   nir_def *d = align_depth_slope(b, nir_channel(b, coeff, 1), origin_exp);
+
+   /* Keep the low parts through the final addition, then truncate positive
+    * depth like the ISP. A subsequent viewport clamp covers negative depth. */
+   nir_def *ax = nir_fmul(b, a, x), *dy = nir_fmul(b, d, y);
+   nir_def *product_error = nir_fadd(b, nir_ffma(b, a, x, nir_fneg(b, ax)),
+                                     nir_ffma(b, d, y, nir_fneg(b, dy)));
+   nir_def *delta = nir_fadd(b, ax, dy);
+   nir_def *z = nir_fadd(b, c, delta);
+   nir_def *tail = nir_fadd(b, depth_sum_error(b, c, delta, z),
+                            nir_fadd(b, depth_sum_error(b, ax, dy, delta), product_error));
+   nir_def *nearest = nir_fadd(b, z, tail);
+   nir_def *error = depth_sum_error(b, z, tail, nearest);
+   nir_def *lower = nir_iand(b, nir_flt_imm(b, error, 0), nir_fgt_imm(b, nearest, 0));
+   return nir_bcsel(b, lower, nir_iadd_imm(b, nearest, -1), nearest);
+}
+
+static void native_lower_depth_clamp(nir_shader *frag, unsigned samples)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(frag);
    nir_shader_gather_info(frag, impl);
@@ -2392,7 +2448,14 @@ static void native_lower_depth_clamp(nir_shader *frag)
       nir_builder b = nir_builder_at(nir_before_impl(impl));
       nir_variable *depth = nir_get_variable_with_location(frag, nir_var_shader_out,
                                                             FRAG_RESULT_DEPTH, glsl_float_type());
-      nir_store_var(&b, depth, nir_channel(&b, nir_load_frag_coord(&b), 2), 1);
+      nir_def *z;
+      if (samples == 1) {
+         b.fp_math_ctrl = nir_fp_exact;
+         z = interpolate_isp_depth(&b);
+      } else {
+         z = nir_channel(&b, nir_load_frag_coord(&b), 2);
+      }
+      nir_store_var(&b, depth, z, 1);
    }
    nir_shader_intrinsics_pass(frag, clamp_fragment_depth_store, nir_metadata_control_flow, NULL);
 }
@@ -2649,7 +2712,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       }
    }
    if (depth_clamp)
-      native_lower_depth_clamp(frag);
+      native_lower_depth_clamp(frag, f.fs.rasterization_samples);
    if (stipple)
       native_lower_polygon_stipple(frag, stipple);
    nir_remove_dead_variables(vert, nir_var_uniform, NULL);
