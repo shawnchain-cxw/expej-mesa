@@ -10159,11 +10159,14 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    struct pvr_native_color_surface surfaces[PVR_NATIVE_COLOR_ATTACHMENTS] = {{0}};
    struct pvr_native_color_layout color_layout = {0};
    unsigned primary = 0, color_count = 0;
+   bool color_writes = !blend;
    for (unsigned i = 0; i < ARRAY_SIZE(targets); i++) {
       if (!ctx->color[i])
          continue;
       if (!color_count++)
          primary = i;
+      if (blend)
+         color_writes |= blend->rt[blend->independent_blend_enable ? i : 0].colormask != 0;
       struct native_resource *target = (struct native_resource *)ctx->color[i];
       targets[i] = target;
       surfaces[i] = native_color_surface(target, ctx->color_slice[i]);
@@ -11173,9 +11176,14 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       .punch_through = punch_through,
       .depth_feedback = depth_feedback,
       .depth_range = depth_clamp ? depth_range : NULL,
-      .skip_fragment = discard || (color_count == 1 && blend && (!blend->rt[blend->independent_blend_enable ? primary : 0].colormask ||
-                       (blend->logicop_enable && blend->logicop_func == PIPE_LOGICOP_NOOP)) &&
+      /* With every output masked, an opaque ISP tag would replace the
+       * previous tile color even though the fragment program has no stores. */
+      .skip_fragment = discard || ((!color_writes ||
+                       (blend && blend->logicop_enable && blend->logicop_func == PIPE_LOGICOP_NOOP)) &&
                        !fs->fs.uses.discard && !fs->fs.uses.depth_feedback &&
+                       !fs->fs.uses.alpha_to_coverage &&
+                       (color_layout.ignore_sample_mask_out ||
+                        !(ctx->fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK))) &&
                        !fs->common.uses.side_effects && !fs->common.uses.atomics),
       .depth_only = depth_only,
       .z_only_render = z_only_render,
