@@ -2584,7 +2584,7 @@ static bool native_specialize_varying_store(nir_builder *b, nir_intrinsic_instr 
 static bool native_bounded_geometry_loops(nir_shader *shader)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
-   nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_mode_none, 0);
+   nir_metadata_require(impl, nir_metadata_loop_analysis, (nir_variable_mode)0, 0);
    uint64_t budget = 0;
    nir_foreach_block(block, impl) {
       nir_loop *loop = nir_block_get_following_loop(block);
