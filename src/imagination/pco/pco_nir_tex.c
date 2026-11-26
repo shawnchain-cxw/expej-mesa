@@ -1126,7 +1126,8 @@ native_image_word_offset(nir_builder *b, nir_def *coords, nir_def *layout)
    return nir_bcsel(b, nir_ilt_imm(b, layout, 0), tiled, linear);
 }
 
-static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
+static nir_def *lower_image_view(nir_builder *b, nir_instr *instr, void *cb_data,
+                                 nir_def *volume_slice)
 {
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    struct state *state = cb_data;
@@ -1399,6 +1400,11 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
    unsigned num_coord_comps = nir_image_intrinsic_coord_components(intr);
    if (coords)
       coords = nir_trim_vector(b, coords, num_coord_comps);
+   if (volume_slice) {
+      image_dim = GLSL_SAMPLER_DIM_3D;
+      coords = nir_vec3(b, nir_channel(b, coords, 0), nir_channel(b, coords, 1),
+                        volume_slice);
+   }
 
    if (intr->intrinsic == nir_intrinsic_image_deref_atomic ||
        intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
@@ -1744,25 +1750,55 @@ static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
    }
 
    nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
-
+   bool load = intr->intrinsic == nir_intrinsic_image_deref_load;
+   nir_def *value = load ? &smp->def : NULL;
    if (direct) {
       nir_pop_if(b, direct);
-      if (!word) {
-         nir_pop_if(b, NULL);
-         nir_progress(true, b->impl, nir_metadata_none);
-         return NIR_LOWER_INSTR_PROGRESS_REPLACE;
+      if (load)
+         value = nir_if_phi(b, word, value);
+   }
+   if (native) {
+      nir_def *zero = NULL;
+      if (load) {
+         nir_push_else(b, NULL);
+         zero = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
       }
-      nir_def *value = nir_if_phi(b, word, &smp->def);
-      nir_push_else(b, NULL);
-      nir_def *zero = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
       nir_pop_if(b, NULL);
       nir_progress(true, b->impl, nir_metadata_none);
-      return nir_if_phi(b, value, zero);
+      if (load)
+         value = nir_if_phi(b, value, zero);
    }
-   if (intr->intrinsic == nir_intrinsic_image_deref_load)
-      return &smp->def;
+   return load ? value : NIR_LOWER_INSTR_PROGRESS_REPLACE;
+}
 
-   return NIR_LOWER_INSTR_PROGRESS_REPLACE;
+static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
+{
+   struct state *state = cb_data;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (!state->data->common.native_texture_fetch ||
+       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_2D ||
+       nir_intrinsic_image_array(intr) ||
+       intr->intrinsic == nir_intrinsic_image_deref_size ||
+       intr->intrinsic == nir_intrinsic_image_deref_samples)
+      return lower_image_view(b, instr, cb_data, NULL);
+
+   /* Gallium can bind a single slice of a tiled 3D texture to an image2D.
+    * The TPU needs a 3D access for that binding, including for slice zero. */
+   nir_def *resource = intr->src[0].ssa;
+   nir_def *meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT,
+      nir_channel(b, resource, 2),
+      .desc_set = nir_scalar_as_uint(nir_scalar_resolved(resource, 0)),
+      .binding = nir_scalar_as_uint(nir_scalar_resolved(resource, 1)));
+   nir_def *selector = nir_channel(b, meta, PCO_IMAGE_META_Z_SLICE);
+   nir_if *slice = nir_push_if(b, nir_ine_imm(b, selector, 0));
+   nir_def *volume = lower_image_view(b, instr, cb_data, nir_iadd_imm(b, selector, -1));
+   nir_push_else(b, slice);
+   nir_def *plane = lower_image_view(b, instr, cb_data, NULL);
+   nir_pop_if(b, slice);
+   nir_progress(true, b->impl, nir_metadata_none);
+   if (intr->intrinsic == nir_intrinsic_image_deref_store)
+      return NIR_LOWER_INSTR_PROGRESS_REPLACE;
+   return nir_if_phi(b, volume, plane);
 }
 
 static bool is_image(const nir_instr *instr, UNUSED const void *cb_data)
