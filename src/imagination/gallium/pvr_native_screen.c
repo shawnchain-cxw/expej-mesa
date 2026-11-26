@@ -637,6 +637,7 @@ struct native_query {
    struct pvr_native_bo counters;
    struct pipe_resource *xfb_counters;
    uint64_t primitives;
+   uint32_t samples;
    unsigned xfb_mask, xfb_room;
    unsigned xfb_start[PIPE_MAX_SO_BUFFERS], xfb_step[PIPE_MAX_SO_BUFFERS];
    enum pipe_query_type type;
@@ -674,6 +675,7 @@ struct native_context {
    bool unfilled_back_face, smooth_line;
    bool present_flushed;
    struct native_query *query, *primitives_generated, *primitives_emitted;
+   struct pvr_native_bo occlusion_counter;
    struct native_query *render_predicate;
    bool render_predicate_inverted;
    struct pipe_stream_output_target *xfb_targets[PIPE_MAX_SO_BUFFERS];
@@ -3744,7 +3746,7 @@ static bool native_render_condition_passes(const struct native_context *ctx)
     * A whole-query predicate is valid for the by-region modes as well. */
    const struct native_query *query = ctx->render_predicate;
    return !query || !query->complete ||
-          (*(const uint32_t *)query->counters.map != 0) != ctx->render_predicate_inverted;
+          (query->samples != 0) != ctx->render_predicate_inverted;
 }
 
 static void native_blit(struct pipe_context *ctx, const struct pipe_blit_info *blit)
@@ -8658,12 +8660,16 @@ static struct pipe_query *native_create_query(struct pipe_context *base, unsigne
       free(query);
       return NULL;
    }
+   struct native_context *ctx = (struct native_context *)base;
    mtx_lock(&screen->mutex);
-   uint64_t address = util_vma_heap_alloc(&screen->visibility, page_size, page_size);
-   bool ok = address && !pvr_native_bo_create(screen->fd, screen->vm, address, page_size,
-      DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, &query->counters);
-   if (address && !ok)
-      util_vma_heap_free(&screen->visibility, address, page_size);
+   bool ok = ctx->occlusion_counter.map != NULL;
+   if (!ok) {
+      uint64_t address = util_vma_heap_alloc(&screen->visibility, page_size, page_size);
+      ok = address && !pvr_native_bo_create(screen->fd, screen->vm, address, page_size,
+         DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, &ctx->occlusion_counter);
+      if (address && !ok)
+         util_vma_heap_free(&screen->visibility, address, page_size);
+   }
    mtx_unlock(&screen->mutex);
    if (!ok) {
       free(query);
@@ -8683,8 +8689,10 @@ static bool native_begin_query(struct pipe_context *base, struct pipe_query *q)
    if (ok) {
       if (query->xfb_counters)
          memset(((struct native_resource *)query->xfb_counters)->bo.map, 0, 16);
-      else if (query->counters.map)
+      else if (query->timestamp_sync)
          *(uint32_t *)query->counters.map = 0;
+      else if (binding == &ctx->query)
+         *(uint32_t *)ctx->occlusion_counter.map = 0;
       query->primitives = 0;
       query->complete = false;
       *binding = query;
@@ -8708,6 +8716,10 @@ static bool native_end_query(struct pipe_context *base, struct pipe_query *q)
       return ok;
    }
    bool ok = *binding == query && native_finish_draws_locked(screen);
+   /* The final render has retired. Save its count before another query in
+    * this context reuses the hardware slot. */
+   if (ok && binding == &ctx->query)
+      query->samples = *(const uint32_t *)ctx->occlusion_counter.map;
    if (ok && query->type == PIPE_QUERY_PRIMITIVES_EMITTED)
       native_finish_emitted_range(ctx);
    if (*binding == query)
@@ -8745,11 +8757,10 @@ static bool native_get_query_result(struct pipe_context *base, struct pipe_query
       result->u64 = query->primitives;
       return true;
    }
-   uint32_t samples = *(uint32_t *)query->counters.map;
    if (query->type == PIPE_QUERY_OCCLUSION_COUNTER)
-      result->u64 = samples;
+      result->u64 = query->samples;
    else
-      result->b = samples != 0;
+      result->b = query->samples != 0;
    return true;
 }
 
@@ -8799,12 +8810,6 @@ static void native_destroy_query(struct pipe_context *base, struct pipe_query *q
          screen->idle_timestamp_page = query->counters;
       else
          native_compute_free_buffer(screen, &query->counters);
-      mtx_unlock(&screen->mutex);
-   } else if (query->counters.address) {
-      mtx_lock(&screen->mutex);
-      uint64_t address = query->counters.address;
-      pvr_native_bo_destroy(screen->fd, screen->vm, &query->counters);
-      util_vma_heap_free(&screen->visibility, address, page_size);
       mtx_unlock(&screen->mutex);
    }
    pipe_resource_reference(&query->xfb_counters, NULL);
@@ -11147,7 +11152,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       .geometry = pair->gs ? &gs : NULL,
       .state = state,
       .xfb = capture ? &xfb_packets : NULL,
-      .visibility = !discard && ctx->query && ctx->queries_enabled ? ctx->query->counters.address : 0,
+      .visibility = !discard && ctx->query && ctx->queries_enabled ? ctx->occlusion_counter.address : 0,
       .indices = indices,
       .index_size = index_size,
       .index_split = split,
@@ -14018,6 +14023,16 @@ static void native_context_destroy(struct pipe_context *base)
 {
    struct native_context *ctx = (struct native_context *)base;
    native_flush(base, NULL, 0);
+   if (ctx->occlusion_counter.handle) {
+      struct native_screen *screen = (struct native_screen *)base->screen;
+      mtx_lock(&screen->mutex);
+      uint64_t address = ctx->occlusion_counter.address;
+      if (ctx->query)
+         native_finish_draws_locked(screen);
+      pvr_native_bo_destroy(screen->fd, screen->vm, &ctx->occlusion_counter);
+      util_vma_heap_free(&screen->visibility, address, page_size);
+      mtx_unlock(&screen->mutex);
+   }
    if (ctx->mip_blit) {
       native_color_blit_fini(ctx->mip_blit);
       free(ctx->mip_blit);
