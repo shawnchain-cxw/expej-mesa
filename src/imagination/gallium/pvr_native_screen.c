@@ -13780,23 +13780,32 @@ static void native_clear_zs_region(struct native_resource *zs, unsigned level, u
    struct native_depth_slice *slice = native_depth_slice(zs, level, layer);
    size_t offset = slice->shadow_offset ? slice->shadow_offset : native_image_offset(zs, level, layer);
    uint8_t *pixels = (uint8_t *)zs->bo.map + offset;
-   for (unsigned y = y0; y < y1; y++) {
-      for (unsigned x = x0; x < x1; x++) {
-         unsigned samples = MAX2(zs->base.nr_samples, 1);
+   /* Each aligned 8x8 rectangle occupies consecutive Morton addresses,
+    * including all samples of each texel. Work in storage order so a masked
+    * clear can read and write whole vectors while preserving the other aspect.
+    */
+   const unsigned tile = ((x0 | y0 | x1 | y1) & 7) ? 1 : 8;
+   const unsigned samples = MAX2(zs->base.nr_samples, 1);
+   const unsigned count = tile * tile * samples;
+   for (unsigned y = y0; y < y1; y += tile) {
+      for (unsigned x = x0; x < x1; x += tile) {
          unsigned index = native_twiddled_index(x, y, side) * samples;
-         for (unsigned sample = 0; sample < samples; sample++, index++) {
-            if (cpp == 8) {
-               uint64_t *pixel = (uint64_t *)pixels + index;
-               *pixel = (*pixel & ~mask) | value;
-            } else if (cpp == 4) {
-               uint32_t *pixel = (uint32_t *)pixels + index;
-               *pixel = (*pixel & ~(uint32_t)mask) | (uint32_t)value;
-            } else if (cpp == 2) {
-               uint16_t *pixel = (uint16_t *)pixels + index;
-               *pixel = (*pixel & ~(uint16_t)mask) | (uint16_t)value;
-            } else {
-               pixels[index] = (pixels[index] & ~(uint8_t)mask) | (uint8_t)value;
-            }
+         if (cpp == 8) {
+            uint64_t *p = (uint64_t *)pixels + index;
+            for (unsigned i = 0; i < count; i++)
+               p[i] = (p[i] & ~mask) | value;
+         } else if (cpp == 4) {
+            uint32_t *p = (uint32_t *)pixels + index;
+            for (unsigned i = 0; i < count; i++)
+               p[i] = (p[i] & ~(uint32_t)mask) | (uint32_t)value;
+         } else if (cpp == 2) {
+            uint16_t *p = (uint16_t *)pixels + index;
+            for (unsigned i = 0; i < count; i++)
+               p[i] = (p[i] & ~(uint16_t)mask) | (uint16_t)value;
+         } else {
+            uint8_t *p = pixels + index;
+            for (unsigned i = 0; i < count; i++)
+               p[i] = (p[i] & ~(uint8_t)mask) | (uint8_t)value;
          }
       }
    }
