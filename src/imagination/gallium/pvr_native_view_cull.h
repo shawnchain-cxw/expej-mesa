@@ -3,6 +3,13 @@
 #ifndef PVR_NATIVE_VIEW_CULL_H
 #define PVR_NATIVE_VIEW_CULL_H
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define NATIVE_CULL_NEON 1
+#else
+#define NATIVE_CULL_NEON 0
+#endif
+
 struct native_cull_view {
    float matrix[4][4], scale[2];
    uint64_t serial;
@@ -11,9 +18,10 @@ struct native_cull_view {
    uint16_t *indices;
 };
 
+/* Padded so that one vector load reads a whole entry. */
 struct native_projected_position {
    float x, y;
-   unsigned clip;
+   unsigned clip, pad;
 };
 
 enum { native_projection_block = 64 };
@@ -140,6 +148,85 @@ native_project_clipped_block(struct native_cull_mesh *mesh, const struct native_
    }
 }
 
+#if NATIVE_CULL_NEON
+/* Project whole groups of four positions in a block that needs no clipping.
+ * Keep the scalar order of operations so that the results are identical. */
+static ALWAYS_INLINE unsigned
+native_project_inside_neon(struct native_cull_mesh *mesh, const struct native_cull_view *view,
+                           unsigned i, unsigned end)
+{
+   const float (*m)[4] = view->matrix;
+   for (; i + 4 <= end; i += 4) {
+      const float32x4x3_t p = vld3q_f32(mesh->position[i]);
+      float32x4_t v[3];
+      for (unsigned k = 0; k < 3; k++) {
+         const float *row = m[k == 2 ? 3 : k];
+         v[k] = vaddq_f32(vaddq_f32(vmulq_n_f32(p.val[0], row[0]), vmulq_n_f32(p.val[1], row[1])),
+                          vaddq_f32(vmulq_n_f32(p.val[2], row[2]), vdupq_n_f32(row[3])));
+      }
+      const float32x4_t inv = vdivq_f32(vdupq_n_f32(1.0f), v[2]);
+      const float32x4x4_t out = {{
+         vmulq_n_f32(vmulq_f32(v[0], inv), view->scale[0]),
+         vmulq_n_f32(vmulq_f32(v[1], inv), view->scale[1]),
+         vreinterpretq_f32_u32(vdupq_n_u32(64)), vdupq_n_f32(0.0f),
+      }};
+      vst4q_f32(&mesh->window[i].x, out);
+   }
+   return i;
+}
+
+/* Test four triangles at a time. Each comparison uses the same operations
+ * as the scalar loop, including its treatment of NaN. */
+static ALWAYS_INLINE unsigned
+native_cull_triangles_neon(const struct native_projected_position *restrict window,
+                           const void *restrict corners, const uint16_t *restrict indices,
+                           uint16_t *restrict out, unsigned *begin, unsigned end,
+                           unsigned kept, float sign, bool compact)
+{
+   unsigned i = *begin;
+   for (; i + 12 <= end; i += 12) {
+      float32x4_t d[4], e[4];
+      uint32x4_t clip[4];
+      for (unsigned t = 0; t < 4; t++) {
+         const uint16_t *narrow = (const uint16_t *)corners + i + 3 * t;
+         const uint32_t *wide = (const uint32_t *)corners + i + 3 * t;
+         const float32x4_t a = vld1q_f32(&window[compact ? narrow[0] : wide[0]].x);
+         const float32x4_t b = vld1q_f32(&window[compact ? narrow[1] : wide[1]].x);
+         const float32x4_t c = vld1q_f32(&window[compact ? narrow[2] : wide[2]].x);
+         d[t] = vsubq_f32(b, a);
+         e[t] = vsubq_f32(c, a);
+         clip[t] = vandq_u32(vandq_u32(vreinterpretq_u32_f32(a), vreinterpretq_u32_f32(b)),
+                             vreinterpretq_u32_f32(c));
+      }
+      const float32x4_t d01 = vcombine_f32(vget_low_f32(d[0]), vget_low_f32(d[1]));
+      const float32x4_t d23 = vcombine_f32(vget_low_f32(d[2]), vget_low_f32(d[3]));
+      const float32x4_t e01 = vcombine_f32(vget_low_f32(e[0]), vget_low_f32(e[1]));
+      const float32x4_t e23 = vcombine_f32(vget_low_f32(e[2]), vget_low_f32(e[3]));
+      const float32x4_t dx = vuzp1q_f32(d01, d23), dy = vuzp2q_f32(d01, d23);
+      const float32x4_t ex = vuzp1q_f32(e01, e23), ey = vuzp2q_f32(e01, e23);
+      const uint32x4_t mask =
+         vuzp1q_u32(vcombine_u32(vget_high_u32(clip[0]), vget_high_u32(clip[1])),
+                    vcombine_u32(vget_high_u32(clip[2]), vget_high_u32(clip[3])));
+      const float32x4_t area = vsubq_f32(vmulq_f32(dx, ey), vmulq_f32(dy, ex));
+      const float32x4_t extent =
+         vaddq_f32(vaddq_f32(vaddq_f32(vabsq_f32(dx), vabsq_f32(dy)), vabsq_f32(ex)), vabsq_f32(ey));
+      const float32x4_t guard = vaddq_f32(vmulq_n_f32(extent, .25f), vdupq_n_f32(.125f));
+      const uint32x4_t away = vandq_u32(vtstq_u32(mask, vdupq_n_u32(64)),
+                                        vcgtq_f32(vmulq_n_f32(area, sign), guard));
+      const uint32x4_t culled = vorrq_u32(vtstq_u32(mask, vdupq_n_u32(63)), away);
+      /* Three indices for each kept triangle, as 16-bit lanes. */
+      uint64_t advance = vget_lane_u64(vreinterpret_u64_u16(
+         vmovn_u32(vbicq_u32(vdupq_n_u32(3), culled))), 0);
+      for (unsigned t = 0; t < 4; t++, advance >>= 16) {
+         memcpy(out + kept, indices + i + 3 * t, 3 * sizeof(*indices));
+         kept += advance & 3;
+      }
+   }
+   *begin = i;
+   return kept;
+}
+#endif
+
 /* Facing is close to random along a mesh, so branching on it mispredicts
  * often. Always store the triangle and advance the output only if it is kept.
  * The output never passes the input, so the extra store stays in bounds. */
@@ -149,6 +236,9 @@ native_cull_triangle_range(const struct native_projected_position *restrict wind
                            uint16_t *restrict out, unsigned begin, unsigned end,
                            unsigned kept, float sign, bool compact)
 {
+#if NATIVE_CULL_NEON
+   kept = native_cull_triangles_neon(window, corners, indices, out, &begin, end, kept, sign, compact);
+#endif
    for (unsigned i = begin; i < end; i += 3) {
       const uint16_t *narrow = (const uint16_t *)corners + i;
       const uint32_t *wide = (const uint32_t *)corners + i;
@@ -219,7 +309,11 @@ native_cull_build_view(struct native_cull_mesh *mesh, struct native_cull_view *v
          native_project_clipped_block(mesh, view, begin, end, e, min_w);
          continue;
       }
-      for (unsigned i = begin; i < end; i++) {
+      unsigned i = begin;
+#if NATIVE_CULL_NEON
+      i = native_project_inside_neon(mesh, view, i, end);
+#endif
+      for (; i < end; i++) {
          const float *p = mesh->position[i];
          float v[3];
          for (unsigned k = 0; k < 3; k++) {
