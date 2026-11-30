@@ -140,6 +140,46 @@ native_project_clipped_block(struct native_cull_mesh *mesh, const struct native_
    }
 }
 
+/* Facing is close to random along a mesh, so branching on it mispredicts
+ * often. Always store the triangle and advance the output only if it is kept.
+ * The output never passes the input, so the extra store stays in bounds. */
+static ALWAYS_INLINE unsigned
+native_cull_triangle_range(const struct native_projected_position *restrict window,
+                           const void *restrict corners, const uint16_t *restrict indices,
+                           uint16_t *restrict out, unsigned begin, unsigned end,
+                           unsigned kept, float sign, bool compact)
+{
+   for (unsigned i = begin; i < end; i += 3) {
+      const uint16_t *narrow = (const uint16_t *)corners + i;
+      const uint32_t *wide = (const uint32_t *)corners + i;
+      const struct native_projected_position *a = &window[compact ? narrow[0] : wide[0]];
+      const struct native_projected_position *b = &window[compact ? narrow[1] : wide[1]];
+      const struct native_projected_position *c = &window[compact ? narrow[2] : wide[2]];
+      unsigned mask = a->clip & b->clip & c->clip;
+      float dx = b->x-a->x, dy = b->y-a->y, ex = c->x-a->x, ey = c->y-a->y;
+      float area = dx*ey-dy*ex;
+      /* Covers projection, raster subpixel snapping and face arithmetic. */
+      float guard = .25f*(fabsf(dx)+fabsf(dy)+fabsf(ex)+fabsf(ey)) + .125f;
+      unsigned outside = (mask & 63) != 0;
+      unsigned away = (mask >> 6) & (unsigned)(sign * area > guard);
+      memcpy(out + kept, indices + i, 3 * sizeof(*indices));
+      kept += 3 * ((outside | away) ^ 1);
+   }
+   return kept;
+}
+
+static unsigned
+native_cull_triangles(const struct native_cull_mesh *mesh, const struct native_cull_view *view,
+                      unsigned begin, unsigned end, unsigned kept, bool compact)
+{
+   const float sign = view->positive ? 1.0f : -1.0f;
+   return compact ?
+      native_cull_triangle_range(mesh->window, mesh->corners, mesh->indices, view->indices,
+                                 begin, end, kept, sign, true) :
+      native_cull_triangle_range(mesh->window, mesh->corners, mesh->indices, view->indices,
+                                 begin, end, kept, sign, false);
+}
+
 static void
 native_cull_build_view(struct native_cull_mesh *mesh, struct native_cull_view *view, unsigned count)
 {
@@ -192,30 +232,12 @@ native_cull_build_view(struct native_cull_mesh *mesh, struct native_cull_view *v
          };
       }
    }
-   view->kept = view->first_kept = 0;
-   for (unsigned i = 0; i < count; i += 3) {
-      if (i == mesh->first_count)
-         view->first_kept = view->kept;
-      const uint16_t *narrow = (const uint16_t *)mesh->corners + i;
-      const uint32_t *wide = (const uint32_t *)mesh->corners;
-      bool compact = mesh->points <= UINT16_MAX + 1u;
-      const struct native_projected_position *a = &mesh->window[compact ? narrow[0] : wide[i]];
-      const struct native_projected_position *b = &mesh->window[compact ? narrow[1] : wide[i+1]];
-      const struct native_projected_position *c = &mesh->window[compact ? narrow[2] : wide[i+2]];
-      unsigned mask = a->clip & b->clip & c->clip;
-      if (mask & 63)
-         continue;
-      if (mask & 64) {
-         float dx = b->x-a->x, dy = b->y-a->y, ex = c->x-a->x, ey = c->y-a->y;
-         float area = dx*ey-dy*ex;
-         /* Covers projection, raster subpixel snapping and face arithmetic. */
-         float guard = .25f*(fabsf(dx)+fabsf(dy)+fabsf(ex)+fabsf(ey)) + .125f;
-         if ((view->positive ? area : -area) > guard)
-            continue;
-      }
-      memcpy(view->indices + view->kept, mesh->indices + i, 3 * sizeof(*mesh->indices));
-      view->kept += 3;
-   }
+   const bool compact = mesh->points <= UINT16_MAX + 1u;
+   /* Only a split on a triangle boundary has a separate first part. */
+   const unsigned first = mesh->first_count % 3 ? count : MIN2(mesh->first_count, count);
+   view->kept = native_cull_triangles(mesh, view, 0, first, 0, compact);
+   view->first_kept = first < count ? view->kept : 0;
+   view->kept = native_cull_triangles(mesh, view, first, count, view->kept, compact);
 }
 
 /* The culling pass already projected the unique positions. At positive W
