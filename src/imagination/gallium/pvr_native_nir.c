@@ -2882,8 +2882,6 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       native_expand_xfb_triangles(geom);
       geom->info.gs.vertices_out = pvr_native_xfb_triangle_vertices(geom);
    }
-   native_mark_zero_lod_bias(vert, sampler_modes.lod_bias.vertex);
-   native_mark_zero_lod_bias(frag, sampler_modes.lod_bias.fragment);
    pco_preprocess_nir(ctx, vert);
    if (geom)
       pco_preprocess_nir(ctx, geom);
@@ -2938,6 +2936,9 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    if (usage.vertex) {
       NIR_PASS(_, vert, nir_lower_tex, &(nir_lower_tex_options){.lower_invalid_implicit_lod = true});
    }
+   /* Implicit samples in the vertex shader only have an explicit LOD now. */
+   native_mark_zero_lod_bias(vert, sampler_modes.lod_bias.vertex);
+   native_mark_zero_lod_bias(frag, sampler_modes.lod_bias.fragment);
    const unsigned vertex_array_base =
       vertex_ubo_base + util_bitcount(vertex_ubos) * PVR_NATIVE_UBO_DESCRIPTOR_DWORDS;
    const unsigned fragment_array_base = fragment_base + fragment_constant_dwords +
