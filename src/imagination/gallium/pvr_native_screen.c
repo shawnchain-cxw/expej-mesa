@@ -425,6 +425,9 @@ struct native_screen {
    uint64_t cull_upload[render_slots], cull_serial;
    struct native_index_range index_ranges[256];
    uint64_t resource_revision;
+   /* Revision of the color buffer whose reservation holds the completion
+    * of the last render batch as a write fence. Zero if there is none. */
+   uint64_t published_color_revision;
    struct native_channel_cache channel_cache;
    struct native_box_cache {
       struct pvr_native_bo bo;
@@ -4504,6 +4507,13 @@ native_flush_resource_for_present(struct pipe_context *base, struct pipe_resourc
    bool ready = native_submit_draws_locked(screen) && !target->pending_clear;
 #ifdef HAVE_POWERVR
    bool publish = implicit_sync && target->shared;
+   /* The submission has already published this fence for the buffer.
+    * Every later write gives the buffer a new revision. Keep publishing
+    * the whole chain when a copy or a timestamp follows the render. */
+   if (publish && !screen->copy_is_tail && !screen->timestamp_tail &&
+       screen->published_color_revision &&
+       screen->published_color_revision == target->revision)
+      publish = false;
 #else
    bool publish = false;
    ready &= !implicit_sync;
@@ -7372,6 +7382,15 @@ static bool native_wait_render_slot(struct native_screen *screen, struct native_
 static bool native_import_shared_access(struct native_screen *screen, const struct native_shared_bo *shared,
                                         unsigned access, uint32_t *handle)
 {
+   /* An idle reservation has no fence to wait for. Polling checks the same
+    * readers and writers without creating a sync file. A busy or failed
+    * result takes the ordinary path below. */
+   const short events = access == DMA_BUF_SYNC_WRITE ? POLLOUT : POLLIN;
+   struct pollfd reservation = {.fd = shared->dma_fd, .events = events};
+   if (poll(&reservation, 1, 0) == 1 && (reservation.revents & events) &&
+       !(reservation.revents & (POLLERR | POLLHUP | POLLNVAL)))
+      return true;
+
    struct dma_buf_export_sync_file exported = {.flags = access, .fd = -1};
    if (!pvr_native_ioctl(shared->dma_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &exported)) {
       /* Signaled snapshots need no dependency. */
@@ -7654,6 +7673,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
 #ifdef HAVE_POWERVR
    bool published = ret || native_publish_shared_access(screen, batch, writer, slot->fragment_sync);
    batch->shared_read_count = 0;
+   screen->published_color_revision = 0;
 #endif
    if (ret) {
       screen->lost = true;
@@ -7704,6 +7724,10 @@ static bool native_submit_draws_locked(struct native_screen *screen)
          color->pending_clear = false;
          bool keep_chain = color->mip_chain_revision == color->revision;
          color->revision = ++screen->resource_revision;
+#ifdef HAVE_POWERVR
+         if (!i && writer && published)
+            screen->published_color_revision = color->revision;
+#endif
          if (!i && !depth_only && batch->mip_draw.maxx && !batch->external_shader_writes) {
             color->mip_base_box = batch->mip_draw;
             color->mip_base_revision = color->revision;
