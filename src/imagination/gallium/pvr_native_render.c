@@ -1099,7 +1099,10 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
    if (info->fragment_literal_dwords)
       memcpy(mem->fragment_shared + literal_offset, info->fragment_literals,
              info->fragment_literal_dwords * sizeof(uint32_t));
-   uint32_t *vdm = mem->vdm;
+   /* Build the commands in cached memory because several words are edited
+    * after they are first written. Copy them once they are complete. */
+   uint32_t commands[ARRAY_SIZE(mem->vdm)];
+   uint32_t *vdm = commands;
    if (info->constant_dwords && !info->reuse_vertex_constants) {
       struct pvr_native_shared_upload upload;
       if (info->vertex_uniform_results >= info->constant_dwords ||
@@ -1130,10 +1133,14 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
    uint32_t varying = 0;
    bool has_varying = varying_coefficients(&info->varying) != 0;
    if (has_varying) {
-      if (!pvr_native_encode_varying(&pds->varying, &info->varying))
+      /* The encoder edits earlier words. Reading them back from the
+       * write-combined GPU mapping would stall on every draw. */
+      struct pvr_native_varying program;
+      if (!pvr_native_encode_varying(&program, &info->varying))
          return false;
       if (info->depth_range && info->depth_bias && info->varying.z)
-         pds->varying.words[0] |= 1u << 27; /* DOUTI_SRC.depthbias for Z. */
+         program.words[0] |= 1u << 27; /* DOUTI_SRC.depthbias for Z. */
+      pds->varying = program;
       varying = info->pds_offset + offsetof(struct pvr_native_draw_pds, varying);
    }
    const uint32_t pixel = info->pds_offset + offsetof(struct pvr_native_draw_pds, pixel);
@@ -1292,7 +1299,10 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
       vdm[tail++] = (ARRAY_SIZE(mem->xfb_end) << 8) | (uint32_t)(end >> 32);
       vdm[tail++] = (uint32_t)end;
    }
-   streams->vdm_tail = &vdm[tail];
+   const unsigned tail_word = vdm - commands + tail;
+   assert(tail_word + 3 <= ARRAY_SIZE(commands));
+   memcpy(mem->vdm, commands, (tail_word + 3) * sizeof(*commands));
+   streams->vdm_tail = &mem->vdm[tail_word];
 
    if (!pvr_native_encode_geometry(streams->geometry,
       info->state + offsetof(struct pvr_native_draw_memory, vdm), info->border, 0,

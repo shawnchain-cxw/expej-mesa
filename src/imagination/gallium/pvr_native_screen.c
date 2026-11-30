@@ -297,6 +297,9 @@ struct native_index_range {
    bool primitive_restart;
 };
 
+/* Draws whose keys share a set can all stay cached. */
+enum { native_index_range_ways = 4 };
+
 /* A texture without an exported fence still belongs to the current
  * batch, or must be held until a later submission or a full drain. */
 enum {
@@ -12594,16 +12597,21 @@ static bool native_index_range(struct native_screen *screen, const struct pipe_r
        bytes > resource->width0 - offset || !buffer->bo.map)
       return false;
 
-   struct native_index_range *cached = NULL;
+   struct native_index_range *set = NULL, *cached = NULL;
    if (native_stable_buffer(buffer)) {
       const uint32_t key[] = {(uint32_t)buffer->revision, (uint32_t)(buffer->revision >> 32),
                               (uint32_t)offset, draw->count, size, restart, restart_index};
-      cached = &screen->index_ranges[_mesa_hash_data(key, sizeof(key)) % ARRAY_SIZE(screen->index_ranges)];
+      const unsigned sets = ARRAY_SIZE(screen->index_ranges) / native_index_range_ways;
+      set = &screen->index_ranges[_mesa_hash_data(key, sizeof(key)) % sets * native_index_range_ways];
+      for (unsigned i = 0; i < native_index_range_ways && !cached; i++) {
+         if (set[i].revision == buffer->revision && set[i].offset == offset &&
+             set[i].count == draw->count && set[i].size == size &&
+             set[i].primitive_restart == restart && set[i].restart_index == restart_index)
+            cached = &set[i];
+      }
    }
    unsigned min = UINT_MAX, max = 0;
-   if (cached && cached->revision == buffer->revision && cached->offset == offset &&
-       cached->count == draw->count && cached->size == size &&
-       cached->primitive_restart == restart && cached->restart_index == restart_index) {
+   if (cached) {
       min = cached->min;
       max = cached->max;
    } else {
@@ -12624,8 +12632,10 @@ static bool native_index_range(struct native_screen *screen, const struct pipe_r
          min = MIN2(min, index);
          max = MAX2(max, index);
       }
-      if (cached) {
-         *cached = (struct native_index_range){
+      if (set) {
+         /* Replace the oldest entry. */
+         memmove(set + 1, set, (native_index_range_ways - 1) * sizeof(*set));
+         set[0] = (struct native_index_range){
             .revision = buffer->revision, .offset = offset, .count = draw->count,
             .size = size, .min = min, .max = max, .restart_index = restart_index,
             .primitive_restart = restart,
