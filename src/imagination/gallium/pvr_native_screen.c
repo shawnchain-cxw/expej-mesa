@@ -608,7 +608,7 @@ struct native_shader_variant {
    enum pipe_format color_formats[PVR_NATIVE_COLOR_ATTACHMENTS];
    unsigned vertex_dwords, fragment_dwords;
    int texture_alpha;
-   struct pvr_native_texture_usage lod_crossover;
+   struct pvr_native_sampler_modes sampler_modes;
    uint32_t single_level_filter;
    struct pvr_native_shadow_state shadow;
    bool halfz, points, flip_point_coord, stippled, normalized_samples, geometry_query, ordered_xfb, layered, depth_clamp;
@@ -6554,7 +6554,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
                                                             float fixed_point_size, unsigned vd, unsigned fd,
                                                             const struct pvr_native_color_layout *color,
                                                             int texture_alpha, bool normalized_samples,
-                                                            struct pvr_native_texture_usage lod_crossover,
+                                                            struct pvr_native_sampler_modes sampler_modes,
                                                             uint32_t single_level_filter,
                                                             const struct pvr_native_shadow_state *shadow,
                                                             struct pvr_native_filter_draw_key filter)
@@ -6570,8 +6570,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
           variant->ignore_sample_mask_out == color->ignore_sample_mask_out &&
           variant->vertex_dwords == vd && variant->fragment_dwords == fd &&
           variant->texture_alpha == texture_alpha && variant->normalized_samples == normalized_samples &&
-          variant->lod_crossover.vertex == lod_crossover.vertex &&
-          variant->lod_crossover.fragment == lod_crossover.fragment &&
+          !memcmp(&variant->sampler_modes, &sampler_modes, sizeof(sampler_modes)) &&
           variant->single_level_filter == single_level_filter &&
           !memcmp(&variant->shadow, shadow, sizeof(*shadow)) &&
           variant->halfz == halfz && variant->points == points &&
@@ -6609,7 +6608,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
       .flip_point_coord = flip_point_coord, .stippled = stippled, .fixed_point_size = fixed_point_size, .texture_alpha = texture_alpha,
       .normalized_samples = normalized_samples, .geometry_query = geometry_query,
       .ordered_xfb = ordered_xfb, .layered = layered,
-      .lod_crossover = lod_crossover, .single_level_filter = single_level_filter, .shadow = *shadow, .depth_clamp = depth_clamp,
+      .sampler_modes = sampler_modes, .single_level_filter = single_level_filter, .shadow = *shadow, .depth_clamp = depth_clamp,
       .samples = color->samples, .sample_mask = color->sample_mask, .filter = filter,
       .ignore_sample_mask_out = color->ignore_sample_mask_out,
    };
@@ -6631,6 +6630,22 @@ static void native_shadow_key(const struct native_sampler_bindings *bindings,
                   view->swizzle_b << 9 | view->swizzle_a << 12 |
                   (pvr_native_zs_float(view->format) << 15);
    }
+}
+
+/* Read the bindings directly, since internal draws replace them as a whole.
+ * Unused samplers keep their bit, so rebinding them cannot add a variant. */
+static uint32_t native_lod_bias_mask(const struct native_sampler_bindings *bindings,
+                                     const nir_shader *shader)
+{
+   uint32_t mask = UINT32_MAX;
+   if (!shader)
+      return mask;
+   u_foreach_bit(i, shader->info.samplers_used[0] & BITFIELD_MASK(PVR_NATIVE_SAMPLERS)) {
+      const struct pipe_sampler_state *sampler = bindings->samplers[i];
+      if (sampler && sampler->lod_bias == 0.0f)
+         mask &= ~BITFIELD_BIT(i);
+   }
+   return mask;
 }
 
 static uint32_t native_single_level_filter_mask(const struct native_sampler_bindings *bindings)
@@ -6712,8 +6727,10 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
          texture_alpha = 1;
    }
    const uint32_t single_level_filter = native_single_level_filter_mask(&ctx->fragment_samplers);
-   const struct pvr_native_texture_usage lod_crossover = {
-      ctx->vertex_samplers.lod_crossover, ctx->fragment_samplers.lod_crossover,
+   const struct pvr_native_sampler_modes sampler_modes = {
+      .lod_crossover = {ctx->vertex_samplers.lod_crossover, ctx->fragment_samplers.lod_crossover},
+      .lod_bias = {native_lod_bias_mask(&ctx->vertex_samplers, ctx->vs),
+                   native_lod_bias_mask(&ctx->fragment_samplers, ctx->fs)},
    };
    struct pvr_native_shadow_state shadow = {0};
    if (!filter.point_unit && !filter.varying) {
@@ -6748,7 +6765,7 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
 
    bool layered = ctx->framebuffer_layers > 1;
    struct native_shader_variant *variant = native_shader_variant(ctx, halfz, points, flip_point_coord, stipple != NULL,
-      geometry_query, ordered_xfb, layered, depth_clamp, fixed_point_size, vd, fd, color, texture_alpha, normalized_samples, lod_crossover, single_level_filter, &shadow, filter);
+      geometry_query, ordered_xfb, layered, depth_clamp, fixed_point_size, vd, fd, color, texture_alpha, normalized_samples, sampler_modes, single_level_filter, &shadow, filter);
    if (!variant)
       return NULL;
    if (!variant->compiled.vs && filter.varying) {
@@ -6761,7 +6778,7 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
          nir_opt_dce(packed);
          if (pvr_native_compile_graphics(screen->compiler, ctx->vs, NULL, packed, false, false, false,
                                          depth_clamp, ve->formats, vd, words, ctx->blend, color,
-                                         texture_alpha, normalized_samples, lod_crossover, single_level_filter, &shadow,
+                                         texture_alpha, normalized_samples, sampler_modes, single_level_filter, &shadow,
                                          halfz, points, flip_point_coord, fixed_point_size, stipple,
                                          NULL, true, NULL, &variant->compiled.vs, &variant->compiled.gs,
                                          &variant->compiled.fs, &variant->compiled.resources) &&
@@ -6788,7 +6805,7 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
           (!pvr_native_compile_graphics(screen->compiler, ctx->vs, ctx->gs, packed, geometry_query,
                                        ordered_xfb, layered, depth_clamp, ve->formats, vd, fd, ctx->blend,
                                        color, filter.box_mode ? -1 : texture_alpha,
-                                       !filter.box_mode && normalized_samples, lod_crossover,
+                                       !filter.box_mode && normalized_samples, sampler_modes,
                                        single_level_filter, &shadow, halfz, points, flip_point_coord,
                                        fixed_point_size, stipple, NULL, true, NULL, &variant->compiled.vs,
                                        &variant->compiled.gs, &variant->compiled.fs, &variant->compiled.resources) ||
@@ -6799,7 +6816,7 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
    }
    if (!variant->compiled.vs &&
        (!pvr_native_compile_graphics(screen->compiler, ctx->vs, ctx->gs, ctx->fs, geometry_query, ordered_xfb, layered, depth_clamp, ve->formats, vd, fd, ctx->blend, color,
-                                 texture_alpha, normalized_samples, lod_crossover, single_level_filter, &shadow, halfz, points, flip_point_coord,
+                                 texture_alpha, normalized_samples, sampler_modes, single_level_filter, &shadow, halfz, points, flip_point_coord,
                                  fixed_point_size, stipple,
                                  NULL, true, NULL, &variant->compiled.vs, &variant->compiled.gs, &variant->compiled.fs,
                                  &variant->compiled.resources) ||
@@ -6882,7 +6899,7 @@ static struct native_shader_pair *native_select_shader_pair(struct native_screen
       variant->specialization_attempts++;
    }
    if (pvr_native_compile_pair(screen->compiler, ctx->vs, ctx->fs, ve->formats, vd, fd, ctx->blend, color,
-                               texture_alpha, normalized_samples, lod_crossover, single_level_filter, &shadow, halfz, points, flip_point_coord,
+                               texture_alpha, normalized_samples, sampler_modes, single_level_filter, &shadow, halfz, points, flip_point_coord,
                                fixed_point_size, stipple,
                                spec, true, NULL, &pair->vs, &pair->fs, &pair->resources) &&
        native_shader_layout(pair, ve, inline_vd, inline_fd) &&
@@ -6902,7 +6919,7 @@ native_compile_material_pair(struct native_screen *screen, struct native_context
    unsigned vd = variant->vertex_dwords;
    if (pvr_native_compile_pair(screen->compiler, ctx->vs, ctx->fs, ctx->elements->formats,
                                vd, fd, ctx->blend, color, variant->texture_alpha,
-                               variant->normalized_samples, variant->lod_crossover,
+                               variant->normalized_samples, variant->sampler_modes,
                                variant->single_level_filter, &variant->shadow, variant->halfz,
                                false, false, 0, NULL, spec, true, NULL,
                                &pair->vs, &pair->fs, &pair->resources) &&
@@ -7128,7 +7145,7 @@ native_select_mesh_pair(struct native_screen *screen, struct native_context *ctx
    }
    bool ok = pvr_native_compile_pair(screen->compiler, vertex, ctx->fs, ctx->elements->formats,
                                      vd, fd, ctx->blend, color, variant->texture_alpha,
-                                     variant->normalized_samples, variant->lod_crossover,
+                                     variant->normalized_samples, variant->sampler_modes,
                                      variant->single_level_filter, &variant->shadow, variant->halfz,
                                      false, false, 0.0f, NULL, &spec, true, NULL,
                                      &pair->vs, &pair->fs, &pair->resources);

@@ -32,6 +32,8 @@
 #define PCO_IA_SAMPLER 0xfffe
 /* Use the auxiliary linear sampler for a native GL filtered lookup. */
 #define PCO_TEX_USE_LINEAR_SAMPLER (1u << 0)
+/* The bound sampler is known to have no LOD bias. */
+#define PCO_TEX_ZERO_LOD_BIAS (1u << 1)
 
 /* Standard raster sample locations, with x in the low nibble and y in the
  * high nibble of each sample byte. Coordinates are in sixteenths of a pixel.

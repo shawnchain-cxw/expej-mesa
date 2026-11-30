@@ -930,6 +930,7 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
    case nir_texop_txl: {
       params.sample_components = tex->def.num_components;
       if (data->common.native_texture_fetch &&
+          !(tex->backend_flags & PCO_TEX_ZERO_LOD_BIAS) &&
           ((tex->op == nir_texop_txb && b->shader->info.stage == MESA_SHADER_FRAGMENT) ||
            (tex->op == nir_texop_txl && b->shader->info.stage == MESA_SHADER_VERTEX)) &&
           tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->dest_type == nir_type_float32 &&

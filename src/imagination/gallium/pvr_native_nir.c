@@ -1671,6 +1671,29 @@ void pvr_native_lower_explicit_lod_crossover(nir_shader *shader, uint32_t sample
                nir_metadata_control_flow, &samplers);
 }
 
+/* Biased trilinear samples need a longer sequence in the compiler. Its
+ * runtime test for a bias is redundant when the draw state rules one out. */
+static bool mark_zero_lod_bias(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if ((tex->op != nir_texop_txb && tex->op != nir_texop_txl) || tex->backend_flags ||
+       tex->texture_index != tex->sampler_index || tex->sampler_index >= PVR_NATIVE_SAMPLERS ||
+       nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0 ||
+       (BITFIELD_BIT(tex->sampler_index) & *(const uint32_t *)data))
+      return false;
+   tex->backend_flags = PCO_TEX_ZERO_LOD_BIAS;
+   return true;
+}
+
+static void native_mark_zero_lod_bias(nir_shader *shader, uint32_t biased)
+{
+   NIR_PASS(_, shader, nir_shader_instructions_pass, mark_zero_lod_bias,
+            nir_metadata_all, &biased);
+}
+
 static void native_lower_polygon_stipple(nir_shader *fragment,
                                          const struct pipe_poly_stipple *stipple)
 {
@@ -2609,7 +2632,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                              const struct pipe_blend_state *blend,
                              const struct pvr_native_color_layout *color,
                              int texture_alpha, bool normalized_samples,
-                             struct pvr_native_texture_usage lod_crossover,
+                             struct pvr_native_sampler_modes sampler_modes,
                              uint32_t single_level_filter,
                              const struct pvr_native_shadow_state *shadow,
                              bool clip_halfz, bool points, bool flip_point_coord, float fixed_point_size,
@@ -2752,8 +2775,8 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       ralloc_free(scratch);
       return false;
    }
-   pvr_native_lower_explicit_lod_crossover(vert, lod_crossover.vertex & usage.vertex & ~arrays.vertex);
-   pvr_native_lower_explicit_lod_crossover(frag, lod_crossover.fragment & usage.fragment & ~arrays.fragment);
+   pvr_native_lower_explicit_lod_crossover(vert, sampler_modes.lod_crossover.vertex & usage.vertex & ~arrays.vertex);
+   pvr_native_lower_explicit_lod_crossover(frag, sampler_modes.lod_crossover.fragment & usage.fragment & ~arrays.fragment);
    if (shadow && shadow->scalar_rgb)
       NIR_PASS(_, frag, nir_shader_instructions_pass, native_fold_scalar_sample,
                nir_metadata_control_flow, (void *)&shadow->scalar_rgb);
@@ -2859,6 +2882,8 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       native_expand_xfb_triangles(geom);
       geom->info.gs.vertices_out = pvr_native_xfb_triangle_vertices(geom);
    }
+   native_mark_zero_lod_bias(vert, sampler_modes.lod_bias.vertex);
+   native_mark_zero_lod_bias(frag, sampler_modes.lod_bias.fragment);
    pco_preprocess_nir(ctx, vert);
    if (geom)
       pco_preprocess_nir(ctx, geom);
@@ -3214,7 +3239,7 @@ struct native_graphics_compile_job {
    const struct pvr_native_color_layout *color;
    int texture_alpha;
    bool normalized_samples;
-   struct pvr_native_texture_usage lod_crossover;
+   struct pvr_native_sampler_modes sampler_modes;
    uint32_t single_level_filter;
    const struct pvr_native_shadow_state *shadow;
    bool clip_halfz, points, flip_point_coord;
@@ -3234,7 +3259,7 @@ static void native_graphics_compile_job(void *data)
    j->result = native_compile_graphics(j->ctx, j->vertex, j->geometry, j->fragment,
       j->geometry_query, j->ordered_xfb, j->layered, j->depth_clamp, j->attributes,
       j->vertex_constant_dwords, j->fragment_constant_dwords, j->blend, j->color,
-      j->texture_alpha, j->normalized_samples, j->lod_crossover, j->single_level_filter,
+      j->texture_alpha, j->normalized_samples, j->sampler_modes, j->single_level_filter,
       j->shadow, j->clip_halfz, j->points, j->flip_point_coord, j->fixed_point_size,
       j->stipple, j->specialization, j->preload_literals, j->mem_ctx, j->vs, j->gs,
       j->fs, j->resources);
@@ -3248,7 +3273,7 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                              const struct pipe_blend_state *blend,
                              const struct pvr_native_color_layout *color,
                              int texture_alpha, bool normalized_samples,
-                             struct pvr_native_texture_usage lod_crossover,
+                             struct pvr_native_sampler_modes sampler_modes,
                              uint32_t single_level_filter,
                              const struct pvr_native_shadow_state *shadow,
                              bool clip_halfz, bool points, bool flip_point_coord, float fixed_point_size,
@@ -3264,7 +3289,7 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       .depth_clamp = depth_clamp, .attributes = attributes,
       .vertex_constant_dwords = vertex_constant_dwords, .fragment_constant_dwords = fragment_constant_dwords,
       .blend = blend, .color = color, .texture_alpha = texture_alpha,
-      .normalized_samples = normalized_samples, .lod_crossover = lod_crossover,
+      .normalized_samples = normalized_samples, .sampler_modes = sampler_modes,
       .single_level_filter = single_level_filter, .shadow = shadow, .clip_halfz = clip_halfz,
       .points = points, .flip_point_coord = flip_point_coord, .fixed_point_size = fixed_point_size,
       .stipple = stipple, .specialization = specialization, .preload_literals = preload_literals,
@@ -3280,7 +3305,7 @@ bool pvr_native_compile_pair(pco_ctx *ctx, const nir_shader *vertex, const nir_s
                              const struct pipe_blend_state *blend,
                              const struct pvr_native_color_layout *color,
                              int texture_alpha, bool normalized_samples,
-                             struct pvr_native_texture_usage lod_crossover,
+                             struct pvr_native_sampler_modes sampler_modes,
                              uint32_t single_level_filter,
                              const struct pvr_native_shadow_state *shadow,
                              bool clip_halfz, bool points, bool flip_point_coord, float fixed_point_size,
@@ -3292,7 +3317,7 @@ bool pvr_native_compile_pair(pco_ctx *ctx, const nir_shader *vertex, const nir_s
 {
    return pvr_native_compile_graphics(ctx, vertex, NULL, fragment, false, false, false, false, attributes,
       vertex_constant_dwords, fragment_constant_dwords, blend, color,
-      texture_alpha, normalized_samples, lod_crossover, single_level_filter, shadow, clip_halfz, points,
+      texture_alpha, normalized_samples, sampler_modes, single_level_filter, shadow, clip_halfz, points,
       flip_point_coord, fixed_point_size, stipple, specialization, preload_literals,
       mem_ctx, vs, NULL, fs, resources);
 }

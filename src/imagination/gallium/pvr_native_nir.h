@@ -59,6 +59,12 @@ struct pvr_native_texture_usage {
    uint32_t vertex, fragment;
 };
 
+/* Sampler state which selects a shader variant, one bit per sampler.
+ * lod_bias is set unless the sampler is used, bound and has no bias. */
+struct pvr_native_sampler_modes {
+   struct pvr_native_texture_usage lod_crossover, lod_bias;
+};
+
 enum {
    PVR_NATIVE_GS_OUTPUT_BYTES = 2304,
 };
@@ -110,7 +116,7 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                              const struct pipe_blend_state *blend,
                              const struct pvr_native_color_layout *color,
                              int texture_alpha, bool normalized_samples,
-                             struct pvr_native_texture_usage lod_crossover,
+                             struct pvr_native_sampler_modes sampler_modes,
                              uint32_t single_level_filter,
                              const struct pvr_native_shadow_state *shadow,
                              bool clip_halfz, bool points, bool flip_point_coord, float fixed_point_size,
@@ -127,7 +133,7 @@ bool pvr_native_compile_pair(pco_ctx *ctx, const nir_shader *vertex,
                              const struct pipe_blend_state *blend,
                              const struct pvr_native_color_layout *color,
                              int texture_alpha, bool normalized_samples,
-                             struct pvr_native_texture_usage lod_crossover,
+                             struct pvr_native_sampler_modes sampler_modes,
                              uint32_t single_level_filter,
                              const struct pvr_native_shadow_state *shadow,
                              bool clip_halfz, bool points, bool flip_point_coord, float fixed_point_size,
