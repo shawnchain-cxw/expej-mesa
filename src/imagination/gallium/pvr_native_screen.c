@@ -189,6 +189,9 @@ struct native_render_batch {
    /* Valid only for a private mip base initialized by a full color clear. */
    struct pipe_scissor_state mip_draw;
    uint32_t *mip_terminate, *color_terminate;
+   /* Union of all draws in a color-only batch that keeps the old contents.
+    * Empty if any draw could not be bounded. */
+   struct pipe_scissor_state draw_bounds;
    struct native_damage_regions snapshot_regions;
    bool snapshot_initializes, snapshot_copy, defines_opaque_alpha;
    uint32_t scissor[2];
@@ -510,6 +513,9 @@ struct native_resource {
    bool pristine_clear, pending_clear, stream_upload, twiddled, depth_texture, scanout_fbc;
    bool legacy_linear_scanout, compress_on_clear;
    bool gpu_accessed, depth_compressed;
+   /* Set once the GPU may write this buffer, and never cleared. Its mapping
+    * may then be out of date when a draw is recorded. */
+   bool gpu_write_binding;
 #ifdef HAVE_POWERVR
    struct renderonly_scanout *scanout;
    bool creating_scanout;
@@ -4974,6 +4980,7 @@ native_create_stream_output_target(struct pipe_context *base, struct pipe_resour
    }
    pipe_reference_init(&target->base.reference, 1);
    pipe_resource_reference(&target->base.buffer, buffer);
+   p_atomic_set(&((struct native_resource *)buffer)->gpu_write_binding, true);
    target->base.context = base;
    target->base.buffer_offset = offset;
    target->base.buffer_size = size;
@@ -7640,6 +7647,8 @@ static bool native_submit_draws_locked(struct native_screen *screen)
       else if (snapshot->valid && snapshot->owner == first_color && batch->snapshot_damage.maxx)
          tiler_clip = batch->snapshot_initializes ?
             native_damage_union(snapshot->dirty, batch->snapshot_damage) : batch->snapshot_damage;
+      else if (!batch->snapshot_initializes && !(snapshot->valid && snapshot->owner == first_color))
+         tiler_clip = batch->draw_bounds;
       terminate = batch->color_terminate;
    }
    if (tiler_clip.maxx) {
@@ -8196,6 +8205,8 @@ native_set_shader_buffers(struct pipe_context *base, mesa_shader_stage stage, un
    count = MIN2(count, limit - first);
    for (unsigned i = 0; i < count; i++) {
       const struct pipe_shader_buffer *buffer = buffers ? &buffers[i] : NULL;
+      if (buffer && buffer->buffer && native_owns_resource(base->screen, buffer->buffer))
+         p_atomic_set(&((struct native_resource *)buffer->buffer)->gpu_write_binding, true);
       native_bind_buffer(base, &slots[first + i], buffer ? buffer->buffer : NULL,
                          buffer ? buffer->buffer_offset : 0, buffer ? buffer->buffer_size : 0);
    }
@@ -8220,6 +8231,8 @@ native_set_shader_images(struct pipe_context *base, mesa_shader_stage stage, uns
       struct pipe_resource *texture = view ? view->resource : NULL;
       bool valid = texture && native_owns_resource(base->screen, texture) &&
                    native_compute_image_format(view->format);
+      if (valid && texture->target == PIPE_BUFFER)
+         p_atomic_set(&((struct native_resource *)texture)->gpu_write_binding, true);
       if (valid && stage != MESA_SHADER_COMPUTE)
          valid = native_compute_decompress(base, (struct native_resource *)texture);
       pipe_resource_reference(&dest->resource, valid ? texture : NULL);
@@ -11606,6 +11619,18 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->flags = flags;
    }
    batch->writes_zs = (batch->count && batch->writes_zs) || depth_state.write || stencil_test;
+   /* Tiles without primitives keep their contents and are not processed, so
+    * the tiler may skip tiles outside all draws. Combined draws and prepared
+    * filters can add primitives that this draw does not describe. */
+   struct pipe_scissor_state draw_bounds = {0};
+   if ((batch->count ? batch->draw_bounds.maxx != 0 : load_color) && batch->count < 16 &&
+       color_count == 1 && !primary && samples == 1 && !zs_test && !depth_only && !discard &&
+       !scratch && !pre_raster_work && !ctx->framebuffer_layer && !capture && !snapshot_copy &&
+       !restore_snapshot && !capture_snapshot && !replays && !prepare.program && !pair->dynamic_filter &&
+       native_small_draw_bounds(ctx, draw, topology, draw_info, indexed, &viewport, min, max, &draw_bounds) &&
+       batch->count)
+      draw_bounds = native_damage_union(batch->draw_bounds, draw_bounds);
+   batch->draw_bounds = draw_bounds;
    if (!snapshot_coverage && snapshot->valid && snapshot->owner == targets[0]) {
       struct pipe_scissor_state damage;
       if (color_count != 1 || primary != 0 || samples != 1 ||
