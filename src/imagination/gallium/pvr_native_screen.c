@@ -149,6 +149,7 @@ struct native_render_target {
    struct pvr_native_rt rt;
    unsigned width, height, samples, index;
    uint64_t last_used;
+   bool cropped;
 };
 
 struct native_draw_state_key {
@@ -267,6 +268,7 @@ struct native_render {
    struct native_render_target overlap_target;
    /* The cropped size wanted by recent batches, and the datasets made for such sizes. */
    unsigned crop_width, crop_height, crop_uses, crop_targets;
+   bool crop_failed;
 };
 
 struct native_vertex_cache {
@@ -4830,8 +4832,14 @@ static bool native_render_target(struct native_screen *screen, unsigned width, u
    uint64_t limit = next + rt_slot_size;
    if (limit > render->va + render_va_size ||
        (target->rt.handle && !native_finish_draws_locked(screen)) ||
-       pvr_native_rt_destroy(screen->fd, screen->vm, &target->rt) ||
-       pvr_native_rt_create(screen->fd, screen->vm, &next, limit, width, height, samples, 32,
+       pvr_native_rt_destroy(screen->fd, screen->vm, &target->rt))
+      return false;
+   if (target->cropped) {
+      /* Let another cropped size take its place. */
+      target->cropped = false;
+      render->crop_targets--;
+   }
+   if (pvr_native_rt_create(screen->fd, screen->vm, &next, limit, width, height, samples, 32,
                              &render->global, &target->rt))
       return false;
    target->width = width;
@@ -4880,18 +4888,20 @@ native_overlapping_render_target(struct native_screen *screen, unsigned draws,
    return primary;
 }
 
-/* The ISP walks the region headers of the whole dataset, also for tiles that
- * a tiler limit leaves empty. A batch that only draws inside known bounds, and
- * keeps all other tiles, can use a dataset that ends at those bounds. The
- * origin stays the same, so no coordinates change. Sizes are rounded up, and
- * one that keeps coming back gets a free slot. A busy slot is never replaced
- * here. The normal lookup may evict such a dataset later, once the GPU is idle.
+/* The hardware clears and walks the region headers of the whole dataset, also
+ * for tiles that a tiler limit leaves empty. A batch that only draws inside
+ * known bounds, and keeps all other tiles, can use any smaller dataset that
+ * covers those bounds. The origin stays the same, so no coordinates change.
+ * Reuse the smallest one that fits. If it is much larger than the rounded
+ * bounds, make a closer one once the same size was wanted several times in a
+ * row. Only free slots are used here, because replacing a dataset has to wait
+ * for the GPU. The normal lookup can replace it later.
  */
 static struct native_render_target *
 native_cropped_render_target(struct native_screen *screen, struct native_render_target *primary,
                              const struct pipe_scissor_state *bounds)
 {
-   const unsigned small_screen_limit = 4096, size_step = 128, min_uses = 8, max_targets = 4;
+   const unsigned small_screen_limit = 4096, size_step = 128, min_uses = 8, max_targets = 8;
    struct native_render *render = &screen->render;
 
    /* The coordinate format depends on the size of the dataset (BRN70165). */
@@ -4901,47 +4911,57 @@ native_cropped_render_target(struct native_screen *screen, struct native_render_
 
    const unsigned width = MIN2(ALIGN_POT(bounds->maxx, size_step), primary->width);
    const unsigned height = MIN2(ALIGN_POT(bounds->maxy, size_step), primary->height);
-   if (width * height > primary->width * primary->height / 4 * 3)
+   const unsigned area_limit = primary->width * primary->height / 4 * 3;
+   if (width * height > area_limit)
       return primary;
 
-   unsigned free_slot = ARRAY_SIZE(render->targets);
+   struct native_render_target *best = NULL;
+   unsigned best_area = area_limit, free_slot = ARRAY_SIZE(render->targets);
    for (unsigned i = 0; i < ARRAY_SIZE(render->targets); i++) {
       struct native_render_target *target = &render->targets[i];
+      const unsigned area = target->width * target->height;
       if (!target->rt.handle) {
          free_slot = MIN2(free_slot, i);
-      } else if (target->width == width && target->height == height && target->samples == 1) {
-         target->last_used = ++render->rt_sequence;
-         return target;
+      } else if (target->samples == 1 && target->width >= width && target->height >= height &&
+                 target->width <= primary->width && target->height <= primary->height &&
+                 area <= best_area) {
+         best = target;
+         best_area = area;
       }
    }
 
-   if (render->crop_width != width || render->crop_height != height) {
-      render->crop_width = width;
-      render->crop_height = height;
-      render->crop_uses = 0;
+   if (!best || best_area / 5 * 4 > width * height) {
+      if (render->crop_width != width || render->crop_height != height) {
+         render->crop_width = width;
+         render->crop_height = height;
+         render->crop_uses = 0;
+      }
+      if (!render->crop_failed && render->crop_targets < max_targets &&
+          free_slot < ARRAY_SIZE(render->targets) && ++render->crop_uses >= min_uses) {
+         struct native_render_target *target = &render->targets[free_slot];
+         uint64_t next = render->rt_start + free_slot * rt_slot_size;
+         const uint64_t limit = next + rt_slot_size;
+         render->crop_uses = 0;
+         if (limit > render->va + render_va_size ||
+             pvr_native_rt_create(screen->fd, screen->vm, &next, limit, width, height, 1, 32,
+                                  &render->global, &target->rt)) {
+            /* Do not try again for each batch. */
+            render->crop_failed = true;
+         } else {
+            render->crop_targets++;
+            target->width = width;
+            target->height = height;
+            target->samples = 1;
+            target->index = 0;
+            target->cropped = true;
+            best = target;
+         }
+      }
    }
-   if (render->crop_targets >= max_targets || free_slot == ARRAY_SIZE(render->targets) ||
-       ++render->crop_uses < min_uses)
+   if (!best)
       return primary;
-
-   struct native_render_target *target = &render->targets[free_slot];
-   uint64_t next = render->rt_start + free_slot * rt_slot_size;
-   const uint64_t limit = next + rt_slot_size;
-   render->crop_uses = 0;
-   if (limit > render->va + render_va_size ||
-       pvr_native_rt_create(screen->fd, screen->vm, &next, limit, width, height, 1, 32,
-                            &render->global, &target->rt)) {
-      /* Do not try again for each batch. */
-      render->crop_targets = max_targets;
-      return primary;
-   }
-   render->crop_targets++;
-   target->width = width;
-   target->height = height;
-   target->samples = 1;
-   target->index = 0;
-   target->last_used = ++render->rt_sequence;
-   return target;
+   best->last_used = ++render->rt_sequence;
+   return best;
 }
 
 static void native_free_shader_pair(struct native_shader_pair *pair)
