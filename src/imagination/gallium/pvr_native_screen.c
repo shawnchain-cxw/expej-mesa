@@ -5572,8 +5572,14 @@ static bool native_observe_uniforms(struct pvr_native_constant_stage *stage, con
 static bool native_uniforms_match(const struct pvr_native_constant_stage *stage,
                                   const uint32_t *words, unsigned count)
 {
-   for (unsigned i = 0; i < count; i++) {
-      if (stage->known[i] && stage->words[i] != words[i])
+   /* Compare blocks without branches so that the compiler can use SIMD, and
+    * stop after the first block with a difference. */
+   for (unsigned base = 0; base < count; base += 16) {
+      const unsigned end = MIN2(base + 16, count);
+      uint32_t difference = 0;
+      for (unsigned i = base; i < end; i++)
+         difference |= (stage->words[i] ^ words[i]) & -(uint32_t)stage->known[i];
+      if (difference)
          return false;
    }
    return true;
@@ -8912,7 +8918,7 @@ static void native_destroy_query(struct pipe_context *base, struct pipe_query *q
 static bool native_samples_attachment(const struct native_sampler_bindings *bindings,
                                       const struct native_render_batch *batch)
 {
-   for (unsigned i = 0; i < ARRAY_SIZE(bindings->textures); i++) {
+   native_foreach_texture(i, bindings) {
       const struct pipe_sampler_view *view = bindings->textures[i];
       if (!view)
          continue;
