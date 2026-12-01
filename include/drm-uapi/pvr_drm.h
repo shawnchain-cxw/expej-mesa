@@ -113,6 +113,15 @@ struct drm_pvr_obj_array {
 #define DRM_IOCTL_PVR_DESTROY_HWRT_DATASET PVR_IOCTL(0x0c, DRM_IOW, destroy_hwrt_dataset)
 #define DRM_IOCTL_PVR_SUBMIT_JOBS PVR_IOCTL(0x0d, DRM_IOW, submit_jobs)
 
+/* Publish a binary completion fence without allocating an intermediate sync file. */
+struct drm_pvr_ioctl_publish_syncobj_args {
+	__s32 dma_buf_fd;
+	__u32 syncobj;
+	__u32 flags; /* DMA_BUF_SYNC_READ or DMA_BUF_SYNC_WRITE */
+	__u32 padding;
+};
+#define DRM_IOCTL_PVR_PUBLISH_SYNCOBJ PVR_IOCTL(0x3e, DRM_IOW, publish_syncobj)
+
 /**
  * DOC: PowerVR IOCTL DEV_QUERY interface
  */
@@ -482,6 +491,7 @@ enum drm_pvr_dev_query {
 	DRM_PVR_DEV_QUERY_STATIC_DATA_AREAS_GET,
 	DRM_PVR_DEV_QUERY_TIMESTAMP,
 	DRM_PVR_DEV_QUERY_TIMESTAMP_BUFFER,
+	DRM_PVR_DEV_QUERY_EXPEJ_PUBLISH_SYNCOBJ = 0x45585001,
 };
 
 /**

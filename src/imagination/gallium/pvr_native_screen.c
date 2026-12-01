@@ -464,6 +464,7 @@ struct native_screen {
 #ifdef HAVE_POWERVR
    struct renderonly *ro;
    struct list_head shared_bos;
+   bool can_publish_syncobj;
 #endif
    _Alignas(16) uint32_t mip_scratch[8192];
 };
@@ -774,6 +775,25 @@ static int native_export_sync_file(struct native_screen *screen, uint32_t handle
    };
    return pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sync_file) ? -1 : sync_file.fd;
 }
+
+#ifdef HAVE_POWERVR
+/* Add a completion fence to a DMA-BUF reservation without creating a sync
+ * file. The caller publishes through a sync file when this returns false.
+ */
+static bool native_publish_syncobj(struct native_screen *screen, int dma_fd,
+                                   uint32_t completion, unsigned access)
+{
+   if (!screen->can_publish_syncobj || dma_fd < 0 || !completion)
+      return false;
+
+   struct drm_pvr_ioctl_publish_syncobj_args args = {
+      .dma_buf_fd = dma_fd,
+      .syncobj = completion,
+      .flags = access,
+   };
+   return !pvr_native_ioctl(screen->fd, DRM_IOCTL_PVR_PUBLISH_SYNCOBJ, &args);
+}
+#endif
 
 static bool native_upload_ready(int fence_fd)
 {
@@ -2844,6 +2864,8 @@ static bool native_publish_copy_read(struct native_screen *screen, const struct 
       return true;
    if (src->shared->dma_fd < 0)
       return false;
+   if (native_publish_syncobj(screen, src->shared->dma_fd, completion, DMA_BUF_SYNC_READ))
+      return true;
 
    struct drm_syncobj_handle sync_file = {
       .handle = completion,
@@ -4513,6 +4535,10 @@ native_flush_resource_for_present(struct pipe_context *base, struct pipe_resourc
    if (publish && !screen->copy_is_tail && !screen->timestamp_tail &&
        screen->published_color_revision &&
        screen->published_color_revision == target->revision)
+      publish = false;
+   if (ready && publish && !out_fd &&
+       native_publish_syncobj(screen, target->shared->dma_fd, native_render_tail_sync(screen),
+                              DMA_BUF_SYNC_WRITE))
       publish = false;
 #else
    bool publish = false;
@@ -7460,6 +7486,17 @@ static bool native_publish_shared_access(struct native_screen *screen, struct na
 {
    if (!batch->shared_read_count && !writer)
       return true;
+
+   bool direct = true;
+   for (unsigned i = 0; direct && i < batch->shared_read_count; i++)
+      direct = native_publish_syncobj(screen, batch->shared_reads[i]->dma_fd, completion,
+                                      DMA_BUF_SYNC_READ);
+   if (direct && (!writer || native_publish_syncobj(screen, writer->dma_fd, completion,
+                                                    DMA_BUF_SYNC_WRITE)))
+      return true;
+
+   /* Publish everything again with one sync file if any buffer could not
+    * take the fence directly. Adding the same fence twice has no effect. */
    int fd = native_export_sync_file(screen, completion);
    if (fd < 0)
       return false;
@@ -14503,6 +14540,11 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    util_vma_heap_init(&screen->general, general->base + page_size, general->size - page_size);
 #ifdef HAVE_POWERVR
    list_inithead(&screen->shared_bos);
+   struct drm_pvr_ioctl_dev_query_args publish_query = {
+      .type = DRM_PVR_DEV_QUERY_EXPEJ_PUBLISH_SYNCOBJ,
+   };
+   screen->can_publish_syncobj =
+      !pvr_native_ioctl(screen->fd, DRM_IOCTL_PVR_DEV_QUERY, &publish_query);
 #endif
    memcpy(screen->heaps, heaps, sizeof(heaps));
    const struct drm_pvr_heap *visibility = &heaps[DRM_PVR_HEAP_VIS_TEST];
