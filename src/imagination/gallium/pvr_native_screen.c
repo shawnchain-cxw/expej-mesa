@@ -5572,14 +5572,23 @@ static bool native_observe_uniforms(struct pvr_native_constant_stage *stage, con
 static bool native_uniforms_match(const struct pvr_native_constant_stage *stage,
                                   const uint32_t *words, unsigned count)
 {
-   /* Compare blocks without branches so that the compiler can use SIMD, and
-    * stop after the first block with a difference. */
-   for (unsigned base = 0; base < count; base += 16) {
-      const unsigned end = MIN2(base + 16, count);
-      uint32_t difference = 0;
-      for (unsigned i = base; i < end; i++)
-         difference |= (stage->words[i] ^ words[i]) & -(uint32_t)stage->known[i];
-      if (difference)
+   unsigned i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+   /* A block of 16 words matches if every known word is equal. */
+   const uint8_t *known = (const uint8_t *)stage->known;
+   for (; i + 16 <= count; i += 16) {
+      uint32x4_t equal[4];
+      for (unsigned j = 0; j < ARRAY_SIZE(equal); j++)
+         equal[j] = vceqq_u32(vld1q_u32(&stage->words[i + 4 * j]), vld1q_u32(&words[i + 4 * j]));
+      const uint16x8_t low = vcombine_u16(vmovn_u32(equal[0]), vmovn_u32(equal[1]));
+      const uint16x8_t high = vcombine_u16(vmovn_u32(equal[2]), vmovn_u32(equal[3]));
+      const uint8x16_t same = vcombine_u8(vmovn_u16(low), vmovn_u16(high));
+      if (vmaxvq_u8(vbicq_u8(vld1q_u8(&known[i]), same)))
+         return false;
+   }
+#endif
+   for (; i < count; i++) {
+      if (stage->known[i] && stage->words[i] != words[i])
          return false;
    }
    return true;
