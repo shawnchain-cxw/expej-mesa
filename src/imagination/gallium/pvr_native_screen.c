@@ -265,6 +265,8 @@ struct native_render {
    unsigned next_slot, slot_count, command_cursor;
    uint8_t command_owner[shared_command_draws];
    struct native_render_target overlap_target;
+   /* The cropped size wanted by recent batches, and the datasets made for such sizes. */
+   unsigned crop_width, crop_height, crop_uses, crop_targets;
 };
 
 struct native_vertex_cache {
@@ -4878,6 +4880,70 @@ native_overlapping_render_target(struct native_screen *screen, unsigned draws,
    return primary;
 }
 
+/* The ISP walks the region headers of the whole dataset, also for tiles that
+ * a tiler limit leaves empty. A batch that only draws inside known bounds, and
+ * keeps all other tiles, can use a dataset that ends at those bounds. The
+ * origin stays the same, so no coordinates change. Sizes are rounded up, and
+ * one that keeps coming back gets a free slot. A busy slot is never replaced
+ * here. The normal lookup may evict such a dataset later, once the GPU is idle.
+ */
+static struct native_render_target *
+native_cropped_render_target(struct native_screen *screen, struct native_render_target *primary,
+                             const struct pipe_scissor_state *bounds)
+{
+   const unsigned small_screen_limit = 4096, size_step = 128, min_uses = 8, max_targets = 4;
+   struct native_render *render = &screen->render;
+
+   /* The coordinate format depends on the size of the dataset (BRN70165). */
+   if (!bounds->maxx || primary != render->target || primary->samples != 1 ||
+       primary->width > small_screen_limit || primary->height > small_screen_limit)
+      return primary;
+
+   const unsigned width = MIN2(ALIGN_POT(bounds->maxx, size_step), primary->width);
+   const unsigned height = MIN2(ALIGN_POT(bounds->maxy, size_step), primary->height);
+   if (width * height > primary->width * primary->height / 4 * 3)
+      return primary;
+
+   unsigned free_slot = ARRAY_SIZE(render->targets);
+   for (unsigned i = 0; i < ARRAY_SIZE(render->targets); i++) {
+      struct native_render_target *target = &render->targets[i];
+      if (!target->rt.handle) {
+         free_slot = MIN2(free_slot, i);
+      } else if (target->width == width && target->height == height && target->samples == 1) {
+         target->last_used = ++render->rt_sequence;
+         return target;
+      }
+   }
+
+   if (render->crop_width != width || render->crop_height != height) {
+      render->crop_width = width;
+      render->crop_height = height;
+      render->crop_uses = 0;
+   }
+   if (render->crop_targets >= max_targets || free_slot == ARRAY_SIZE(render->targets) ||
+       ++render->crop_uses < min_uses)
+      return primary;
+
+   struct native_render_target *target = &render->targets[free_slot];
+   uint64_t next = render->rt_start + free_slot * rt_slot_size;
+   const uint64_t limit = next + rt_slot_size;
+   render->crop_uses = 0;
+   if (limit > render->va + render_va_size ||
+       pvr_native_rt_create(screen->fd, screen->vm, &next, limit, width, height, 1, 32,
+                            &render->global, &target->rt)) {
+      /* Do not try again for each batch. */
+      render->crop_targets = max_targets;
+      return primary;
+   }
+   render->crop_targets++;
+   target->width = width;
+   target->height = height;
+   target->samples = 1;
+   target->index = 0;
+   target->last_used = ++render->rt_sequence;
+   return target;
+}
+
 static void native_free_shader_pair(struct native_shader_pair *pair)
 {
    ralloc_free(pair->vs);
@@ -7617,7 +7683,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
       (depth_only || (first_color->base.width0 == batch->depth->base.width0 &&
                       first_color->base.height0 == batch->depth->base.height0)) &&
       (batch->streams.fragment[8] & BITFIELD_BIT(2)) && !batch->external_shader_writes;
-   struct pipe_scissor_state tiler_clip = {0};
+   struct pipe_scissor_state tiler_clip = {0}, crop_bounds = {0};
    bool prior_depth_clear = track_depth && zs->stored_revision &&
                             zs->stored_revision == batch->depth->revision &&
                             zs->stored_clear == zs->clear_value;
@@ -7648,7 +7714,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
          tiler_clip = batch->snapshot_initializes ?
             native_damage_union(snapshot->dirty, batch->snapshot_damage) : batch->snapshot_damage;
       else if (!batch->snapshot_initializes && !(snapshot->valid && snapshot->owner == first_color))
-         tiler_clip = batch->draw_bounds;
+         tiler_clip = crop_bounds = batch->draw_bounds;
       terminate = batch->color_terminate;
    }
    if (tiler_clip.maxx) {
@@ -7749,10 +7815,14 @@ static bool native_submit_draws_locked(struct native_screen *screen)
       }
    }
    struct native_render_target *target = native_overlapping_render_target(screen, draw_count + batch->inherited_draws, dependency);
+   if (!batch->inherited_draws)
+      target = native_cropped_render_target(screen, target, &crop_bounds);
+   /* The overlap dataset shares its slot index with the primary one. */
+   struct native_render_target *indexed = target == &render->overlap_target ? render->target : target;
    ready = ready && native_priority_render_init(screen, priority);
    int ret = ready ? pvr_native_render_submit_after(screen->fd, render->contexts[priority].handle,
       (struct drm_pvr_hwrt_data_ref){.set_handle = target->rt.handle,
-                                   .data_index = render->target->index & 1},
+                                   .data_index = indexed->index & 1},
       jobs, batch->flags, slot->geometry_sync, slot->fragment_sync,
       dependency, fragment_wait, waits, wait_count, batch->external_fragment_only) : -EIO;
    for (unsigned i = 0; i < wait_count; i++)
@@ -7784,7 +7854,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    slot->large_usc_used = 0;
    /* CPU command storage is reusable after its own fragment fence. */
    render->next_slot = (render->next_slot + 1) % render->slot_count;
-   render->target->index = (render->target->index + 1) & 3;
+   indexed->index = (indexed->index + 1) & 3;
    for (unsigned i = 0; i < ARRAY_SIZE(batch->colors); i++) {
       struct native_resource *color = batch->colors[i];
       if (color) {
