@@ -638,7 +638,13 @@ struct native_sampler_bindings {
    struct pipe_sampler_view *textures[PVR_NATIVE_SAMPLERS];
    uint32_t lod_crossover;
    uint32_t unbounded_samples;
+   /* Slots known to have no texture. A clear bit only means that the slot
+    * has to be checked, so zero-initialized bindings are always valid. */
+   uint32_t empty_textures;
 };
+
+#define native_foreach_texture(i, bindings) \
+   u_foreach_bit(i, ~(bindings)->empty_textures & BITFIELD_MASK(PVR_NATIVE_SAMPLERS))
 
 struct native_query {
    struct pvr_native_bo counters;
@@ -5731,6 +5737,10 @@ static void native_set_sampler_views(struct pipe_context *base, mesa_shader_stag
    for (unsigned i = start; i < end; i++) {
       struct pipe_sampler_view *view = i < start + count && views ? views[i - start] : NULL;
       pipe_sampler_view_reference(&bindings->textures[i], view);
+      if (view)
+         bindings->empty_textures &= ~BITFIELD_BIT(i);
+      else
+         bindings->empty_textures |= BITFIELD_BIT(i);
       bindings->unbounded_samples &= ~BITFIELD_BIT(i);
       if (view && !util_format_is_unorm(view->format))
          bindings->unbounded_samples |= BITFIELD_BIT(i);
@@ -6648,7 +6658,7 @@ promote:
 static void native_shadow_key(const struct native_sampler_bindings *bindings,
                               uint16_t key[PVR_NATIVE_SAMPLERS])
 {
-   for (unsigned i = 0; i < PVR_NATIVE_SAMPLERS; i++) {
+   native_foreach_texture(i, bindings) {
       const struct pipe_sampler_state *sampler = bindings->samplers[i];
       const struct pipe_sampler_view *view = bindings->textures[i];
       if (sampler && sampler->compare_mode && view)
@@ -6677,7 +6687,7 @@ static uint32_t native_lod_bias_mask(const struct native_sampler_bindings *bindi
 static uint32_t native_single_level_filter_mask(const struct native_sampler_bindings *bindings)
 {
    uint32_t mask = 0;
-   for (unsigned i = 0; i < PVR_NATIVE_SAMPLERS; i++) {
+   native_foreach_texture(i, bindings) {
       const struct pipe_sampler_view *view = bindings->textures[i];
       const struct pipe_sampler_state *sampler = bindings->samplers[i];
       if (!view || !sampler || view->target != PIPE_TEXTURE_2D || view->is_tex2d_from_buf ||
@@ -14303,6 +14313,12 @@ static struct pipe_context *native_context_create(struct pipe_screen *base, void
    if (!ctx)
       return NULL;
    memset(&ctx->polygon_stipple, 0xff, sizeof(ctx->polygon_stipple));
+   struct native_sampler_bindings *const stages[] = {
+      &ctx->vertex_samplers, &ctx->tcs_samplers, &ctx->tes_samplers,
+      &ctx->geometry_samplers, &ctx->fragment_samplers, &ctx->compute_samplers,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); i++)
+      stages[i]->empty_textures = BITFIELD_MASK(PVR_NATIVE_SAMPLERS);
    ctx->base.screen = base;
    ctx->base.priv = priv;
    if ((flags & PIPE_CONTEXT_HIGH_PRIORITY) && (base->caps.context_priority_mask & PIPE_CONTEXT_PRIORITY_HIGH))
