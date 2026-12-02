@@ -6812,6 +6812,71 @@ static bool pair_shared_copy(pco_block *block, unsigned temps, bool across_dual_
    return false;
 }
 
+/* Two adjacent groups that each only copy one 32-bit value through P0 can
+ * share a group, the second copy taking the P1 bypass. The second copy must
+ * not read the first one's result, the two destinations must differ, and
+ * the second source must be readable through S3.
+ */
+static bool pco_single_copy_group(pco_igrp *group, unsigned temps)
+{
+   const pco_instr *op = group->instrs[PCO_OP_PHASE_0];
+   return group->hdr.alutype == PCO_ALUTYPE_MAIN &&
+          group->hdr.oporg == PCO_OPORG_P0 && group->hdr.w0p && !group->hdr.w1p &&
+          !group->hdr.end && !group->hdr.olchk && !group->hdr.atom &&
+          group->hdr.rpt == 1 && group->hdr.cc == PCO_CC_E1_ZX &&
+          mask_prefix_group(group, temps) &&
+          op && op->op == PCO_OP_MBYP &&
+          group_io_is(op->src[0], PCO_IO_S0) && group_io_is(op->dest[0], PCO_IO_FT0) &&
+          !pco_ref_has_mods_set(op->src[0]) &&
+          group_io_is(group->iss.is[4], PCO_IO_FT0) && pco_ref_is_null(group->iss.is[5]) &&
+          pco_ref_is_null(group->srcs.s[1]) && pco_ref_is_null(group->srcs.s[2]) &&
+          pco_ref_is_null(group->srcs.s[3]) &&
+          pco_ref_is_scalar(group->srcs.s[0]) && pco_ref_get_bits(group->srcs.s[0]) == 32 &&
+          output_sat_temp(group->dests.w[0], 1);
+}
+
+static bool pair_adjacent_copies(pco_block *block, unsigned temps)
+{
+   if (!temps || temps > 64)
+      return false;
+
+   bool progress = false;
+   for (pco_igrp *first = pco_first_igrp(block), *second; first; first = pco_next_igrp(first)) {
+      second = pco_next_igrp(first);
+      if (!second || second->parent_block != block ||
+          !pco_single_copy_group(first, temps) || !pco_single_copy_group(second, temps))
+         continue;
+      pco_ref src = second->srcs.s[0], dest = second->dests.w[0];
+      if (overlaps_temp(first->dests.w[0], dest) ||
+          overlaps_temp(first->dests.w[0], src) ||
+          !ref_src_map_valid(src, PCO_IO_S3, NULL))
+         continue;
+
+      pco_instr *bypass = pco_mbyp_(first->parent_func, pco_ref_io(PCO_IO_FT1),
+                                    pco_ref_io(PCO_IO_S3));
+      bypass->phase = PCO_OP_PHASE_1;
+      bypass->parent_igrp = first;
+      ralloc_steal(first, bypass);
+      first->instrs[PCO_OP_PHASE_1] = bypass;
+      first->variant.instr[PCO_OP_PHASE_1].main = pco_mbyp_variant(bypass);
+      first->srcs.s[3] = src;
+      first->dests.w[1] = dest;
+      first->hdr.oporg = PCO_OPORG_P0_P1;
+      first->hdr.w1p = true;
+      first->iss.is[5] = pco_ref_io(PCO_IO_FT1);
+      first->variant.iss = pco_igrp_iss_variant(first);
+      list_del(&second->link);
+      ralloc_free(second);
+      progress = true;
+   }
+   if (progress) {
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (group, block)
+         group->index = index++;
+   }
+   return progress;
+}
+
 /* Put the existing alpha +1 copy in the spare phase of the preceding
  * saturated color arithmetic, keeping both TEMP writebacks.
  */
@@ -9935,6 +10000,7 @@ bool pco_group_instrs(pco_shader *shader)
             bool changed = shader->uniform_preamble &&
                            pair_lighting_accumulators(block, func->temps);
             changed |= pair_shared_copy(block, func->temps, false);
+            changed |= pair_adjacent_copies(block, func->temps);
             if (shader->data.fs.native_iterated_sampling) {
                changed |= pair_shared_copy(block, func->temps, true);
                changed |= pair_fmas_with_shared_inputs(block, func->temps);
