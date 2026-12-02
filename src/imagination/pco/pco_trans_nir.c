@@ -457,9 +457,12 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
                             pco_ref_hwreg(PCO_SR_Y_P, PCO_REG_CLASS_SPEC) };
 
          /* Pixel-rate shaders use pixel-center coordinates even when the
-          * hardware launches an invocation for each covered sample.
+          * hardware launches an invocation for each covered sample. With a
+          * single rasterization sample, the pixel center is the only sample
+          * position.
           */
-         if (fs_data->frag_coord_pixel_center && !fs_data->uses.sample_shading)
+         if ((fs_data->frag_coord_pixel_center && !fs_data->uses.sample_shading) ||
+             fs_data->rasterization_samples == 1)
             return pco_mov(&tctx->b, dest, xy_p[component]);
 
          return pco_csel(&tctx->b,
