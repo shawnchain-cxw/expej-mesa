@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Shawn Chain */
 /* SPDX-License-Identifier: MIT */
 #ifndef PVR_NATIVE_CONSTANT_FILTER_H
 #define PVR_NATIVE_CONSTANT_FILTER_H

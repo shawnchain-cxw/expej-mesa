@@ -1,7 +1,13 @@
-/* Copyright (c) 2026 Shawn Chain */
 /*
  * Copyright © 2026 Imagination Technologies Ltd.
  * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * Copyright (c) 2026 Shawn Chain (Expej modifications)
+ *
+ * Gallium transform feedback built on the backport of Mesa merge request
+ * !44385.
  */
 #include "pvr_native_xfb.h"
 
