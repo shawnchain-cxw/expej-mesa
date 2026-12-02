@@ -6914,6 +6914,146 @@ static bool pair_adjacent_copies(pco_block *block, unsigned temps)
    return progress;
 }
 
+/* Whether a group source may read temp, including the registers that a
+ * repeated group steps through. */
+static bool group_src_may_read(const pco_igrp *group, pco_ref src, pco_ref temp)
+{
+   if (!pco_ref_is_temp(src))
+      return false;
+   if (group->hdr.rpt > 1)
+      src = pco_ref_chans(src, MAX2(pco_ref_get_chans(src), group->hdr.rpt));
+   return pco_refs_are_overlapping_regs(src, temp);
+}
+
+/* A phase 0 result immediately copied twice, by both phases of the next
+ * group, is written to both copies by the producing group through its two
+ * writebacks. Later reads of the original register, up to its last use,
+ * read the first copy instead. The original value must then be dead.
+ */
+static bool dual_write_copied_result(pco_block *block, unsigned temps)
+{
+   pco_func *func = block->parent_func;
+   if (!temps || temps > 64 || !list_is_singular(&func->body))
+      return false;
+
+   bool progress = false;
+   for (pco_igrp *producer = pco_first_igrp(block); producer;
+        producer = pco_next_igrp(producer)) {
+      pco_igrp *copy = pco_next_igrp(producer);
+      const pco_instr *op = producer->instrs[PCO_OP_PHASE_0];
+      if (!copy || copy->parent_block != block ||
+          producer->hdr.oporg != PCO_OPORG_P0 || !producer->hdr.w0p || producer->hdr.w1p ||
+          !mask_prefix_group(producer, temps) || !op ||
+          !group_io_is(op->dest[0], PCO_IO_FT0) ||
+          !group_io_is(producer->iss.is[4], PCO_IO_FT0) ||
+          !pco_ref_is_null(producer->iss.is[5]))
+         continue;
+
+      const pco_instr *first = copy->instrs[PCO_OP_PHASE_0];
+      const pco_instr *second = copy->instrs[PCO_OP_PHASE_1];
+      pco_ref value = producer->dests.w[0];
+      pco_ref d1 = copy->dests.w[0], d2 = copy->dests.w[1];
+      if (copy->hdr.oporg != PCO_OPORG_P0_P1 || !copy->hdr.w0p || !copy->hdr.w1p ||
+          !mask_prefix_group(copy, temps) ||
+          !first || first->op != PCO_OP_MBYP || !second || second->op != PCO_OP_MBYP ||
+          !group_io_is(first->src[0], PCO_IO_S0) || !group_io_is(first->dest[0], PCO_IO_FT0) ||
+          !group_io_is(second->src[0], PCO_IO_S3) || !group_io_is(second->dest[0], PCO_IO_FT1) ||
+          pco_ref_has_mods_set(first->src[0]) || pco_ref_has_mods_set(second->src[0]) ||
+          !group_io_is(copy->iss.is[4], PCO_IO_FT0) || !group_io_is(copy->iss.is[5], PCO_IO_FT1) ||
+          !pco_refs_are_equal(copy->srcs.s[0], value, true) ||
+          !pco_refs_are_equal(copy->srcs.s[3], value, true) ||
+          !output_sat_temp(value, 1) || !output_sat_temp(d1, 1) || !output_sat_temp(d2, 1) ||
+          overlaps_temp(d1, d2) || overlaps_temp(d1, value) || overlaps_temp(d2, value))
+         continue;
+      bool clean = true;
+      for (unsigned s = 0; s < ARRAY_SIZE(copy->srcs.s); ++s)
+         clean &= s == 0 || s == 3 || pco_ref_is_null(copy->srcs.s[s]);
+      for (unsigned s = 0; s < ARRAY_SIZE(producer->srcs.s); ++s)
+         clean &= !overlaps_temp(producer->srcs.s[s], d1) &&
+                  !overlaps_temp(producer->srcs.s[s], d2);
+      if (!clean)
+         continue;
+
+      /* Every later read of the value until it is overwritten must be a
+       * scalar source that can read the first copy in the same slot, and
+       * the first copy must keep its value until then. */
+      pco_igrp *last_read = NULL;
+      bool dead = false, legal = true;
+      for (pco_igrp *g = pco_next_igrp(copy); g && legal; g = pco_next_igrp(g)) {
+         if (g->parent_block != block || !mask_slice_group(g, temps)) {
+            legal = false;
+            break;
+         }
+         for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s) {
+            if (!group_src_may_read(g, g->srcs.s[s], value))
+               continue;
+            legal &= g->hdr.rpt == 1 && pco_refs_are_equal(g->srcs.s[s], value, true) &&
+                     ref_src_map_valid(d1, PCO_IO_S0 + s, NULL) &&
+                     pco_map_reg_index_bits(d1) <=
+                        (s == 1 || s >= 4 ? 8 : 11);
+            last_read = g;
+         }
+         bool writes_value = false, writes_copy = false;
+         for (unsigned d = 0; d < ARRAY_SIZE(g->dests.w); ++d) {
+            writes_value |= overlaps_temp(g->dests.w[d], value);
+            writes_copy |= overlaps_temp(g->dests.w[d], d1);
+         }
+         if (writes_value) {
+            /* A full scalar write ends the old value's lifetime. */
+            dead = g->hdr.rpt == 1;
+            break;
+         }
+         if (writes_copy) {
+            /* Sources are read before writeback, so this group's reads were
+             * checked above. No later group may read the value. */
+            for (pco_igrp *h = pco_next_igrp(g); h && legal; h = pco_next_igrp(h)) {
+               bool rewrites = false;
+               if (h->parent_block != block || !mask_slice_group(h, temps))
+                  legal = false;
+               for (unsigned s = 0; s < ARRAY_SIZE(h->srcs.s); ++s)
+                  legal &= !group_src_may_read(h, h->srcs.s[s], value);
+               for (unsigned d = 0; d < ARRAY_SIZE(h->dests.w); ++d)
+                  rewrites |= overlaps_temp(h->dests.w[d], value);
+               if (rewrites)
+                  break;
+            }
+            dead = legal;
+            break;
+         }
+         if (!pco_next_igrp(g))
+            dead = true;
+      }
+      if (!legal || !dead)
+         continue;
+
+      for (pco_igrp *g = pco_next_igrp(copy); last_read && g; g = pco_next_igrp(g)) {
+         for (unsigned s = 0; s < ARRAY_SIZE(g->srcs.s); ++s)
+            if (pco_refs_are_equal(g->srcs.s[s], value, true))
+               g->srcs.s[s] = d1;
+         g->variant.lower_src = pco_igrp_src_variant(g, false);
+         g->variant.upper_src = pco_igrp_src_variant(g, true);
+         if (g == last_read)
+            break;
+      }
+      producer->dests.w[0] = d1;
+      producer->dests.w[1] = d2;
+      producer->hdr.w1p = true;
+      producer->iss.is[5] = pco_ref_io(PCO_IO_FT0);
+      producer->variant.hdr = pco_igrp_hdr_variant(producer);
+      producer->variant.iss = pco_igrp_iss_variant(producer);
+      producer->variant.dest = pco_igrp_dest_variant(producer);
+      list_del(&copy->link);
+      ralloc_free(copy);
+      progress = true;
+   }
+   if (progress) {
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (group, block)
+         group->index = index++;
+   }
+   return progress;
+}
+
 /* Put the existing alpha +1 copy in the spare phase of the preceding
  * saturated color arithmetic, keeping both TEMP writebacks.
  */
@@ -10038,6 +10178,7 @@ bool pco_group_instrs(pco_shader *shader)
                            pair_lighting_accumulators(block, func->temps);
             changed |= pair_shared_copy(block, func->temps, false);
             changed |= pair_adjacent_copies(block, func->temps);
+            changed |= dual_write_copied_result(block, func->temps);
             if (shader->data.fs.native_iterated_sampling) {
                changed |= pair_shared_copy(block, func->temps, true);
                changed |= pair_fmas_with_shared_inputs(block, func->temps);
