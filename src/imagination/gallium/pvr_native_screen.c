@@ -10770,11 +10770,12 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    bool reads_color = !discard && fs->fs.uses.fbfetch;
    bool depth_feedback = !discard && fs->fs.uses.depth_feedback && !fs->fs.uses.early_frag;
    bool punch_through = !discard && fs->fs.uses.discard && !depth_feedback;
-   /* The ISP schedules successive user passes in order within each tile.
-    * Keep the old render boundary for feedback, visibility and side effects,
-    * and start a fresh job before the four-bit pass number wraps. */
-   bool can_order_tile_passes = samples == 1 && color_count == 1 &&
-      pvr_native_is_triangle(raster_topology) && !depth_feedback &&
+   /* The ISP schedules successive user passes in order within each tile,
+    * for every primitive type: the pass number is part of each draw's ISP
+    * control word. Keep the old render boundary for feedback, visibility
+    * and side effects, and start a fresh job before the four-bit pass
+    * number wraps. */
+   bool can_order_tile_passes = samples == 1 && color_count == 1 && !depth_feedback &&
       (!reads_color || (!punch_through && ctx->blend && ctx->blend->rt[0].blend_enable)) &&
       !stencil_test && !(ctx->query && ctx->queries_enabled) && !pre_raster_work && !discard &&
       !fs->common.uses.side_effects && !fs->common.uses.atomics;
