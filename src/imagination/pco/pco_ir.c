@@ -315,17 +315,6 @@ static bool pco_extract_uniform_products(pco_shader *shader)
    bool overwrite = can_overwrite_product_inputs(data, block, products,
                                                   inputs, count);
 
-   /* Keep the optional comparison threshold in the same literal DMA.
-    * Allocate it before the preamble's outputs so the ranges do not overlap.
-    */
-   pco_range *literals = &data->fs_literals;
-   if (literals->count < PCO_DEFAULT_LITERAL_DWORDS &&
-       literals->start + literals->count == data->shareds &&
-       data->shareds < 128 - product_count) {
-      data->fs_literal_values[literals->count++] = fui(0.9f);
-      data->shareds++;
-   }
-
    pco_shader *preamble = pco_shader_create(shader->ctx, shader->nir, shader);
    preamble->is_internal = true;
    pco_func *func = pco_func_create(preamble, PCO_FUNC_TYPE_ENTRYPOINT, 0);
