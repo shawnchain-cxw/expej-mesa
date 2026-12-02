@@ -6,6 +6,9 @@
 Expej on A733
 -------------
 
+Expej is pronounced like "X-page". It is an open-source GPU driver for the
+A733 (PowerVR BXM-4-64), built on this Mesa tree.
+
 The Expej packaging repository documents how to install the PowerVR kernel
 module and the Vulkan, OpenGL and GLES Debian packages on a stock A733 image.
 `English <https://github.com/shawnchain-cxw/expej-packaging/blob/main/README.md#install-on-a733>`_ ·
