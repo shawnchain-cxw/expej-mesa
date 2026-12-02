@@ -455,12 +455,22 @@ static bool overlaps_temp(pco_ref ref, pco_ref temp)
 }
 
 static bool can_pair_scalar_alu(pco_instr *first, pco_instr *second);
+static bool can_pair_mixed_scalar_alu(pco_instr *first, pco_instr *second);
+
+/* Adjacent instructions that the homogeneous pass, or with mixed set also the
+ * mixed pass in either phase order, may issue in one group. */
+static bool adjacent_pair_legal(pco_instr *first, pco_instr *second, bool mixed)
+{
+   return can_pair_scalar_alu(first, second) ||
+          (mixed && (can_pair_mixed_scalar_alu(first, second) ||
+                     can_pair_mixed_scalar_alu(second, first)));
+}
 
 /* Preserve every currently legal adjacent dual-ALU pair. Reuse can otherwise
  * introduce a physical WAR between two consumers sharing the same old value.
  * These stack copies are inspected only; no list links or real IR are changed.
  */
-static bool reuse_preserves_pairing(pco_instr *producer, pco_ref replacement)
+static bool reuse_preserves_pairing(pco_instr *producer, pco_ref replacement, bool mixed)
 {
    pco_ref original = producer->dest[0];
    bool original_live = false;
@@ -493,8 +503,8 @@ static bool reuse_preserves_pairing(pco_instr *producer, pco_ref replacement)
          original_live = false;
       }
 
-      if (prev && can_pair_scalar_alu(prev, instr) &&
-          !can_pair_scalar_alu(&projected_prev, &projected))
+      if (prev && adjacent_pair_legal(prev, instr, mixed) &&
+          !adjacent_pair_legal(&projected_prev, &projected, mixed))
          return false;
 
       projected_prev = projected;
@@ -513,8 +523,8 @@ static bool reuse_preserves_pairing(pco_instr *producer, pco_ref replacement)
  * ALU uses may be rewritten: a component of a vector source cannot be renamed
  * independently without breaking the contiguous-register constraint.
  */
-static bool can_reuse_scalar_temp(pco_instr *producer, pco_ref replacement,
-                                  bool explicit_scalar_users)
+static bool can_reuse_scalar_temp_pairs(pco_instr *producer, pco_ref replacement,
+                                        bool explicit_scalar_users, bool mixed)
 {
    pco_ref original = producer->dest[0];
    if (!pco_ref_is_temp(replacement) ||
@@ -550,7 +560,13 @@ static bool can_reuse_scalar_temp(pco_instr *producer, pco_ref replacement,
       }
    }
 
-   return used && reuse_preserves_pairing(producer, replacement);
+   return used && reuse_preserves_pairing(producer, replacement, mixed);
+}
+
+static bool can_reuse_scalar_temp(pco_instr *producer, pco_ref replacement,
+                                  bool explicit_scalar_users)
+{
+   return can_reuse_scalar_temp_pairs(producer, replacement, explicit_scalar_users, false);
 }
 
 static void reuse_scalar_temp(pco_instr *producer, pco_ref replacement)
@@ -598,14 +614,17 @@ static bool reuse_scalar_temps_in_tail(pco_instr *first)
 
 /* A new value can reuse a register that its neighbor still reads. Keep the
  * ordinary dual-ALU alias rules and place the new value in an already
- * allocated, dead scalar register when that makes the pair legal. */
+ * allocated, dead scalar register when that makes the pair legal. Different
+ * FADD/FMUL/FMAD operations use the mixed pair rules, and the renaming must
+ * then also keep every other adjacent mixed pair legal. */
 static bool reassign_pair_dest(pco_instr *first, pco_instr *second)
 {
    if (!second || first->parent_block != second->parent_block ||
-       first->op != second->op || !is_pairable_scalar_alu(first, 0) ||
+       !is_pairable_scalar_alu(first, 0) ||
        !is_pairable_scalar_alu(second, 1) ||
        pco_instr_get_sat(first) != pco_instr_get_sat(second))
       return false;
+   bool mixed = first->op != second->op;
    bool aliases_read = false;
    pco_foreach_instr_src (src, first)
       aliases_read |= overlaps_temp(*src, second->dest[0]);
@@ -617,7 +636,9 @@ static bool reassign_pair_dest(pco_instr *first, pco_instr *second)
    projected.dest = &dest;
    for (unsigned reg = 0; reg < first->parent_func->temps; ++reg) {
       dest.val = reg;
-      if (can_pair_scalar_alu(first, &projected) && can_reuse_scalar_temp(second, dest, true)) {
+      bool legal = mixed ? can_pair_mixed_scalar_alu(first, &projected) :
+                           can_pair_scalar_alu(first, &projected);
+      if (legal && can_reuse_scalar_temp_pairs(second, dest, true, mixed)) {
          reuse_scalar_temp(second, dest);
          return true;
       }
@@ -737,6 +758,22 @@ static bool scalar_pair_block_safe(pco_block *block)
             case PCO_OP_BCSEL:
                if (instr->num_dests != 1 || !pco_ref_is_temp(instr->dest[0]) ||
                    pco_ref_get_chans(instr->dest[0]) != 1 || pco_instr_get_rpt(instr) != 1)
+                  return false;
+               break;
+            case PCO_OP_UNPCK:
+               /* A synchronous read of the packed pixel output, such as the
+                * destination color for shader blending. Each repeat writes
+                * one explicit TEMP of the destination span. */
+               if (instr->num_dests != 1 || instr->num_srcs != 1 ||
+                   !pco_ref_is_temp(instr->dest[0]) ||
+                   pco_ref_has_mods_set(instr->dest[0]) ||
+                   !pco_ref_is_reg(instr->src[0]) ||
+                   pco_ref_get_reg_class(instr->src[0]) != PCO_REG_CLASS_PIXOUT ||
+                   pco_ref_get_chans(instr->src[0]) != 1 ||
+                   pco_ref_has_mods_set(instr->src[0]) || pco_instr_get_atom(instr) ||
+                   pco_instr_get_end(instr) || !reuse_pack_channels(instr) ||
+                   pco_instr_get_rpt(instr) != reuse_pack_channels(instr) ||
+                   pco_ref_get_chans(instr->dest[0]) != pco_instr_get_rpt(instr))
                   return false;
                break;
             default:
