@@ -219,8 +219,17 @@ struct native_render_batch {
 #endif
 };
 
+/* A cached program records the last submission that drew with it. The
+ * generation changes whenever its slot is refilled, which invalidates
+ * offsets remembered by compiled pairs.
+ */
 struct native_usc_cache_entry {
-   uint32_t hash, size;
+   uint32_t hash, size, generation, slot;
+   uint64_t serial;
+};
+
+struct native_usc_ref {
+   uint32_t offset, generation;
 };
 
 enum native_priority {
@@ -238,6 +247,7 @@ static const int32_t native_priority_value[NATIVE_PRIORITY_COUNT] = {
 
 struct native_render_slot {
    uint32_t geometry_sync, fragment_sync;
+   uint64_t serial;
    unsigned large_usc_used, first_command, command_count;
    enum native_priority priority;
    bool busy, geometry_pending, fragment_accesses_buffers, external_shader_writes;
@@ -262,7 +272,7 @@ struct native_render {
       pco_shader *shader;
       struct pvr_native_eot_template program;
    } mrt_eot[PVR_NATIVE_COLOR_ATTACHMENTS + 1][PVR_NATIVE_TILE_BUFFERS + 1];
-   uint64_t va, contexts_va, rt_start, rt_sequence;
+   uint64_t va, contexts_va, rt_start, rt_sequence, submit_serial;
    unsigned next_slot, slot_count, command_cursor;
    uint8_t command_owner[shared_command_draws];
    struct native_render_target overlap_target;
@@ -585,7 +595,7 @@ struct native_tess_mesh {
 struct native_shader_pair {
    pco_shader *vs, *gs, *fs;
    uint32_t vs_hash, fs_hash;
-   uint32_t vs_cached_usc, fs_cached_usc;
+   struct native_usc_ref vs_usc, fs_usc;
    bool has_loops, bounded_geometry_replay;
    struct pvr_point_box box;
    bool samples_box_sums;
@@ -7320,33 +7330,74 @@ native_select_mesh_pair(struct native_screen *screen, struct native_context *ctx
    return fallback;
 }
 
-static unsigned native_upload_shader(struct native_render *render, pco_shader *shader,
-                                      uint32_t hash, uint32_t *cached_usc, unsigned draw_offset)
+/* A cached program may be replaced once no queued draw can read it: its
+ * last submission has either been waited for, or its render slot has been
+ * reused, which waits for the previous fence first. Draws recorded into the
+ * unsubmitted batch use the current serial and are never evicted.
+ */
+static bool native_usc_entry_idle(const struct native_render *render,
+                                  const struct native_usc_cache_entry *entry)
 {
-   /* A compiled pair belongs to this screen, and occupied USC slots are
-    * immutable for the lifetime of its render context.
-    */
-   if (*cached_usc)
-      return *cached_usc;
+   const struct native_render_slot *slot = &render->slots[entry->slot];
+   return entry->serial < render->submit_serial && (!slot->busy || slot->serial != entry->serial);
+}
+
+static unsigned native_upload_shader(struct native_render *render, pco_shader *shader,
+                                      uint32_t hash, struct native_usc_ref *ref, unsigned draw_offset)
+{
+   if (ref->offset) {
+      struct native_usc_cache_entry *entry =
+         &render->usc_cache[(ref->offset - render_usc - usc_cache_offset) / shader_slot];
+      if (entry->generation == ref->generation) {
+         entry->serial = render->submit_serial;
+         entry->slot = render->next_slot;
+         return ref->offset;
+      }
+      ref->offset = 0;
+   }
 
    const void *binary = pco_shader_binary_data(shader);
    unsigned size = pco_shader_binary_size(shader);
    uint8_t *code = render->usc.map;
-   /* Cached USC stays immutable while queued draws can reference it. */
+   struct native_usc_cache_entry *victim = NULL;
+   unsigned victim_index = 0;
    for (unsigned probe = 0; probe < 4; probe++) {
       unsigned index = (hash + probe) % ARRAY_SIZE(render->usc_cache);
       struct native_usc_cache_entry *entry = &render->usc_cache[index];
       unsigned offset = usc_cache_offset + index * shader_slot;
-      if (!entry->size) {
-         memcpy(code + offset, binary, size);
-         *entry = (struct native_usc_cache_entry){hash, size};
-         return *cached_usc = render_usc + offset;
+      if (entry->size && entry->hash == hash && entry->size == size &&
+          !memcmp(code + offset, binary, size)) {
+         victim = entry;
+         victim_index = index;
+         break;
       }
-      if (entry->hash == hash && entry->size == size && !memcmp(code + offset, binary, size))
-         return *cached_usc = render_usc + offset;
+      if (!entry->size) {
+         if (!victim || victim->size) {
+            victim = entry;
+            victim_index = index;
+         }
+      } else if ((!victim || (victim->size && entry->serial < victim->serial)) &&
+                 native_usc_entry_idle(render, entry)) {
+         victim = entry;
+         victim_index = index;
+      }
    }
-   memcpy(code + draw_offset, binary, size);
-   return render_usc + draw_offset;
+   if (!victim) {
+      memcpy(code + draw_offset, binary, size);
+      return render_usc + draw_offset;
+   }
+   unsigned offset = usc_cache_offset + victim_index * shader_slot;
+   if (!(victim->size && victim->hash == hash && victim->size == size &&
+         !memcmp(code + offset, binary, size))) {
+      memcpy(code + offset, binary, size);
+      victim->hash = hash;
+      victim->size = size;
+      victim->generation++;
+   }
+   victim->serial = render->submit_serial;
+   victim->slot = render->next_slot;
+   *ref = (struct native_usc_ref){render_usc + offset, victim->generation};
+   return ref->offset;
 }
 
 static unsigned native_upload_large_shader(struct native_render *render, pco_shader *shader)
@@ -7880,6 +7931,7 @@ static bool native_submit_draws_locked(struct native_screen *screen)
    memset(render->command_owner, render->next_slot, slot->command_count - before_wrap);
    render->command_cursor = (slot->first_command + slot->command_count) % shared_command_draws;
    slot->busy = slot->geometry_pending = true;
+   slot->serial = render->submit_serial++;
    slot->priority = priority;
    slot->fragment_accesses_buffers = batch->fragment_accesses_buffers;
    slot->external_shader_writes = batch->external_shader_writes;
@@ -11159,10 +11211,10 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    }
    unsigned vertex_usc = large_vertex ? native_upload_large_shader(render, pair->vs) :
       native_upload_shader(render, pair->vs, pair->vs_hash,
-                           &pair->vs_cached_usc, slot * usc_slot_size);
+                           &pair->vs_usc, slot * usc_slot_size);
    unsigned fragment_usc = large_fragment ? native_upload_large_shader(render, pair->fs) :
       native_upload_shader(render, pair->fs, pair->fs_hash,
-                           &pair->fs_cached_usc, slot * usc_slot_size + shader_slot);
+                           &pair->fs_usc, slot * usc_slot_size + shader_slot);
    const unsigned const_offset = ALIGN_POT(sizeof(struct pvr_native_draw_memory), 64);
    static_assert(ALIGN_POT(sizeof(struct pvr_native_draw_memory), 64) +
                  (PVR_NATIVE_VERTEX_CONSTANT_DWORDS + PVR_NATIVE_SAMPLERS * PVR_NATIVE_TEXTURE_STATE_DWORDS +
