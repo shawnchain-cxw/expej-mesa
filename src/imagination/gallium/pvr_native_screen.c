@@ -2812,6 +2812,18 @@ static uint32_t native_render_tail_sync(const struct native_screen *screen)
    return previous->busy ? previous->fragment_sync : 0;
 }
 
+/* True when no earlier render is still executing on the GPU. */
+static bool native_gpu_idle(const struct native_screen *screen)
+{
+   uint32_t tail = native_render_tail_sync(screen);
+   if (!tail)
+      return true;
+   struct drm_syncobj_wait wait = {
+      .handles = (uintptr_t)&tail, .count_handles = 1, .timeout_nsec = 0,
+   };
+   return !pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait);
+}
+
 static void native_clear_timestamp_tail(struct native_screen *screen)
 {
    if (!screen->timestamp_tail)
@@ -11022,8 +11034,10 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        !native_submit_draws_locked(screen))
       return false;
 #endif
-   /* Prepare in host memory while the GPU still owns the render slot. */
-   struct native_cull_view *cull = can_cull && !batch->count ?
+   /* Prepare in host memory while the GPU still owns the render slot.
+    * With nothing executing, the culling work would only delay the GPU,
+    * which culls back faces itself. */
+   struct native_cull_view *cull = can_cull && !batch->count && !native_gpu_idle(screen) ?
       native_prepare_packed_cull(screen, ctx, draw->count, indices) : NULL;
    if (!native_wait_render_slot(screen, &render->slots[render->next_slot]))
       return false;
