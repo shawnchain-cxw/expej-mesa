@@ -33,15 +33,4 @@ if with_gallium_powervr
     link_with : [libpowervr_gallium] + pvr_native_links,
     dependencies : [idep_nir],
   )
-
-  if with_egl and with_glvnd and with_platform_wayland
-    shared_library(
-      'expej_egl_desktop_damage',
-      'pvr_egl_desktop_damage.c',
-      include_directories : inc_include,
-      dependencies : [dep_dl, dep_m],
-      install : true,
-      install_tag : 'runtime',
-    )
-  endif
 endif
