@@ -194,6 +194,9 @@ static bool source_bank_order_ref(pco_ref ref)
    case PCO_REG_CLASS_SHARED:
    case PCO_REG_CLASS_CONST:
    case PCO_REG_CLASS_VTXIN:
+   /* Reading a special register through either slot of the same
+    * instruction returns the same value. */
+   case PCO_REG_CLASS_SPEC:
       return true;
    default:
       return false;
