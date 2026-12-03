@@ -460,7 +460,7 @@ struct native_screen {
    struct native_vertex_cache vertex_cache;
    struct pvr_native_bo culled_indices[render_slots];
    uint64_t cull_upload[render_slots], cull_serial;
-   struct native_index_range index_ranges[256];
+   struct native_index_range index_ranges[1024];
    uint64_t resource_revision;
    /* Revision of the color buffer whose reservation holds the completion
     * of the last render batch as a write fence. Zero if there is none. */
