@@ -6901,6 +6901,118 @@ static bool spare_phase1_group(pco_igrp *group, unsigned temps)
    }
 }
 
+/* Drop one half of a copy pair, or a single copy group entirely. Returns
+ * false if the remaining half cannot be issued alone. */
+static bool remove_copy_half(pco_igrp *copy, bool phase1)
+{
+   if (copy->hdr.oporg == PCO_OPORG_P0) {
+      list_del(&copy->link);
+      ralloc_free(copy);
+      return true;
+   }
+   if (!phase1) {
+      /* The remaining P1 copy moves to P0, reading through S0. */
+      if (!ref_src_map_valid(copy->srcs.s[3], PCO_IO_S0, NULL))
+         return false;
+      copy->srcs.s[0] = copy->srcs.s[3];
+      copy->dests.w[0] = copy->dests.w[1];
+   }
+   ralloc_free(copy->instrs[PCO_OP_PHASE_1]);
+   copy->instrs[PCO_OP_PHASE_1] = NULL;
+   copy->srcs.s[3] = pco_ref_null();
+   copy->dests.w[1] = pco_ref_null();
+   copy->hdr.oporg = PCO_OPORG_P0;
+   copy->hdr.w1p = false;
+   copy->iss.is[5] = pco_ref_null();
+   copy->variant.hdr = pco_igrp_hdr_variant(copy);
+   copy->variant.iss = pco_igrp_iss_variant(copy);
+   copy->variant.dest = pco_igrp_dest_variant(copy);
+   return true;
+}
+
+/* A two-way copy group with plain MBYPs in P0 (S0) and P1 (S3). */
+static bool plain_copy_pair_group(pco_igrp *group, unsigned temps)
+{
+   const pco_instr *a = group->instrs[PCO_OP_PHASE_0];
+   const pco_instr *b = group->instrs[PCO_OP_PHASE_1];
+   return group->hdr.alutype == PCO_ALUTYPE_MAIN && group->hdr.oporg == PCO_OPORG_P0_P1 &&
+          group->hdr.w0p && group->hdr.w1p && mask_prefix_group(group, temps) &&
+          a && a->op == PCO_OP_MBYP && b && b->op == PCO_OP_MBYP &&
+          group_io_is(a->src[0], PCO_IO_S0) && group_io_is(a->dest[0], PCO_IO_FT0) &&
+          group_io_is(b->src[0], PCO_IO_S3) && group_io_is(b->dest[0], PCO_IO_FT1) &&
+          !pco_ref_has_mods_set(a->src[0]) && !pco_ref_has_mods_set(b->src[0]) &&
+          group_io_is(group->iss.is[4], PCO_IO_FT0) && group_io_is(group->iss.is[5], PCO_IO_FT1) &&
+          pco_ref_is_null(group->srcs.s[1]) && pco_ref_is_null(group->srcs.s[2]) &&
+          output_sat_temp(group->dests.w[0], 1) && output_sat_temp(group->dests.w[1], 1);
+}
+
+/* A P0-only floating-point group writes its result once. Its second
+ * writeback can store the same result to a register that a later copy
+ * fills from it, removing that copy. Groups in between must neither write
+ * the result nor access the copy's destination. The two writebacks use
+ * temps of different index parity. Reading one register through two
+ * sources of a copy pair is avoided this way as well.
+ */
+static bool dual_write_single_copy(pco_block *block, unsigned temps)
+{
+   if (!temps || temps > 64)
+      return false;
+
+   bool progress = false;
+   pco_foreach_igrp_in_block (producer, block) {
+      if (!spare_phase1_group(producer, temps))
+         continue;
+      pco_ref value = producer->dests.w[0];
+
+      unsigned steps = 0;
+      for (pco_igrp *g = pco_next_igrp(producer); g && g->parent_block == block && steps < 8;
+           g = pco_next_igrp(g), ++steps) {
+         if (!mask_slice_group(g, temps))
+            break;
+         int half = -1;
+         if (pco_single_copy_group(g, temps) && pco_refs_are_equal(g->srcs.s[0], value, true))
+            half = 0;
+         else if (plain_copy_pair_group(g, temps)) {
+            if (pco_refs_are_equal(g->srcs.s[0], value, true))
+               half = 0;
+            else if (pco_refs_are_equal(g->srcs.s[3], value, true))
+               half = 1;
+         }
+         if (half >= 0) {
+            pco_ref dest = g->dests.w[half];
+            bool clear = !overlaps_temp(dest, value) &&
+                         (dest.val & 1) != (value.val & 1) &&
+                         !overlaps_temp(producer->dests.w[0], dest);
+            for (pco_igrp *h = pco_next_igrp(producer); clear && h != g; h = pco_next_igrp(h))
+               clear = !group_may_read(h, dest) && !group_may_write(h, dest);
+            /* The other half of a pair reads before it writes. */
+            if (clear && g->hdr.oporg == PCO_OPORG_P0_P1 &&
+                pco_refs_are_overlapping_regs(g->srcs.s[half ? 0 : 3], dest))
+               clear = false;
+            if (clear && remove_copy_half(g, half)) {
+               producer->dests.w[1] = dest;
+               producer->hdr.oporg = PCO_OPORG_P0;
+               producer->hdr.w1p = true;
+               producer->iss.is[5] = pco_ref_io(PCO_IO_FT0);
+               producer->variant.hdr = pco_igrp_hdr_variant(producer);
+               producer->variant.iss = pco_igrp_iss_variant(producer);
+               producer->variant.dest = pco_igrp_dest_variant(producer);
+               progress = true;
+            }
+            break;
+         }
+         if (group_may_write(g, value))
+            break;
+      }
+   }
+   if (progress) {
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (group, block)
+         group->index = index++;
+   }
+   return progress;
+}
+
 /* Issue a single copy in the unused P1 bypass of an earlier floating-point
  * group. The copy then reads its source and writes its result with that
  * group, so neither that group nor any group in between may write the
@@ -10302,6 +10414,7 @@ bool pco_group_instrs(pco_shader *shader)
             pco_block *block = igrp->parent_block;
             bool changed = shader->uniform_preamble &&
                            pair_lighting_accumulators(block, func->temps);
+            changed |= dual_write_single_copy(block, func->temps);
             changed |= fill_spare_phase1_with_copy(block, func->temps);
             changed |= pair_shared_copy(block, func->temps, false);
             changed |= pair_adjacent_copies(block, func->temps);
