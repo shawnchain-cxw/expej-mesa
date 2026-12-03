@@ -6934,7 +6934,10 @@ static bool fill_spare_phase1_with_copy(pco_block *block, unsigned temps)
            g = pco_prev_igrp(g), ++steps) {
          if (!mask_slice_group(g, temps) || group_may_write(g, src))
             break;
-         if (spare_phase1_group(g, temps) && !overlaps_temp(g->dests.w[0], dest)) {
+         /* Two writebacks to temps of the same index parity do not issue
+          * as fast as a single one. */
+         if (spare_phase1_group(g, temps) && !overlaps_temp(g->dests.w[0], dest) &&
+             (g->dests.w[0].val & 1) != (dest.val & 1)) {
             target = g;
             break;
          }
