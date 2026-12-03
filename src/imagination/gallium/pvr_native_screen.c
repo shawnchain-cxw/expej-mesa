@@ -9168,6 +9168,14 @@ static struct pvr_native_stencil_state native_stencil_face(const struct pipe_ste
    };
 }
 
+/* Primitive types whose draws can append index lists to the same encoded
+ * state. Line width and Bresenham rasterization are part of that state. */
+static bool native_inheritable_topology(enum pvr_native_topology topology)
+{
+   return pvr_native_is_triangle(topology) || topology == PVR_NATIVE_LINE_LIST ||
+          topology == PVR_NATIVE_LINE_STRIP;
+}
+
 static bool native_prepare_draw(struct native_render_batch *batch,
                                 struct pvr_native_draw_memory *mem, struct pvr_native_draw_pds *pds,
                                 void *background_code, uint8_t *eot_code,
@@ -9177,7 +9185,8 @@ static bool native_prepare_draw(struct native_render_batch *batch,
 {
    struct native_draw_state *state = &batch->draw_state;
    if (info->index_split.first_count || info->xfb || info->geometry || info->framebuffer_layer || info->fragment_spill[2] || info->depth_range ||
-       info->fragment_scratch_dwords || !info->indices || pvr_native_is_line(info->topology)) {
+       info->fragment_scratch_dwords || !info->indices ||
+       (pvr_native_is_line(info->topology) && !native_inheritable_topology(info->topology))) {
       state->terminate_ppp = 0;
       return pvr_native_prepare_draw(mem, pds, background_code, eot_code, commands, info);
    }
@@ -12132,7 +12141,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        !info.visibility && !discard && !capture_snapshot && !snapshot_copy &&
        !snapshot->valid && !needs_vertex_id &&
        color_count == 1 && !primary && !color->damage.maxx && !batch->mip_draw.maxx &&
-       pvr_native_is_triangle(topology) && !batch->defines_opaque_alpha &&
+       native_inheritable_topology(topology) && !batch->defines_opaque_alpha &&
        !screen->lost) {
       unsigned limit = UINT_MAX;
       for (unsigned i = 0; i < stream_count; i++) {
