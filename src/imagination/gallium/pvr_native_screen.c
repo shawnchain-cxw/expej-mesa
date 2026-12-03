@@ -211,6 +211,7 @@ struct native_render_batch {
     * the last full draw's state with a new shared register upload. */
    struct {
       uint64_t generation, constant_changes;
+      const struct pvr_native_constant_stage *known;
       uint32_t preamble;
       unsigned uniform_dwords, shareds, uniform_results, preamble_temps, literal_start;
       bool ready;
@@ -6795,23 +6796,23 @@ promote:
    return ctx->variants[0] = variant;
 }
 
-/* Whether the pair last selected for this variant stays selected for any
- * vertex default uniform values: no vertex word is part of its
- * specialization, and no observation of vertex values is still pending. */
-static bool native_pair_ignores_vertex_values(const struct native_context *ctx,
-                                              const struct native_shader_pair *pair)
+/* Whether the pair last selected for this variant is selected again for
+ * other vertex default uniform values, with no observation of vertex values
+ * still pending. A specialized pair stays selected while the new values
+ * match its known vertex words, which *known then points to. */
+static bool native_pair_vertex_constraint(const struct native_context *ctx,
+                                          const struct native_shader_pair *pair,
+                                          const struct pvr_native_constant_stage **known)
 {
    const struct native_shader_variant *variant = ctx->variants[0];
+   *known = NULL;
    if (!variant)
       return false;
    if (pair == &variant->compiled)
       return variant->uniform_observations >= 3 && !variant->specialized.vs;
    if (pair != &variant->specialized && pair != &variant->refined)
       return false;
-   for (unsigned i = 0; i < PVR_NATIVE_VERTEX_CONSTANT_DWORDS; i++) {
-      if (variant->specialization.vertex.known[i])
-         return false;
-   }
+   *known = &variant->specialization.vertex;
    return true;
 }
 
@@ -10535,6 +10536,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
           ctx->vertex_constant_changes - batch->vertex_upload.constant_changes &&
        screen->resource_revision == batch->inherited_resources &&
        !ctx->vertex_uniforms.buffer && ctx->vertex_uniforms.dwords == batch->vertex_upload.uniform_dwords &&
+       (!batch->vertex_upload.known ||
+        native_uniforms_match(batch->vertex_upload.known, native_uniform_data(&ctx->vertex_uniforms),
+                              batch->vertex_upload.uniform_dwords)) &&
        batch->count + batch->inherited_draws < batch_draw_limit &&
        topology == batch->draw_state.key.topology && !indexed->primitive_restart &&
        draw_info->instance_count == 1 && !draw_info->start_instance && !draw_instance &&
@@ -11996,7 +12000,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          !vertex_array_count && !resources->gathers.vertex && !resources->vertex_ssbos &&
          !resources->vertex_image_end && !vs->common.spill_info.count && !vs->common.scratch_info.count &&
          !pair->gs && batch->vertex_literal_dwords == vertex_literals.count &&
-         native_pair_ignores_vertex_values(ctx, pair);
+         native_pair_vertex_constraint(ctx, pair, &batch->vertex_upload.known);
       batch->vertex_upload.generation = ctx->draw_generation;
       batch->vertex_upload.constant_changes = ctx->vertex_constant_changes;
       batch->vertex_upload.uniform_dwords = vertex_dwords;
