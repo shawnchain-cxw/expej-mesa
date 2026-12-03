@@ -212,13 +212,21 @@ struct native_render_batch {
    struct {
       uint64_t generation, constant_changes;
       const struct pvr_native_constant_stage *known;
-      uint64_t resources;
+      uint64_t resources, buffer_changes;
       uint32_t preamble, spill[3], scratch[3];
       unsigned uniform_dwords, shareds, uniform_results, preamble_temps, literal_start, vertex_limit;
       unsigned spill_start, scratch_start;
       bool has_spill, has_scratch;
       bool ready;
+      /* Other vertex buffers with the same stream layout need only a new
+       * fetch program and the recorded VDM state with its address. */
+      struct pvr_native_vertex_stream streams[PVR_NATIVE_VERTEX_STREAMS];
+      uint32_t vertex_state[5], vertex_usc;
+      unsigned stream_count, vertex_temps;
+      bool fetch_ready;
    } vertex_upload;
+   uint32_t vertex_state[5];
+   bool vertex_state_valid;
    bool reads_color, samples_depth, punch_through, depth_feedback, depth_bias_enabled;
    bool writes_zs;
    bool can_order_tile_passes;
@@ -716,7 +724,7 @@ struct native_context {
 #ifdef HAVE_POWERVR
    struct primconvert_context *primconvert, *gs_primconvert;
 #endif
-   uint64_t draw_generation, vertex_constant_changes;
+   uint64_t draw_generation, vertex_constant_changes, vertex_buffer_changes;
    bool unfilled_back_face, smooth_line;
    bool present_flushed;
    struct native_query *query, *primitives_generated, *primitives_emitted;
@@ -5388,6 +5396,7 @@ static void native_set_vertex_buffers(struct pipe_context *base, unsigned count,
 {
    ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
+   ctx->vertex_buffer_changes++;
    for (unsigned i = 0; i < PVR_NATIVE_VERTEX_STREAMS; i++) {
       struct pipe_resource *vertices = count <= PVR_NATIVE_VERTEX_STREAMS && i < count &&
          vb && !vb[i].is_user_buffer ? vb[i].buffer.resource : NULL;
@@ -10593,71 +10602,129 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       return true;
    }
    /* Since the last draw that set up inheritance, only the vertex default
-    * uniforms changed. Upload them in a new command slot and append that
-    * upload and the index list. The PPP, fetch and fragment state of the
-    * previous draw stay current, as for an inherited draw. */
+    * uniforms or the vertex buffers changed. Write the new uniforms and a
+    * fetch program for the new buffers in a new command slot, then append
+    * their PDS and VDM state and the index list. The PPP and fragment state
+    * of the previous draw stay current, as for an inherited draw. */
+   const uint64_t constant_delta = ctx->vertex_constant_changes - batch->vertex_upload.constant_changes;
+   const uint64_t buffer_delta = ctx->vertex_buffer_changes - batch->vertex_upload.buffer_changes;
    if (indexed && batch->count && batch->ctx == ctx && !scratch && draw_info &&
-       batch->vertex_upload.ready && indexed->vertex_count <= batch->vertex_upload.vertex_limit &&
-       ctx->vertex_constant_changes != batch->vertex_upload.constant_changes &&
-       ctx->draw_generation - batch->vertex_upload.generation ==
-          ctx->vertex_constant_changes - batch->vertex_upload.constant_changes &&
+       (constant_delta || buffer_delta) &&
+       ctx->draw_generation - batch->vertex_upload.generation == constant_delta + buffer_delta &&
+       (!constant_delta || batch->vertex_upload.ready) &&
+       (!buffer_delta || batch->vertex_upload.fetch_ready) &&
        screen->resource_revision == batch->vertex_upload.resources &&
-       !ctx->vertex_uniforms.buffer && ctx->vertex_uniforms.dwords == batch->vertex_upload.uniform_dwords &&
-       (!batch->vertex_upload.known ||
-        native_uniforms_match(batch->vertex_upload.known, native_uniform_data(&ctx->vertex_uniforms),
-                              batch->vertex_upload.uniform_dwords)) &&
+       (!constant_delta ||
+        (!ctx->vertex_uniforms.buffer && ctx->vertex_uniforms.dwords == batch->vertex_upload.uniform_dwords &&
+         (!batch->vertex_upload.known ||
+          native_uniforms_match(batch->vertex_upload.known, native_uniform_data(&ctx->vertex_uniforms),
+                                batch->vertex_upload.uniform_dwords)))) &&
        batch->count + batch->inherited_draws < batch_draw_limit &&
        topology == batch->draw_state.key.topology && !indexed->primitive_restart &&
        draw_info->instance_count == 1 && !draw_info->start_instance && !draw_instance &&
        !(ctx->queries_enabled && (ctx->query || ctx->primitives_generated || ctx->primitives_emitted))) {
-      const unsigned slot = native_batch_command_slot(screen, batch->count);
-      if (slot == UINT_MAX)
-         return false;
-      const uint64_t state = render->commands.address + slot * render_command_stride;
-      struct pvr_native_draw_memory *memory =
-         (void *)((uint8_t *)render->commands.map + slot * render_command_stride);
-      struct pvr_native_draw_pds *pds = (void *)((uint8_t *)render->pds.map + slot * page_size);
-      const unsigned const_offset = ALIGN_POT(sizeof(struct pvr_native_draw_memory), 64);
-      const unsigned uniform_bytes = batch->vertex_upload.uniform_dwords * sizeof(uint32_t);
-      const void *uniforms = native_uniform_data(&ctx->vertex_uniforms);
-      uint8_t *constants = (uint8_t *)memory + const_offset;
-      memcpy(constants, uniforms, uniform_bytes);
-      if (batch->vertex_literal_dwords)
-         memcpy(constants + batch->vertex_upload.literal_start * sizeof(uint32_t), batch->vertex_literals,
-                batch->vertex_literal_dwords * sizeof(uint32_t));
-      if (batch->vertex_upload.has_spill)
-         memcpy(constants + batch->vertex_upload.spill_start * sizeof(uint32_t),
-                batch->vertex_upload.spill, sizeof(batch->vertex_upload.spill));
-      if (batch->vertex_upload.has_scratch)
-         memcpy(constants + batch->vertex_upload.scratch_start * sizeof(uint32_t),
-                batch->vertex_upload.scratch, sizeof(batch->vertex_upload.scratch));
-      uint32_t words[3 + 8];
-      unsigned tail;
-      if (!pvr_native_encode_vertex_upload(pds, render_pds + slot * page_size, state + const_offset,
-                                           batch->vertex_upload.shareds, batch->vertex_upload.uniform_results,
-                                           batch->vertex_upload.preamble, batch->vertex_upload.preamble_temps,
-                                           words) ||
-          !pvr_native_encode_vdm_indices(words + 3, batch->draw_state.terminate_ppp,
-                                         draw->count, indexed->address, indexed->size, indexed->bias,
-                                         topology, 1, &tail))
-         return false;
-      /* The new words end with the PPP terminate and stream terminate. */
-      const unsigned used = 3 + tail;
-      if (batch->index_room < used + 3)
-         native_link_index_lists(batch, render, slot);
-      memcpy(batch->tail, words, (used + 3) * sizeof(*batch->tail));
-      batch->tail += used;
-      batch->index_room -= used;
-      memcpy(batch->vertex_constants, uniforms, uniform_bytes);
-      batch->vertex_upload.generation = ctx->draw_generation;
-      batch->vertex_upload.constant_changes = ctx->vertex_constant_changes;
-      /* Later identical draws append to this index list. */
-      batch->inherited_vertex_limit = batch->vertex_upload.vertex_limit;
-      batch->inherited_state = ctx->draw_generation;
-      batch->inherited_resources = batch->vertex_upload.resources;
-      batch->external_fragment_only &= indexed->private_buffer;
-      batch->count++;
-      return true;
+      struct pvr_native_vertex_stream streams[PVR_NATIVE_VERTEX_STREAMS];
+      const unsigned stream_count = batch->vertex_upload.stream_count;
+      unsigned limit = batch->vertex_upload.vertex_limit;
+      if (buffer_delta) {
+         /* The same layout reads other buffers. Bound them as at arming. */
+         const struct native_resource *owners[PVR_NATIVE_VERTEX_STREAMS];
+         const struct pipe_draw_start_count_bias range = {.count = indexed->vertex_count};
+         bool robust = false;
+         unsigned count = native_vertex_streams(ctx, &range, 1, 0, 0, 0, &robust, streams, owners);
+         limit = count == stream_count && !robust ? UINT_MAX : 0;
+         for (unsigned i = 0; limit && i < count; i++) {
+            const struct pvr_native_vertex_stream *now = &streams[i];
+            const struct pvr_native_vertex_stream *before = &batch->vertex_upload.streams[i];
+            if (!native_stable_buffer(owners[i]) || now->stride != before->stride ||
+                now->dwords != before->dwords || now->divisor || before->divisor ||
+                now->size < now->dwords * 4)
+               limit = 0;
+            else if (now->stride)
+               limit = MIN2(limit, 1 + (now->size - now->dwords * 4) / now->stride);
+         }
+      }
+      if (limit && indexed->vertex_count <= limit) {
+         const unsigned slot = native_batch_command_slot(screen, batch->count);
+         if (slot == UINT_MAX)
+            return false;
+         const uint64_t state = render->commands.address + slot * render_command_stride;
+         const uint32_t pds_offset = render_pds + slot * page_size;
+         struct pvr_native_draw_memory *memory =
+            (void *)((uint8_t *)render->commands.map + slot * render_command_stride);
+         struct pvr_native_draw_pds *pds = (void *)((uint8_t *)render->pds.map + slot * page_size);
+         uint32_t words[3 + ARRAY_SIZE(batch->vertex_state) + 8];
+         unsigned used = 0;
+         const unsigned uniform_bytes = batch->vertex_upload.uniform_dwords * sizeof(uint32_t);
+         const void *uniforms = native_uniform_data(&ctx->vertex_uniforms);
+         if (constant_delta) {
+            const unsigned const_offset = ALIGN_POT(sizeof(struct pvr_native_draw_memory), 64);
+            uint8_t *constants = (uint8_t *)memory + const_offset;
+            memcpy(constants, uniforms, uniform_bytes);
+            if (batch->vertex_literal_dwords)
+               memcpy(constants + batch->vertex_upload.literal_start * sizeof(uint32_t), batch->vertex_literals,
+                      batch->vertex_literal_dwords * sizeof(uint32_t));
+            if (batch->vertex_upload.has_spill)
+               memcpy(constants + batch->vertex_upload.spill_start * sizeof(uint32_t),
+                      batch->vertex_upload.spill, sizeof(batch->vertex_upload.spill));
+            if (batch->vertex_upload.has_scratch)
+               memcpy(constants + batch->vertex_upload.scratch_start * sizeof(uint32_t),
+                      batch->vertex_upload.scratch, sizeof(batch->vertex_upload.scratch));
+            if (!pvr_native_encode_vertex_upload(pds, pds_offset, state + const_offset,
+                                                 batch->vertex_upload.shareds,
+                                                 batch->vertex_upload.uniform_results,
+                                                 batch->vertex_upload.preamble,
+                                                 batch->vertex_upload.preamble_temps, words))
+               return false;
+            used = 3;
+         }
+         if (buffer_delta) {
+            struct pvr_native_vertex_fetch fetch;
+            if (!pvr_native_encode_vertex_fetch(&fetch, streams, stream_count,
+                                                batch->vertex_upload.vertex_usc,
+                                                batch->vertex_upload.vertex_temps))
+               return false;
+            memcpy(pds->fetch_code, fetch.code, fetch.code_dwords * sizeof(uint32_t));
+            memcpy(pds->fetch_data, fetch.data, align(fetch.data_dwords, 4) * sizeof(uint32_t));
+            /* VDM_STATE0, fetch data and code, outputs and allocation sizes. */
+            uint32_t *vertex_state = words + used;
+            memcpy(vertex_state, batch->vertex_upload.vertex_state, sizeof(batch->vertex_upload.vertex_state));
+            vertex_state[1] = pds_offset + offsetof(struct pvr_native_draw_pds, fetch_data);
+            vertex_state[2] = pds_offset + offsetof(struct pvr_native_draw_pds, fetch_code);
+            used += ARRAY_SIZE(batch->vertex_upload.vertex_state);
+         }
+         unsigned tail;
+         if (!pvr_native_encode_vdm_indices(words + used, batch->draw_state.terminate_ppp,
+                                            draw->count, indexed->address, indexed->size, indexed->bias,
+                                            topology, 1, &tail))
+            return false;
+         /* The new words end with the PPP terminate and stream terminate. */
+         used += tail;
+         if (batch->index_room < used + 3)
+            native_link_index_lists(batch, render, slot);
+         memcpy(batch->tail, words, (used + 3) * sizeof(*batch->tail));
+         batch->tail += used;
+         batch->index_room -= used;
+         if (constant_delta)
+            memcpy(batch->vertex_constants, uniforms, uniform_bytes);
+         if (buffer_delta) {
+            memcpy(batch->vertex_upload.streams, streams, stream_count * sizeof(*streams));
+            memcpy(batch->draw_state.streams, streams, stream_count * sizeof(*streams));
+            batch->vertex_upload.vertex_limit = limit;
+            batch->external_fragment_only = false;
+         } else {
+            batch->external_fragment_only &= indexed->private_buffer;
+         }
+         batch->vertex_upload.generation = ctx->draw_generation;
+         batch->vertex_upload.constant_changes = ctx->vertex_constant_changes;
+         batch->vertex_upload.buffer_changes = ctx->vertex_buffer_changes;
+         /* Later identical draws append to this index list. */
+         batch->inherited_vertex_limit = limit;
+         batch->inherited_state = ctx->draw_generation;
+         batch->inherited_resources = batch->vertex_upload.resources;
+         batch->count++;
+         return true;
+      }
    }
    batch->inherited_vertex_limit = 0;
    const struct pipe_rasterizer_state *rast = ctx->rasterizer;
@@ -11778,6 +11845,12 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    if (!native_prepare_draw(batch, (void *)mem, (void *)pds, tile_code,
                              tile_code + background_usc_size, &commands, &info, index_list, &index_words))
       return native_draw_failure("command encoding");
+   /* A reused encoding leaves the recorded VDM state current. */
+   if (!index_words) {
+      batch->vertex_state_valid = commands.vertex_state_words == ARRAY_SIZE(batch->vertex_state);
+      if (batch->vertex_state_valid)
+         memcpy(batch->vertex_state, commands.vertex_state, sizeof(batch->vertex_state));
+   }
    if (replays && group_replay && !reads_color && !depth_feedback && !discard &&
        !info.vertex_preamble && !info.vertex_uniform_results && !info.xfb &&
        !info.reuse_vertex_constants && !capture_snapshot && !snapshot_copy && !restore_snapshot) {
@@ -12025,7 +12098,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    /* Limit inheritance to direct, private fetch streams with inline shader
     * state. The bound is derived from the full resident attribute ranges,
     * so every index still receives the ordinary bounds and bias checks. */
-   batch->vertex_upload.ready = false;
+   batch->vertex_upload.ready = batch->vertex_upload.fetch_ready = false;
    if (indexed && !indexed->primitive_restart && !scratch &&
        !robust_vertex_fetch && stream_count && !ve->has_instance_attributes &&
        !pre_raster_work && !ctx->gs && !ctx->tcs && !ctx->tes && !ctx->framebuffer_layer &&
@@ -12086,6 +12159,16 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->vertex_upload.scratch_start = vs->common.scratch_info.start;
       native_write_private_buffer(batch->vertex_upload.scratch, &screen->vertex_scratch,
                                   vs->common.scratch != 0);
+      /* The fetch program reads only the direct, non-instanced streams. */
+      batch->vertex_upload.fetch_ready = limit && batch->draw_state.terminate_ppp && !use_box &&
+         !pair->gs && !resources->vertex_ssbos && !resources->vertex_image_end &&
+         batch->vertex_state_valid;
+      batch->vertex_upload.buffer_changes = ctx->vertex_buffer_changes;
+      memcpy(batch->vertex_upload.streams, vertex_streams, stream_count * sizeof(*vertex_streams));
+      batch->vertex_upload.stream_count = stream_count;
+      batch->vertex_upload.vertex_usc = vertex_usc;
+      batch->vertex_upload.vertex_temps = info.vertex_temps;
+      memcpy(batch->vertex_upload.vertex_state, batch->vertex_state, sizeof(batch->vertex_state));
    }
    if (replays)
       batch->inherited_draws += replays->consumed - 1;

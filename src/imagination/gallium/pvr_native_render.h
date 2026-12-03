@@ -439,6 +439,11 @@ struct pvr_native_draw_streams {
    _Alignas(8) uint32_t fragment[PVR_NATIVE_FRAGMENT_WORDS];
    _Alignas(8) uint32_t partial_fragment[PVR_NATIVE_FRAGMENT_WORDS];
    uint32_t *vdm_tail;
+   /* VDM_STATE words of an ordinary fetch, which a later draw with other
+    * vertex buffers of the same layout can repeat with its own fetch
+    * program. Zero words when the draw needs more state. */
+   uint32_t vertex_state[5];
+   unsigned vertex_state_words;
 };
 
 /* One fresh color attachment with a clear, followed by a triangle list. */

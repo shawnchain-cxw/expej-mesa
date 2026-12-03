@@ -1294,6 +1294,12 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
       return false;
    if (info->varying.flat)
       vdm[2] |= info->varying.provoking_vertex << 1; /* VDM_STATE0.flatshade_control */
+   streams->vertex_state_words = 0;
+   if (!geometry && !extended_fetch && !info->primitive_restart && !info->index_split.first_count &&
+       !info->xfb) {
+      memcpy(streams->vertex_state, vdm + 2, sizeof(streams->vertex_state));
+      streams->vertex_state_words = ARRAY_SIZE(streams->vertex_state);
+   }
    if (info->index_split.first_count) {
       unsigned first = info->index_split.first_count, second_tail;
       assert(first < info->vertex_count && !info->geometry && !info->xfb && !info->primitive_restart &&
