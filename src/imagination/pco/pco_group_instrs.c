@@ -6849,6 +6849,129 @@ static bool pair_shared_copy(pco_block *block, unsigned temps, bool across_dual_
    return false;
 }
 
+static bool pco_single_copy_group(pco_igrp *group, unsigned temps);
+static bool group_src_may_read(const pco_igrp *group, pco_ref src, pco_ref temp);
+
+/* Whether a group may write temp, including the registers that a repeated
+ * group steps through. */
+static bool group_may_write(const pco_igrp *group, pco_ref temp)
+{
+   for (unsigned d = 0; d < ARRAY_SIZE(group->dests.w); ++d) {
+      pco_ref dest = group->dests.w[d];
+      if (!pco_ref_is_temp(dest))
+         continue;
+      if (group->hdr.rpt > 1)
+         dest = pco_ref_chans(dest, MAX2(pco_ref_get_chans(dest), group->hdr.rpt));
+      if (pco_refs_are_overlapping_regs(dest, temp))
+         return true;
+   }
+   return false;
+}
+
+static bool group_may_read(const pco_igrp *group, pco_ref temp)
+{
+   for (unsigned s = 0; s < ARRAY_SIZE(group->srcs.s); ++s)
+      if (group_src_may_read(group, group->srcs.s[s], temp))
+         return true;
+   return false;
+}
+
+/* A P0-only floating-point group whose P1 bypass, S3 and second writeback
+ * are unused. */
+static bool spare_phase1_group(pco_igrp *group, unsigned temps)
+{
+   const pco_instr *op = group->instrs[PCO_OP_PHASE_0];
+   if (group->hdr.oporg != PCO_OPORG_P0 || !group->hdr.w0p || group->hdr.w1p ||
+       !mask_prefix_group(group, temps) || !op ||
+       !group_io_is(op->dest[0], PCO_IO_FT0) ||
+       !group_io_is(group->iss.is[4], PCO_IO_FT0) ||
+       !pco_ref_is_null(group->iss.is[5]) ||
+       !pco_ref_is_null(group->srcs.s[3]) || !pco_ref_is_null(group->srcs.s[4]) ||
+       !pco_ref_is_null(group->srcs.s[5]) || !output_sat_temp(group->dests.w[0], 1))
+      return false;
+   switch (op->op) {
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+      return group_io_is(op->src[0], PCO_IO_S0) && group_io_is(op->src[1], PCO_IO_S1);
+   case PCO_OP_FMAD:
+      return !pco_instr_get_lp(op) && group_io_is(op->src[0], PCO_IO_S0) &&
+             group_io_is(op->src[1], PCO_IO_S1) && group_io_is(op->src[2], PCO_IO_S2);
+   default:
+      return false;
+   }
+}
+
+/* Issue a single copy in the unused P1 bypass of an earlier floating-point
+ * group. The copy then reads its source and writes its result with that
+ * group, so neither that group nor any group in between may write the
+ * source, and no group in between may access the result. The earlier
+ * group's own reads still see the previous result.
+ */
+static bool fill_spare_phase1_with_copy(pco_block *block, unsigned temps)
+{
+   if (!temps || temps > 64)
+      return false;
+
+   bool progress = false;
+   pco_igrp *copy = pco_first_igrp(block);
+   while (copy) {
+      pco_igrp *next = pco_next_igrp(copy);
+      pco_ref src = copy->srcs.s[0], dest = copy->dests.w[0];
+      /* Only temps are written in the block. Shared and constant registers
+       * keep their values. */
+      if (!pco_single_copy_group(copy, temps) || !pco_ref_is_reg(src) ||
+          (pco_ref_get_reg_class(src) != PCO_REG_CLASS_TEMP &&
+           pco_ref_get_reg_class(src) != PCO_REG_CLASS_SHARED &&
+           pco_ref_get_reg_class(src) != PCO_REG_CLASS_CONST) ||
+          !ref_src_map_valid(src, PCO_IO_S3, NULL)) {
+         copy = next;
+         continue;
+      }
+
+      pco_igrp *target = NULL;
+      unsigned steps = 0;
+      for (pco_igrp *g = pco_prev_igrp(copy); g && g->parent_block == block && steps < 8;
+           g = pco_prev_igrp(g), ++steps) {
+         if (!mask_slice_group(g, temps) || group_may_write(g, src))
+            break;
+         if (spare_phase1_group(g, temps) && !overlaps_temp(g->dests.w[0], dest)) {
+            target = g;
+            break;
+         }
+         if (group_may_read(g, dest) || group_may_write(g, dest))
+            break;
+      }
+      if (!target) {
+         copy = next;
+         continue;
+      }
+
+      pco_instr *bypass = pco_mbyp_(target->parent_func, pco_ref_io(PCO_IO_FT1),
+                                    pco_ref_io(PCO_IO_S3));
+      bypass->phase = PCO_OP_PHASE_1;
+      bypass->parent_igrp = target;
+      ralloc_steal(target, bypass);
+      target->instrs[PCO_OP_PHASE_1] = bypass;
+      target->variant.instr[PCO_OP_PHASE_1].main = pco_mbyp_variant(bypass);
+      target->srcs.s[3] = src;
+      target->dests.w[1] = dest;
+      target->hdr.oporg = PCO_OPORG_P0_P1;
+      target->hdr.w1p = true;
+      target->iss.is[5] = pco_ref_io(PCO_IO_FT1);
+      target->variant.iss = pco_igrp_iss_variant(target);
+      list_del(&copy->link);
+      ralloc_free(copy);
+      progress = true;
+      copy = next;
+   }
+   if (progress) {
+      unsigned index = 0;
+      pco_foreach_igrp_in_block (group, block)
+         group->index = index++;
+   }
+   return progress;
+}
+
 /* Two adjacent groups that each only copy one 32-bit value through P0 can
  * share a group, the second copy taking the P1 bypass. The second copy must
  * not read the first one's result, the two destinations must differ, and
@@ -10176,6 +10299,7 @@ bool pco_group_instrs(pco_shader *shader)
             pco_block *block = igrp->parent_block;
             bool changed = shader->uniform_preamble &&
                            pair_lighting_accumulators(block, func->temps);
+            changed |= fill_spare_phase1_with_copy(block, func->temps);
             changed |= pair_shared_copy(block, func->temps, false);
             changed |= pair_adjacent_copies(block, func->temps);
             changed |= dual_write_copied_result(block, func->temps);
