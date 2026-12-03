@@ -120,23 +120,24 @@ typedef struct _pco_ra_ctx {
 } pco_ra_ctx;
 
 /**
- * \brief Checks if a vec has ssa sources that are referenced more than once.
+ * \brief Checks if a vec source is the first reference to its ssa value.
  *
  * \param[in] vec Vec instruction.
- * \return True if the vec has ssa sources that are referenced more than once.
+ * \param[in] psrc Source of the vec.
+ * \return True if no earlier source of the vec refers to the same value.
  */
-static bool vec_has_repeated_ssas(pco_instr *vec)
+static bool vec_src_is_first_use(pco_instr *vec, pco_ref *psrc)
 {
    assert(vec->op == PCO_OP_VEC);
 
-   pco_foreach_instr_src_ssa (psrc, vec) {
-      pco_foreach_instr_src_ssa_from (psrc_inner, vec, psrc) {
-         if (psrc_inner->val == psrc->val)
-            return true;
-      }
+   pco_foreach_instr_src_ssa (pother, vec) {
+      if (pother == psrc)
+         return true;
+      if (pother->val == psrc->val)
+         return false;
    }
 
-   return false;
+   UNREACHABLE("source not in vector");
 }
 
 static void pco_extend_live_range(pco_ref origin,
@@ -657,17 +658,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                        ctx->allocable_temps + ctx->allocable_vtxins,
                        !only_32bit);
 
-   BITSET_WORD *comps =
-      rzalloc_array_size(ra_regs, sizeof(*comps), BITSET_WORDS(num_ssas));
-
    /* Overrides for vector coalescing. */
    struct hash_table_u64 *overrides = _mesa_hash_table_u64_create(ra_regs);
    pco_foreach_instr_in_func_rev (instr, func) {
       if (instr->op != PCO_OP_VEC)
          continue;
 
-      /* Can't override vec ssa sources if they're referenced more than once. */
-      if (ctx->separate_vectors || vec_has_repeated_ssas(instr))
+      if (ctx->separate_vectors)
          continue;
 
       pco_ref dest = instr->dest[0];
@@ -687,16 +684,20 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          /* TODO: can NIR scalarise things so that the only remaining vectors
           * can be used in this way? */
 
+         /* A value repeated in this vector lives in its first component.
+          * The others are copied from there when the vector is built. */
+         if (pco_ref_is_ssa(*psrc) && !vec_src_is_first_use(instr, psrc)) {
+            offset += pco_ref_get_chans(*psrc);
+            continue;
+         }
+
          if (pco_ref_is_ssa(*psrc)) {
-            /* Make sure this hasn't already been overridden somewhere else! */
-#if 1
+            /* A value already placed in another vector is copied. The
+             * following components keep their positions. */
             if (_mesa_hash_table_u64_search(overrides, psrc->val)) {
-               BITSET_SET(comps, psrc->val);
+               offset += pco_ref_get_chans(*psrc);
                continue;
             }
-#else
-            assert(!_mesa_hash_table_u64_search(overrides, psrc->val));
-#endif
 
             struct vec_override *src_override =
                rzalloc_size(overrides, sizeof(*src_override));
@@ -718,8 +719,6 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       pco_ref dest = instr->dest[0];
       pco_ref src = instr->src[0];
       unsigned offset = pco_ref_get_imm(instr->src[1]);
-
-      BITSET_SET(comps, dest.val);
 
       assert(pco_ref_is_ssa(src));
       assert(pco_ref_is_ssa(dest));
@@ -1119,9 +1118,14 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
          enum pco_exec_cnd exec_cnd = pco_instr_get_exec_cnd(instr);
          pco_foreach_instr_src (psrc, instr) {
-            if (!pco_ref_is_ssa(*psrc) ||
-                !_mesa_hash_table_u64_search(overrides, psrc->val) ||
-                BITSET_TEST(comps, psrc->val)) {
+            /* Copy each component that is not already in place. */
+            struct vec_override *placed =
+               pco_ref_is_ssa(*psrc)
+                  ? _mesa_hash_table_u64_search(overrides, psrc->val)
+                  : NULL;
+            if (!placed ||
+                ra_get_node_reg(ra_graph, placed->ref.val) + placed->offset !=
+                   temp_dest_base + offset) {
                unsigned chans = pco_ref_get_chans(*psrc);
 
                unsigned temp_src_base = ~0U;
