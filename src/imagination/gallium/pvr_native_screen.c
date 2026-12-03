@@ -212,8 +212,9 @@ struct native_render_batch {
    struct {
       uint64_t generation, constant_changes;
       const struct pvr_native_constant_stage *known;
+      uint64_t resources;
       uint32_t preamble;
-      unsigned uniform_dwords, shareds, uniform_results, preamble_temps, literal_start;
+      unsigned uniform_dwords, shareds, uniform_results, preamble_temps, literal_start, vertex_limit;
       bool ready;
    } vertex_upload;
    bool reads_color, samples_depth, punch_through, depth_feedback, depth_bias_enabled;
@@ -10530,11 +10531,11 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
     * upload and the index list. The PPP, fetch and fragment state of the
     * previous draw stay current, as for an inherited draw. */
    if (indexed && batch->count && batch->ctx == ctx && !scratch && draw_info &&
-       batch->vertex_upload.ready && indexed->vertex_count <= batch->inherited_vertex_limit &&
+       batch->vertex_upload.ready && indexed->vertex_count <= batch->vertex_upload.vertex_limit &&
        ctx->vertex_constant_changes != batch->vertex_upload.constant_changes &&
        ctx->draw_generation - batch->vertex_upload.generation ==
           ctx->vertex_constant_changes - batch->vertex_upload.constant_changes &&
-       screen->resource_revision == batch->inherited_resources &&
+       screen->resource_revision == batch->vertex_upload.resources &&
        !ctx->vertex_uniforms.buffer && ctx->vertex_uniforms.dwords == batch->vertex_upload.uniform_dwords &&
        (!batch->vertex_upload.known ||
         native_uniforms_match(batch->vertex_upload.known, native_uniform_data(&ctx->vertex_uniforms),
@@ -10592,7 +10593,10 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       memcpy(batch->vertex_constants, uniforms, uniform_bytes);
       batch->vertex_upload.generation = ctx->draw_generation;
       batch->vertex_upload.constant_changes = ctx->vertex_constant_changes;
+      /* Later identical draws append to this index list. */
+      batch->inherited_vertex_limit = batch->vertex_upload.vertex_limit;
       batch->inherited_state = ctx->draw_generation;
+      batch->inherited_resources = batch->vertex_upload.resources;
       batch->external_fragment_only &= indexed->private_buffer;
       batch->count++;
       return true;
@@ -11963,7 +11967,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    /* Limit inheritance to direct, private fetch streams with inline shader
     * state. The bound is derived from the full resident attribute ranges,
     * so every index still receives the ordinary bounds and bias checks. */
-   if (index_words && indexed && !indexed->primitive_restart && !scratch &&
+   batch->vertex_upload.ready = false;
+   if (indexed && !indexed->primitive_restart && !scratch &&
        !robust_vertex_fetch && stream_count && !ve->has_instance_attributes &&
        !pre_raster_work && !ctx->gs && !ctx->tcs && !ctx->tes && !ctx->framebuffer_layer &&
        instances == 1 && !start_instance && !draw_instance && !pair->has_loops &&
@@ -11990,12 +11995,15 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       if ((color->shared && !native_shared_color_writer(color)) || (depth && depth->shared))
          limit = 0;
 #endif
-      batch->inherited_vertex_limit = limit;
-      batch->inherited_state = ctx->draw_generation;
-      batch->inherited_resources = screen->resource_revision;
+      if (index_words) {
+         batch->inherited_vertex_limit = limit;
+         batch->inherited_state = ctx->draw_generation;
+         batch->inherited_resources = screen->resource_revision;
+      }
       /* The vertex shared registers hold only the default uniforms, the
-       * literals and the values derived from them by the preamble. */
-      batch->vertex_upload.ready = limit && !use_box && vertex_dwords &&
+       * literals and the values derived from them by the preamble. The
+       * encoder recorded this draw's PPP state for later index lists. */
+      batch->vertex_upload.ready = limit && batch->draw_state.terminate_ppp && !use_box && vertex_dwords &&
          vertex_dwords == ctx->vertex_uniforms.dwords && !vertex_texture_slots && !vertex_ubo_dwords &&
          !vertex_array_count && !resources->gathers.vertex && !resources->vertex_ssbos &&
          !resources->vertex_image_end && !vs->common.spill_info.count && !vs->common.scratch_info.count &&
@@ -12009,8 +12017,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->vertex_upload.preamble = info.vertex_preamble;
       batch->vertex_upload.preamble_temps = info.vertex_preamble_temps;
       batch->vertex_upload.literal_start = vertex_literals.start;
-   } else {
-      batch->vertex_upload.ready = false;
+      batch->vertex_upload.vertex_limit = limit;
+      batch->vertex_upload.resources = screen->resource_revision;
    }
    if (replays)
       batch->inherited_draws += replays->consumed - 1;
