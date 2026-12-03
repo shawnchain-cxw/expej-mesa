@@ -10475,6 +10475,62 @@ native_extend_geometry_replay(uint8_t *mem, uint8_t *pds,
    return extra + 1;
 }
 
+/* The command slot of the batch's next draw, waiting for an older render
+ * that still owns it in the shared ring. UINT_MAX on a wait failure. */
+static unsigned native_batch_command_slot(struct native_screen *screen, unsigned ordinal)
+{
+   struct native_render *render = &screen->render;
+   if (ordinal < local_draws_per_slot)
+      return shared_command_draws + render->next_slot * local_draws_per_slot + ordinal;
+   unsigned slot = (render->command_cursor + ordinal - local_draws_per_slot) % shared_command_draws;
+   struct native_render_slot *owner = &render->slots[render->command_owner[slot]];
+   if (owner->busy &&
+       (slot + shared_command_draws - owner->first_command) % shared_command_draws < owner->command_count &&
+       !native_wait_render_slot(screen, owner))
+      return UINT_MAX;
+   return slot;
+}
+
+/* Continue the batch's VDM stream in the index list area of a command slot. */
+static void native_link_index_lists(struct native_render_batch *batch, struct native_render *render,
+                                    unsigned slot)
+{
+   struct pvr_native_draw_memory *memory =
+      (void *)((uint8_t *)render->commands.map + slot * render_command_stride);
+   const uint64_t link = render->commands.address + slot * render_command_stride +
+                         offsetof(struct pvr_native_draw_memory, index_lists);
+   batch->tail[0] = 0x80000000 | (uint32_t)(link >> 32); /* VDM STREAM_LINK */
+   batch->tail[1] = (uint32_t)link;
+   batch->tail = memory->index_lists;
+   batch->index_room = ARRAY_SIZE(memory->index_lists);
+}
+
+/* Fragment textures that a later draw can sample through the same encoded
+ * state: no buffer or imported texture, and none is an attachment of the
+ * batch, which would need ordering between the draws. */
+static bool native_inheritable_fragment_textures(const struct native_context *ctx,
+                                                 const struct native_render_batch *batch,
+                                                 uint32_t slots)
+{
+   u_foreach_bit(slot, slots) {
+      const struct pipe_sampler_view *view = ctx->fragment_samplers.textures[slot];
+      if (!view || view->target == PIPE_BUFFER || !view->texture)
+         return false;
+      const struct native_resource *texture = (const struct native_resource *)view->texture;
+#ifdef HAVE_POWERVR
+      if (texture->shared)
+         return false;
+#endif
+      if (texture == batch->depth || texture == (const struct native_resource *)ctx->depth)
+         return false;
+      for (unsigned i = 0; i < ARRAY_SIZE(batch->colors); i++) {
+         if (texture == batch->colors[i] || view->texture == ctx->color[i])
+            return false;
+      }
+   }
+   return true;
+}
+
 static bool native_emit_draw_locked(struct native_screen *screen, struct native_context *ctx,
                                const uint64_t *scratch,
                                const struct pipe_draw_start_count_bias *draw,
@@ -10513,10 +10569,18 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        indexed->vertex_count <= batch->inherited_vertex_limit &&
        ctx->draw_generation == batch->inherited_state &&
        screen->resource_revision == batch->inherited_resources &&
-       batch->index_room >= 8 && batch->count + batch->inherited_draws < batch_draw_limit &&
+       batch->count + batch->inherited_draws + 1 < batch_draw_limit &&
        topology == batch->draw_state.key.topology && !indexed->primitive_restart &&
        draw_info->instance_count == 1 && !draw_info->start_instance && !draw_instance &&
        !(ctx->queries_enabled && (ctx->query || ctx->primitives_generated || ctx->primitives_emitted))) {
+      if (batch->index_room < 8) {
+         /* The last list is full, or the draw's own commands ended the stream. */
+         unsigned slot = native_batch_command_slot(screen, batch->count);
+         if (slot == UINT_MAX)
+            return false;
+         native_link_index_lists(batch, render, slot);
+         batch->count++;
+      }
       unsigned words;
       if (!pvr_native_encode_vdm_indices(batch->tail, batch->draw_state.terminate_ppp,
                                          draw->count, indexed->address, indexed->size, indexed->bias,
@@ -10546,17 +10610,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        topology == batch->draw_state.key.topology && !indexed->primitive_restart &&
        draw_info->instance_count == 1 && !draw_info->start_instance && !draw_instance &&
        !(ctx->queries_enabled && (ctx->query || ctx->primitives_generated || ctx->primitives_emitted))) {
-      unsigned slot;
-      if (batch->count < local_draws_per_slot) {
-         slot = shared_command_draws + render->next_slot * local_draws_per_slot + batch->count;
-      } else {
-         slot = (render->command_cursor + batch->count - local_draws_per_slot) % shared_command_draws;
-         struct native_render_slot *owner = &render->slots[render->command_owner[slot]];
-         if (owner->busy &&
-             (slot + shared_command_draws - owner->first_command) % shared_command_draws < owner->command_count &&
-             !native_wait_render_slot(screen, owner))
-            return false;
-      }
+      const unsigned slot = native_batch_command_slot(screen, batch->count);
+      if (slot == UINT_MAX)
+         return false;
       const uint64_t state = render->commands.address + slot * render_command_stride;
       struct pvr_native_draw_memory *memory =
          (void *)((uint8_t *)render->commands.map + slot * render_command_stride);
@@ -10587,16 +10643,10 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          return false;
       /* The new words end with the PPP terminate and stream terminate. */
       const unsigned used = 3 + tail;
-      uint32_t *dst = batch->tail;
-      if (batch->index_room < used + 3) {
-         const uint64_t link = state + offsetof(struct pvr_native_draw_memory, index_lists);
-         dst = memory->index_lists;
-         batch->tail[0] = 0x80000000 | (uint32_t)(link >> 32); /* VDM STREAM_LINK */
-         batch->tail[1] = (uint32_t)link;
-         batch->index_room = ARRAY_SIZE(memory->index_lists);
-      }
-      memcpy(dst, words, (used + 3) * sizeof(*dst));
-      batch->tail = dst + used;
+      if (batch->index_room < used + 3)
+         native_link_index_lists(batch, render, slot);
+      memcpy(batch->tail, words, (used + 3) * sizeof(*batch->tail));
+      batch->tail += used;
       batch->index_room -= used;
       memcpy(batch->vertex_constants, uniforms, uniform_bytes);
       batch->vertex_upload.generation = ctx->draw_generation;
@@ -11980,8 +12030,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
        !robust_vertex_fetch && stream_count && !ve->has_instance_attributes &&
        !pre_raster_work && !ctx->gs && !ctx->tcs && !ctx->tes && !ctx->framebuffer_layer &&
        instances == 1 && !start_instance && !draw_instance && !pair->has_loops &&
-       !pair->dynamic_filter && !filter.varying && !ctx->fs->info.num_textures &&
-       !ctx->vs->info.num_textures && !resources->textures.vertex && !resources->textures.fragment &&
+       !pair->dynamic_filter && !filter.varying && !shader_filter.point_unit && !use_box &&
+       !ctx->vs->info.num_textures && !resources->textures.vertex &&
+       native_inheritable_fragment_textures(ctx, batch, resources->textures.fragment) &&
        !resources->vertex_ubos && !resources->fragment_ubos && !batch->external_shader_writes &&
        !ctx->vertex_uniforms.buffer && !ctx->fragment_uniforms.buffer &&
        !info.visibility && !discard && !capture_snapshot && !snapshot_copy &&
@@ -12003,7 +12054,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       if ((color->shared && !native_shared_color_writer(color)) || (depth && depth->shared))
          limit = 0;
 #endif
-      if (index_words) {
+      if (batch->draw_state.terminate_ppp) {
          batch->inherited_vertex_limit = limit;
          batch->inherited_state = ctx->draw_generation;
          batch->inherited_resources = screen->resource_revision;
