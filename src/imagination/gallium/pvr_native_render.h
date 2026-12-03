@@ -448,6 +448,10 @@ void pvr_native_clip_draw_writeback(struct pvr_native_draw_streams *streams,
                                     const struct pvr_native_color_surface *color,
                                     const struct pipe_scissor_state *clip);
 
+bool pvr_native_encode_vertex_upload(struct pvr_native_draw_pds *pds, uint32_t pds_offset,
+                                     uint64_t constants, unsigned constant_dwords,
+                                     unsigned uniform_results, uint32_t preamble,
+                                     unsigned preamble_temps, uint32_t vdm[3]);
 bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_native_draw_pds *pds,
                               void *background_code, uint8_t *eot_code,
                               struct pvr_native_draw_streams *streams,

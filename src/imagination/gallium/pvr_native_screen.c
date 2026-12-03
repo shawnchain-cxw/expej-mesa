@@ -207,6 +207,14 @@ struct native_render_batch {
    unsigned count, vertex_constant_dwords, vertex_texture_slots;
    unsigned vertex_literal_dwords, vertex_ubo_dwords, vertex_array_count;
    uint32_t vertex_gather_mask;
+   /* A later draw that changes only the vertex default uniforms can reuse
+    * the last full draw's state with a new shared register upload. */
+   struct {
+      uint64_t generation, constant_changes;
+      uint32_t preamble;
+      unsigned uniform_dwords, shareds, uniform_results, preamble_temps, literal_start;
+      bool ready;
+   } vertex_upload;
    bool reads_color, samples_depth, punch_through, depth_feedback, depth_bias_enabled;
    bool writes_zs;
    bool can_order_tile_passes;
@@ -704,7 +712,7 @@ struct native_context {
 #ifdef HAVE_POWERVR
    struct primconvert_context *primconvert, *gs_primconvert;
 #endif
-   uint64_t draw_generation;
+   uint64_t draw_generation, vertex_constant_changes;
    bool unfilled_back_face, smooth_line;
    bool present_flushed;
    struct native_query *query, *primitives_generated, *primitives_emitted;
@@ -5548,6 +5556,8 @@ static void native_set_constants(struct pipe_context *base, mesa_shader_stage sh
 {
    ((struct native_context *)base)->draw_generation++;
    struct native_context *ctx = (struct native_context *)base;
+   if (shader == MESA_SHADER_VERTEX && !index)
+      ctx->vertex_constant_changes++;
    if (index > PVR_NATIVE_UBO_COUNT)
       return;
    struct native_uniform_buffer *stage_buffers =
@@ -6783,6 +6793,26 @@ static struct native_shader_variant *native_shader_variant(struct native_context
 promote:
    memmove(&ctx->variants[1], &ctx->variants[0], index * sizeof(variant));
    return ctx->variants[0] = variant;
+}
+
+/* Whether the pair last selected for this variant stays selected for any
+ * vertex default uniform values: no vertex word is part of its
+ * specialization, and no observation of vertex values is still pending. */
+static bool native_pair_ignores_vertex_values(const struct native_context *ctx,
+                                              const struct native_shader_pair *pair)
+{
+   const struct native_shader_variant *variant = ctx->variants[0];
+   if (!variant)
+      return false;
+   if (pair == &variant->compiled)
+      return variant->uniform_observations >= 3 && !variant->specialized.vs;
+   if (pair != &variant->specialized && pair != &variant->refined)
+      return false;
+   for (unsigned i = 0; i < PVR_NATIVE_VERTEX_CONSTANT_DWORDS; i++) {
+      if (variant->specialization.vertex.known[i])
+         return false;
+   }
+   return true;
 }
 
 static void native_shadow_key(const struct native_sampler_bindings *bindings,
@@ -10494,6 +10524,75 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->external_fragment_only &= indexed->private_buffer;
       return true;
    }
+   /* Since the last draw that set up inheritance, only the vertex default
+    * uniforms changed. Upload them in a new command slot and append that
+    * upload and the index list. The PPP, fetch and fragment state of the
+    * previous draw stay current, as for an inherited draw. */
+   if (indexed && batch->count && batch->ctx == ctx && !scratch && draw_info &&
+       batch->vertex_upload.ready && indexed->vertex_count <= batch->inherited_vertex_limit &&
+       ctx->vertex_constant_changes != batch->vertex_upload.constant_changes &&
+       ctx->draw_generation - batch->vertex_upload.generation ==
+          ctx->vertex_constant_changes - batch->vertex_upload.constant_changes &&
+       screen->resource_revision == batch->inherited_resources &&
+       !ctx->vertex_uniforms.buffer && ctx->vertex_uniforms.dwords == batch->vertex_upload.uniform_dwords &&
+       batch->count + batch->inherited_draws < batch_draw_limit &&
+       topology == batch->draw_state.key.topology && !indexed->primitive_restart &&
+       draw_info->instance_count == 1 && !draw_info->start_instance && !draw_instance &&
+       !(ctx->queries_enabled && (ctx->query || ctx->primitives_generated || ctx->primitives_emitted))) {
+      unsigned slot;
+      if (batch->count < local_draws_per_slot) {
+         slot = shared_command_draws + render->next_slot * local_draws_per_slot + batch->count;
+      } else {
+         slot = (render->command_cursor + batch->count - local_draws_per_slot) % shared_command_draws;
+         struct native_render_slot *owner = &render->slots[render->command_owner[slot]];
+         if (owner->busy &&
+             (slot + shared_command_draws - owner->first_command) % shared_command_draws < owner->command_count &&
+             !native_wait_render_slot(screen, owner))
+            return false;
+      }
+      const uint64_t state = render->commands.address + slot * render_command_stride;
+      struct pvr_native_draw_memory *memory =
+         (void *)((uint8_t *)render->commands.map + slot * render_command_stride);
+      struct pvr_native_draw_pds *pds = (void *)((uint8_t *)render->pds.map + slot * page_size);
+      const unsigned const_offset = ALIGN_POT(sizeof(struct pvr_native_draw_memory), 64);
+      const unsigned uniform_bytes = batch->vertex_upload.uniform_dwords * sizeof(uint32_t);
+      const void *uniforms = native_uniform_data(&ctx->vertex_uniforms);
+      uint8_t *constants = (uint8_t *)memory + const_offset;
+      memcpy(constants, uniforms, uniform_bytes);
+      if (batch->vertex_literal_dwords)
+         memcpy(constants + batch->vertex_upload.literal_start * sizeof(uint32_t), batch->vertex_literals,
+                batch->vertex_literal_dwords * sizeof(uint32_t));
+      uint32_t words[3 + 8];
+      unsigned tail;
+      if (!pvr_native_encode_vertex_upload(pds, render_pds + slot * page_size, state + const_offset,
+                                           batch->vertex_upload.shareds, batch->vertex_upload.uniform_results,
+                                           batch->vertex_upload.preamble, batch->vertex_upload.preamble_temps,
+                                           words) ||
+          !pvr_native_encode_vdm_indices(words + 3, batch->draw_state.terminate_ppp,
+                                         draw->count, indexed->address, indexed->size, indexed->bias,
+                                         topology, 1, &tail))
+         return false;
+      /* The new words end with the PPP terminate and stream terminate. */
+      const unsigned used = 3 + tail;
+      uint32_t *dst = batch->tail;
+      if (batch->index_room < used + 3) {
+         const uint64_t link = state + offsetof(struct pvr_native_draw_memory, index_lists);
+         dst = memory->index_lists;
+         batch->tail[0] = 0x80000000 | (uint32_t)(link >> 32); /* VDM STREAM_LINK */
+         batch->tail[1] = (uint32_t)link;
+         batch->index_room = ARRAY_SIZE(memory->index_lists);
+      }
+      memcpy(dst, words, (used + 3) * sizeof(*dst));
+      batch->tail = dst + used;
+      batch->index_room -= used;
+      memcpy(batch->vertex_constants, uniforms, uniform_bytes);
+      batch->vertex_upload.generation = ctx->draw_generation;
+      batch->vertex_upload.constant_changes = ctx->vertex_constant_changes;
+      batch->inherited_state = ctx->draw_generation;
+      batch->external_fragment_only &= indexed->private_buffer;
+      batch->count++;
+      return true;
+   }
    batch->inherited_vertex_limit = 0;
    const struct pipe_rasterizer_state *rast = ctx->rasterizer;
    struct native_resource *targets[PVR_NATIVE_COLOR_ATTACHMENTS] = {0};
@@ -11890,6 +11989,24 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->inherited_vertex_limit = limit;
       batch->inherited_state = ctx->draw_generation;
       batch->inherited_resources = screen->resource_revision;
+      /* The vertex shared registers hold only the default uniforms, the
+       * literals and the values derived from them by the preamble. */
+      batch->vertex_upload.ready = limit && !use_box && vertex_dwords &&
+         vertex_dwords == ctx->vertex_uniforms.dwords && !vertex_texture_slots && !vertex_ubo_dwords &&
+         !vertex_array_count && !resources->gathers.vertex && !resources->vertex_ssbos &&
+         !resources->vertex_image_end && !vs->common.spill_info.count && !vs->common.scratch_info.count &&
+         !pair->gs && batch->vertex_literal_dwords == vertex_literals.count &&
+         native_pair_ignores_vertex_values(ctx, pair);
+      batch->vertex_upload.generation = ctx->draw_generation;
+      batch->vertex_upload.constant_changes = ctx->vertex_constant_changes;
+      batch->vertex_upload.uniform_dwords = vertex_dwords;
+      batch->vertex_upload.shareds = vertex_shared_dwords;
+      batch->vertex_upload.uniform_results = vs->vs.uniform_results.count;
+      batch->vertex_upload.preamble = info.vertex_preamble;
+      batch->vertex_upload.preamble_temps = info.vertex_preamble_temps;
+      batch->vertex_upload.literal_start = vertex_literals.start;
+   } else {
+      batch->vertex_upload.ready = false;
    }
    if (replays)
       batch->inherited_draws += replays->consumed - 1;
