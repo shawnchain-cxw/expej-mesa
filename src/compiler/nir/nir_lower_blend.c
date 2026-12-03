@@ -55,7 +55,7 @@ nir_blend_func(
 {
    switch (func) {
    case PIPE_BLEND_ADD:
-      return nir_fadd(b, src, dst);
+      return nir_fadd(b, dst, src);
    case PIPE_BLEND_SUBTRACT:
       return nir_fsub(b, src, dst);
    case PIPE_BLEND_REVERSE_SUBTRACT:
