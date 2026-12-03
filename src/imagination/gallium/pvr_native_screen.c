@@ -213,8 +213,10 @@ struct native_render_batch {
       uint64_t generation, constant_changes;
       const struct pvr_native_constant_stage *known;
       uint64_t resources;
-      uint32_t preamble;
+      uint32_t preamble, spill[3], scratch[3];
       unsigned uniform_dwords, shareds, uniform_results, preamble_temps, literal_start, vertex_limit;
+      unsigned spill_start, scratch_start;
+      bool has_spill, has_scratch;
       bool ready;
    } vertex_upload;
    bool reads_color, samples_depth, punch_through, depth_feedback, depth_bias_enabled;
@@ -10567,6 +10569,12 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       if (batch->vertex_literal_dwords)
          memcpy(constants + batch->vertex_upload.literal_start * sizeof(uint32_t), batch->vertex_literals,
                 batch->vertex_literal_dwords * sizeof(uint32_t));
+      if (batch->vertex_upload.has_spill)
+         memcpy(constants + batch->vertex_upload.spill_start * sizeof(uint32_t),
+                batch->vertex_upload.spill, sizeof(batch->vertex_upload.spill));
+      if (batch->vertex_upload.has_scratch)
+         memcpy(constants + batch->vertex_upload.scratch_start * sizeof(uint32_t),
+                batch->vertex_upload.scratch, sizeof(batch->vertex_upload.scratch));
       uint32_t words[3 + 8];
       unsigned tail;
       if (!pvr_native_encode_vertex_upload(pds, render_pds + slot * page_size, state + const_offset,
@@ -12006,8 +12014,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->vertex_upload.ready = limit && batch->draw_state.terminate_ppp && !use_box && vertex_dwords &&
          vertex_dwords == ctx->vertex_uniforms.dwords && !vertex_texture_slots && !vertex_ubo_dwords &&
          !vertex_array_count && !resources->gathers.vertex && !resources->vertex_ssbos &&
-         !resources->vertex_image_end && !vs->common.spill_info.count && !vs->common.scratch_info.count &&
-         !pair->gs && batch->vertex_literal_dwords == vertex_literals.count &&
+         !resources->vertex_image_end && !pair->gs && batch->vertex_literal_dwords == vertex_literals.count &&
          native_pair_vertex_constraint(ctx, pair, &batch->vertex_upload.known);
       batch->vertex_upload.generation = ctx->draw_generation;
       batch->vertex_upload.constant_changes = ctx->vertex_constant_changes;
@@ -12019,6 +12026,15 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       batch->vertex_upload.literal_start = vertex_literals.start;
       batch->vertex_upload.vertex_limit = limit;
       batch->vertex_upload.resources = screen->resource_revision;
+      /* The private buffers are only replaced by a full draw. */
+      batch->vertex_upload.has_spill = vs->common.spill_info.count != 0;
+      batch->vertex_upload.spill_start = vs->common.spill_info.start;
+      native_write_private_buffer(batch->vertex_upload.spill, &screen->vertex_spill,
+                                  vs->common.spilled_temps != 0);
+      batch->vertex_upload.has_scratch = vs->common.scratch_info.count != 0;
+      batch->vertex_upload.scratch_start = vs->common.scratch_info.start;
+      native_write_private_buffer(batch->vertex_upload.scratch, &screen->vertex_scratch,
+                                  vs->common.scratch != 0);
    }
    if (replays)
       batch->inherited_draws += replays->consumed - 1;
