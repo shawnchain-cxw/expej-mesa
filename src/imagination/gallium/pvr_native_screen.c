@@ -9185,8 +9185,9 @@ static bool native_prepare_draw(struct native_render_batch *batch,
 {
    struct native_draw_state *state = &batch->draw_state;
    if (info->index_split.first_count || info->xfb || info->geometry || info->framebuffer_layer || info->fragment_spill[2] || info->depth_range ||
-       info->fragment_scratch_dwords || !info->indices ||
-       (pvr_native_is_line(info->topology) && !native_inheritable_topology(info->topology))) {
+       info->fragment_scratch_dwords ||
+       (pvr_native_is_line(info->topology) && !native_inheritable_topology(info->topology)) ||
+       (!info->indices && !native_inheritable_topology(info->topology))) {
       state->terminate_ppp = 0;
       return pvr_native_prepare_draw(mem, pds, background_code, eot_code, commands, info);
    }
