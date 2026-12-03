@@ -236,6 +236,11 @@ static void preproc_vecs(pco_func *func)
 
       util_dynarray_foreach (uses, pco_use, use) {
          b.cursor = pco_cursor_before_instr(use->instr);
+         /* The first use can still be coalesced with the producer. Only the
+          * other uses need their own copies. */
+         if (pco_ref_get_chans(var) <= 4 && use == util_dynarray_begin(uses))
+            continue;
+
          if (pco_ref_get_chans(var) <= 4) {
             pco_ref dest = pco_ref_new_ssa_clone(func, var);
             pco_mbyp(&b,
