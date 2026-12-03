@@ -234,11 +234,18 @@ static void preproc_vecs(pco_func *func)
       pco_builder b =
          pco_builder_create(func, pco_cursor_after_instr(producer));
 
+      /* A value repeated within a single vector can still be coalesced
+       * with its producer at its first use; only the others need copies.
+       * Values shared by several vectors are all copied, so that no vector
+       * is held live from an earlier producer. */
+      bool single_vec = true;
+      util_dynarray_foreach (uses, pco_use, use)
+         single_vec &= use->instr == ((pco_use *)util_dynarray_begin(uses))->instr;
+
       util_dynarray_foreach (uses, pco_use, use) {
          b.cursor = pco_cursor_before_instr(use->instr);
-         /* The first use can still be coalesced with the producer. Only the
-          * other uses need their own copies. */
-         if (pco_ref_get_chans(var) <= 4 && use == util_dynarray_begin(uses))
+         if (single_vec && pco_ref_get_chans(var) <= 4 &&
+             use == util_dynarray_begin(uses))
             continue;
 
          if (pco_ref_get_chans(var) <= 4) {
