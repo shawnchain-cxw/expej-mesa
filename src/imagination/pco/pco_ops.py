@@ -392,6 +392,8 @@ O_UNPCK = hw_op('unpck', OM_ALU + [OM_PCK_FMT, OM_ROUNDZERO, OM_SCALE], 1, 1, []
 
 O_F16SOP_RGBA = hw_direct_op('f16sop.rgba', [], 2, 4)
 O_F16SOP_RGBA_VAR_ALPHA = hw_direct_op('f16sop.rgba.var_alpha', [], 2, 4)
+O_F16SOP_SRC_ALPHA_SCALE = hw_op('f16sop.src_alpha.scale', [OM_EXEC_CND, OM_OLCHK, OM_END], 1, 1)
+O_F16SOP_SRC_ALPHA_STORE = hw_op('f16sop.src_alpha.store', [OM_EXEC_CND, OM_OLCHK, OM_END], 1, 1)
 
 O_TST = hw_direct_op('tst', [OM_TST_OP_MAIN, OM_PHASE2END, OM_TST_TYPE_MAIN], 2, 2, [], [[RM_ELEM], [RM_ELEM]])
 O_MOVC = hw_direct_op('movc', [OM_PHASE2END], 2, 5, [[RM_ELEM]])

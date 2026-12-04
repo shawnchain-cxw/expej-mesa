@@ -1120,6 +1120,13 @@ encode_map(O_F16SOP_RGBA_VAR_ALPHA,
    op_ref_maps=[('0', ['ft0', 'ft1'], ['s0', 's1', 's2', 's3'])]
 )
 
+for op, encoding in [(O_F16SOP_SRC_ALPHA_SCALE, I_F16SOP_SRC_ALPHA_SCALE),
+                     (O_F16SOP_SRC_ALPHA_STORE, I_F16SOP_SRC_ALPHA_STORE)]:
+   encode_map(op,
+      encodings=[(encoding, [])],
+      op_ref_maps=[('0', ['ft0'], ['s0'])]
+   )
+
 encode_map(O_PCK,
    encodings=[
       (I_PCK, [
@@ -2269,6 +2276,18 @@ group_map(O_UNPCK,
    iss=[('is[4]', 'ft0')],
    dests=[('w[0]', ('0', DEST(0)), 'ft0')]
 )
+
+for op in [O_F16SOP_SRC_ALPHA_SCALE, O_F16SOP_SRC_ALPHA_STORE]:
+   group_map(op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0'), ('olchk', OM_OLCHK), ('w1p', False), ('w0p', True),
+         ('cc', OM_EXEC_CND), ('end', OM_END), ('atom', False),
+         ('rpt', 0 if op == O_F16SOP_SRC_ALPHA_SCALE else 1),
+      ]),
+      enc_ops=[('0', op)],
+      srcs=[('s[0]', ('0', SRC(0)), 's0')],
+      dests=[('w[0]', ('0', DEST(0)), 'ft0')]
+   )
 
 group_map(O_MOVWM,
    hdr=(I_IGRP_HDR_MAIN, [

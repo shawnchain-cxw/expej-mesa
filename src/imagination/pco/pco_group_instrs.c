@@ -213,6 +213,13 @@ static void pco_instr_to_igrp(pco_builder *b,
    }
    unsigned flush_id = instr->op == PCO_OP_FLUSH_P0 ? instr->reuse_fence_id : 0;
    pco_map_igrp(igrp, instr);
+   if (instr->op == PCO_OP_F16SOP_SRC_ALPHA_SCALE ||
+       instr->op == PCO_OP_F16SOP_SRC_ALPHA_STORE) {
+      /* Both recipes read only S0; the source RGB comes from the fixed
+       * selection in the operation itself. */
+      igrp->variant.upper_src = PCO_SRC_NONE;
+      igrp->variant.iss = PCO_ISS_NONE;
+   }
    if (flush_id)
       igrp->instrs[PCO_OP_PHASE_0]->reuse_fence_id = flush_id;
    if (copy_pair) {
@@ -1728,6 +1735,40 @@ static bool output_sat_temp(pco_ref ref, unsigned chans)
    return pco_ref_is_temp(ref) && !pco_ref_is_idx_reg(ref) &&
           pco_ref_get_bits(ref) == 32 && pco_ref_get_chans(ref) == chans &&
           !pco_ref_has_mods_set(ref);
+}
+
+/* A fragment shader that only writes one smooth RGBA input to an RGBA8
+ * target with RGB source-alpha blending and the destination alpha kept
+ * (pco_data::fs.native_packed_color_blend) is an iteration into r0..3
+ * followed by the blend and the final pack. Replace the blend with the
+ * packed U8 sum-of-products form: one operation scales the source and one
+ * blends it into the tile colour, both under the overlap check.
+ */
+static void pack_native_src_alpha_blend(pco_block *block)
+{
+   pco_func *func = block->parent_func;
+   pco_shader *shader = func->parent_shader;
+   if (!shader->data.fs.native_packed_color_blend || !shader->data.fs.uses.fbfetch ||
+       pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(36, 56, 104, 183))
+      return;
+   pco_instr *input = pco_first_instr(block), *output = pco_last_instr(block);
+   if (!input || !output || input->op != PCO_OP_DITRP || !pco_instr_get_sat(input) ||
+       !pco_instr_has_default_exec(input) || pco_instr_get_itr_mode(input) != PCO_ITR_MODE_PIXEL ||
+       pco_instr_get_sched(input) != PCO_SCHED_WDF || pco_instr_get_f16(input) ||
+       !output_sat_temp(input->dest[0], 4) || input->dest[0].val != 0 ||
+       output->op != PCO_OP_PCK || pco_instr_get_pck_fmt(output) != PCO_PCK_FMT_U8888 ||
+       !pco_instr_get_end(output) ||
+       !pco_refs_are_equal(output->dest[0], pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), true))
+      return;
+
+   for (pco_instr *i = pco_next_instr(input); i; i = pco_next_instr(input))
+      pco_instr_delete(i);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_instr(input));
+   pco_ref alpha = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+   pco_f16sop_src_alpha_scale(&b, pco_ref_hwreg(0, PCO_REG_CLASS_INTERN), alpha, .olchk = true);
+   pco_f16sop_src_alpha_store(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), alpha, .olchk = true, .end = true);
+   func->temps = shader->data.common.temps = 4;
+   shader->data.common.interns = MAX2(shader->data.common.interns, 1);
 }
 
 static bool output_sat_pair_arity(enum pco_op op, unsigned n[2])
@@ -10384,6 +10425,9 @@ bool pco_group_instrs(pco_shader *shader)
           */
          if (block == locally_paired)
             merge_adjacent_sample_waits(block);
+
+         if (shader->stage == MESA_SHADER_FRAGMENT && !shader->is_internal)
+            pack_native_src_alpha_blend(block);
 
          b = pco_builder_create(func, pco_cursor_before_block(block));
          pco_foreach_instr_in_block_safe (instr, block) {

@@ -1138,7 +1138,7 @@ pieces=[
    ('pck_format', (1, '4:0')),
 
    # F16SOP fixed conversion recipe bytes.
-   *[(f'sop_byte{i}', (i, '7:0')) for i in range(1, 14)],
+   *[(f'sop_byte{i}', (i, '7:0')) for i in range(1, 16)],
 
    # int8_16
    ('int8_16_op', (0, '3:2')),
@@ -1205,7 +1205,7 @@ pieces=[
    ('tst_op_3', (1, '0')),
 ],
 fields=[
-   *[(f'sop_byte{i}', (F_UINT8, [f'sop_byte{i}'])) for i in range(1, 14)],
+   *[(f'sop_byte{i}', (F_UINT8, [f'sop_byte{i}'])) for i in range(1, 16)],
 
    ('main_op', (F_MAIN_OP, ['main_op'])),
    ('ext0', (F_BOOL, ['ext0'])),
@@ -1414,6 +1414,36 @@ field_mappings=[
      for i, value in enumerate(
         (0x99, 0x99, 0x0f, 0x07, 0x4f, 0x32, 0x42,
          0x00, 0x00, 0x0b, 0x99, 0x99, 0xf0), 1)],
+])
+
+# U8 RGB source-alpha blend that keeps the destination alpha. The scale
+# form takes the clamped source RGB from r0..2 and the source alpha from S0,
+# and writes INTL0. The store form blends INTL0 with the packed destination
+# colour in PIXOUT0 and writes PIXOUT0.
+I_F16SOP_SRC_ALPHA_SCALE = bit_struct(
+name='f16sop_src_alpha_scale',
+bit_set=I_MAIN,
+field_mappings=[
+   ('main_op', 'main_op', 'sngl'),
+   ('ext0', 'ext0', 1),
+   ('sngl_op', 'sngl_op', 'f16sop'),
+   *[(f'sop_byte{i}', f'sop_byte{i}', value)
+     for i, value in enumerate(
+        (0x82, 0x84, 0x4a, 0xc0, 0xc0, 0x88, 0x98, 0, 0,
+         0x4a, 0xa0, 0xa0, 0xc1, 0x40, 0), 1)],
+])
+
+I_F16SOP_SRC_ALPHA_STORE = bit_struct(
+name='f16sop_src_alpha_store',
+bit_set=I_MAIN,
+field_mappings=[
+   ('main_op', 'main_op', 'sngl'),
+   ('ext0', 'ext0', 1),
+   ('sngl_op', 'sngl_op', 'f16sop'),
+   *[(f'sop_byte{i}', f'sop_byte{i}', value)
+     for i, value in enumerate(
+        (0x42, 0x99, 0xa2, 0xd0, 0xc0, 0xa4, 0x44, 0, 0,
+         0x2f, 0xa4, 0xa2), 1)],
 ])
 
 # GCMP
