@@ -2762,7 +2762,12 @@ static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_re
    }
 
    struct pipe_transfer *from, *to;
-   const uint8_t *input = native_texture_map(ctx, src, src_level, PIPE_MAP_READ, source, &from);
+   /* Stream upload buffers are written by the CPU and only read by the GPU,
+    * so their contents are final once mapped: a staging upload (such as a
+    * threaded context's buffer update) need not wait for the GPU. */
+   const unsigned read = buffer && ((struct native_resource *)src)->stream_upload ?
+                         PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED : PIPE_MAP_READ;
+   const uint8_t *input = native_texture_map(ctx, src, src_level, read, source, &from);
    if (!input)
       return;
    uint8_t *output = native_texture_map(ctx, dst, dst_level, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &target, &to);
