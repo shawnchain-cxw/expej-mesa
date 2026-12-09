@@ -257,6 +257,11 @@ struct tc_unflushed_batch_token;
  */
 #define TC_SLOTS_PER_BATCH    1536
 
+/* Bounds of threaded_context::early_flush_slots. */
+#define TC_EARLY_FLUSH_MIN_SLOTS 1
+#define TC_EARLY_FLUSH_MAX_SLOTS 128
+#define TC_EARLY_FLUSH_PROBE_SYNCS 64
+
 /* The buffer list queue is much deeper than the batch queue because buffer
  * lists need to stay around until the driver internally flushes its command
  * buffer.
@@ -675,6 +680,15 @@ struct threaded_context {
 #endif
 
    unsigned last, next, next_buf_list;
+   /* Slots a batch needs before an idle driver thread gets it after a draw.
+    * Adapted at each sync, see tc_flush_batch_if_driver_idle().
+    */
+   unsigned early_flush_slots;
+   /* Whether a batch was handed over early since the last sync, and the
+    * number of syncs since the last early hand-over.
+    */
+   bool early_flushed;
+   unsigned syncs_without_early_flush;
 
    /* The list fences that the driver should signal after the next flush.
     * If this is empty, all driver command buffers have been flushed.

@@ -731,8 +731,21 @@ _tc_sync(struct threaded_context *tc, UNUSED const char *info, UNUSED const char
    }
    tc_signal_renderpass_info_ready(tc);
 
+   /* Adapt the early hand-over threshold, see tc_flush_batch_if_driver_idle(). */
+   const bool last_done = util_queue_fence_is_signalled(&last->fence);
+   if (tc->early_flushed) {
+      tc->early_flush_slots = last_done ?
+         MAX2(tc->early_flush_slots / 2, TC_EARLY_FLUSH_MIN_SLOTS) :
+         MIN2(tc->early_flush_slots * 2, TC_EARLY_FLUSH_MAX_SLOTS);
+      tc->early_flushed = false;
+      tc->syncs_without_early_flush = 0;
+   } else if (++tc->syncs_without_early_flush >= TC_EARLY_FLUSH_PROBE_SYNCS) {
+      tc->early_flush_slots = MAX2(tc->early_flush_slots / 2, TC_EARLY_FLUSH_MIN_SLOTS);
+      tc->syncs_without_early_flush = 0;
+   }
+
    /* Only wait for queued calls... */
-   if (!util_queue_fence_is_signalled(&last->fence)) {
+   if (!last_done) {
       /* Batches the driver thread has not started (for example, because
        * another task holds its CPU) are executed here instead of waiting for
        * the thread to be scheduled. Take them back from the newest one, so
@@ -4265,6 +4278,32 @@ tc_draw_indirect(struct pipe_context *_pipe, const struct pipe_draw_info *info,
    p->draw.start = draws[0].start;
 }
 
+/* A batch is normally handed to the driver thread only when it is full or
+ * flushed. A frame whose calls fit in one batch then runs in the driver only
+ * at the end-of-frame flush, on the application thread, and the driver can
+ * submit no work to the GPU before then. Hand the batch over after a draw
+ * when the driver thread is idle and the batch holds tc->early_flush_slots,
+ * so the driver records (and may submit) draws while the application issues
+ * the next ones. While the driver thread is busy, calls keep accumulating.
+ *
+ * A sync after an early hand-over adapts the threshold: if the application
+ * has to wait for (or take back) the last batch, the hand-over saved it
+ * nothing and added a wake-up, so the threshold doubles; if the batch was
+ * already done, the driver thread kept up and the threshold halves. Without
+ * hand-overs, the threshold halves every TC_EARLY_FLUSH_PROBE_SYNCS syncs to
+ * try again.
+ */
+static ALWAYS_INLINE void
+tc_flush_batch_if_driver_idle(struct threaded_context *tc)
+{
+   if (tc->batch_slots[tc->next].num_total_slots >= tc->early_flush_slots &&
+       util_queue_fence_is_signalled(&tc->batch_slots[tc->last].fence)) {
+      tc_batch_flush(tc, true);
+      tc->seen_fb_state = false;
+      tc->early_flushed = true;
+   }
+}
+
 /* Dispatch table for tc_draw_vbo:
  *
  * Indexed by:
@@ -4313,6 +4352,8 @@ tc_draw_vbo(struct pipe_context *_pipe, const struct pipe_draw_info *info,
    /* This must be after tc_add_*call, which can flush the batch. */
    if (unlikely(tc->add_all_gfx_bindings_to_buffer_list))
       tc_add_all_gfx_bindings_to_buffer_list(tc);
+
+   tc_flush_batch_if_driver_idle(tc);
 }
 
 struct tc_draw_single *
@@ -5648,6 +5689,7 @@ threaded_context_create(struct pipe_context *pipe,
       goto fail;
 
    tc->last_completed = -1;
+   tc->early_flush_slots = TC_EARLY_FLUSH_MIN_SLOTS;
    for (unsigned i = 0; i < TC_MAX_BATCHES; i++) {
 #if !defined(NDEBUG) && TC_DEBUG >= 1
       tc->batch_slots[i].sentinel = TC_SENTINEL;
