@@ -1681,6 +1681,31 @@ tc_call_set_constant_buffer(struct pipe_context *pipe, void *call)
    return call_size(tc_constant_buffer);
 }
 
+/* User constants small enough to copy into a batch. Larger ones are passed
+ * to the driver synchronously.
+ */
+#define TC_MAX_USER_CONSTANT_BYTES 8192
+
+struct tc_constant_buffer_user {
+   struct tc_call_base base;
+   uint8_t shader, index;
+   unsigned size;
+   uint32_t slot[0]; /* more will be allocated if needed */
+};
+
+static uint16_t ALWAYS_INLINE
+tc_call_set_constant_buffer_user(struct pipe_context *pipe, void *call)
+{
+   struct tc_constant_buffer_user *p = (struct tc_constant_buffer_user *)call;
+   const struct pipe_constant_buffer cb = {
+      .buffer_size = p->size,
+      .user_buffer = p->slot,
+   };
+
+   pipe->set_constant_buffer(pipe, p->shader, p->index, &cb);
+   return p->base.num_slots;
+}
+
 static void
 tc_set_constant_buffer(struct pipe_context *_pipe,
                        mesa_shader_stage shader, uint index,
@@ -1698,10 +1723,25 @@ tc_set_constant_buffer(struct pipe_context *_pipe,
       return;
    }
 
-   /* frontend must handle this */
-   assert(!cb->user_buffer);
+   /* A driver that reads constants on the CPU can take them from the
+    * frontend's memory. Copy them into the batch, which keeps them valid
+    * until the driver thread executes the call.
+    */
    if (cb->user_buffer) {
-      UNREACHABLE("tc: unhandled frontend cbuf0 user buffer!");
+      tc_unbind_buffer(&tc->const_buffers[shader][index]);
+      if (cb->buffer_size > TC_MAX_USER_CONSTANT_BYTES) {
+         tc_sync(tc);
+         tc->pipe->set_constant_buffer(tc->pipe, shader, index, cb);
+         return;
+      }
+      unsigned dwords = DIV_ROUND_UP(cb->buffer_size, 4);
+      struct tc_constant_buffer_user *p =
+         tc_add_slot_based_call(tc, TC_CALL_set_constant_buffer_user,
+                                tc_constant_buffer_user, dwords);
+      p->shader = shader;
+      p->index = index;
+      p->size = cb->buffer_size;
+      memcpy(p->slot, (const uint8_t *)cb->user_buffer + cb->buffer_offset, cb->buffer_size);
       return;
    }
    struct pipe_resource *buffer = cb->buffer;
