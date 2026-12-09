@@ -572,6 +572,15 @@ struct threaded_context_options {
     * that copy buffers on the CPU from uncached staging memory.
     */
    bool direct_buffer_subdata;
+   /* Optional predicate for drivers whose generate_mipmap supports only a
+    * subset of renderable formats or targets. Returning false lets the
+    * frontend fall back before the call is queued.
+    */
+   bool (*can_generate_mipmap)(struct pipe_screen *screen,
+                               const struct pipe_resource *res,
+                               enum pipe_format format,
+                               unsigned base_level, unsigned last_level,
+                               unsigned first_layer, unsigned last_layer);
    /* callbacks for drivers to read their DSA/FS state and update renderpass info accordingly
     * note: drivers must ONLY append to renderpass info using |=
     */

@@ -4784,6 +4784,11 @@ tc_generate_mipmap(struct pipe_context *_pipe,
                                     bind))
       return false;
 
+   if (tc->options.can_generate_mipmap &&
+       !tc->options.can_generate_mipmap(screen, res, format, base_level,
+                                        last_level, first_layer, last_layer))
+      return false;
+
    struct tc_generate_mipmap *p =
       tc_add_call(tc, TC_CALL_generate_mipmap, tc_generate_mipmap);
 
