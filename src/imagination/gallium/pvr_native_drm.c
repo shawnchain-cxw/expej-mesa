@@ -8,13 +8,22 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 
+static _Atomic uint64_t submit_serial;
+
 int pvr_native_ioctl(int fd, unsigned long request, void *data)
 {
    int ret;
    do {
       ret = ioctl(fd, request, data);
    } while (ret < 0 && errno == EINTR);
+   if (request == DRM_IOCTL_PVR_SUBMIT_JOBS)
+      atomic_fetch_add_explicit(&submit_serial, 1, memory_order_release);
    return ret < 0 ? -errno : 0;
+}
+
+uint64_t pvr_native_submit_serial(void)
+{
+   return atomic_load_explicit(&submit_serial, memory_order_acquire);
 }
 
 static uint64_t ceil_div(uint64_t value, uint64_t divisor)

@@ -42,6 +42,8 @@ struct pvr_native_render_static {
 
 /* Return zero or a negative errno. The caller owns the render FD and VM. */
 int pvr_native_ioctl(int fd, unsigned long request, void *data);
+/* Counts job submissions through pvr_native_ioctl() in this process. */
+uint64_t pvr_native_submit_serial(void);
 int pvr_native_drm_info(int fd, struct drm_pvr_dev_query_gpu_info *gpu,
                         struct drm_pvr_heap heaps[DRM_PVR_HEAP_COUNT]);
 int pvr_native_bo_create(int fd, uint32_t vm, uint64_t address, size_t size,

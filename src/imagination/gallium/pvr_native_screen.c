@@ -2,6 +2,7 @@
 
 /* Copyright (c) 2026 Shawn Chain (Expej modifications) */
 #include <sys/syscall.h>
+#include "util/u_threaded_context.h"
 #include "pvr_native_screen.h"
 
 #include "../expej_version.h"
@@ -425,6 +426,12 @@ struct native_channel_cache {
 
 struct native_screen {
    struct pipe_screen base;
+   struct slab_parent_pool transfer_pool; /* For threaded contexts. */
+   /* pvr_native_submit_serial() when the device was last seen idle. */
+   uint64_t idle_submit_serial;
+   /* CPUs with the highest capacity when capacities differ, else 0. */
+   uint32_t fast_cpus;
+   bool idle_seen;
    struct util_vma_heap general, visibility;
    struct pvr_native_bo pds, usc, copy_pds, copy_usc, mip_pds, mip_usc, color_scratch;
    struct native_color_snapshot snapshot;
@@ -526,7 +533,11 @@ struct native_depth_slice {
 };
 
 struct native_resource {
-   struct pipe_resource base;
+   /* threaded_resource starts with the pipe_resource. */
+   union {
+      struct pipe_resource base;
+      struct threaded_resource tres;
+   };
    struct native_snapshot_copy *snapshot_copy;
    struct pvr_native_bo scalar_image;
    uint64_t scalar_revision;
@@ -559,7 +570,10 @@ struct native_resource {
 };
 
 struct native_transfer {
-   struct pipe_transfer base;
+   union {
+      struct pipe_transfer base;
+      struct threaded_transfer ttr;
+   };
    uint32_t *linear;
    struct pipe_resource *staging;
    bool staging_dirty, tracks_texture_map, regional_fbc;
@@ -688,6 +702,7 @@ struct native_sampler_bindings {
    u_foreach_bit(i, ~(bindings)->empty_textures & BITFIELD_MASK(PVR_NATIVE_SAMPLERS))
 
 struct native_query {
+   struct threaded_query tq; /* Must be first, see u_threaded_context.h. */
    struct pvr_native_bo counters;
    struct pipe_resource *xfb_counters;
    uint64_t primitives;
@@ -1541,7 +1556,17 @@ static int native_create_resource_bo_locked(struct native_screen *screen,
 
 enum native_allocation_layout { native_implicit, native_explicit_linear, native_explicit_fbc };
 
+/* Every resource can be passed through a threaded context. Marking it
+ * shared keeps the threaded context from replacing its storage: maps of a
+ * busy buffer synchronize instead of reallocating it.
+ */
 static void native_boost_thread(bool driver_thread);
+
+static void native_threaded_resource_init(struct native_resource *res)
+{
+   threaded_resource_init(&res->base, false);
+   res->tres.is_shared = true;
+}
 
 static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
                        const struct pipe_resource *templ, enum native_allocation_layout layout)
@@ -1800,6 +1825,7 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       }
    }
 #endif
+   native_threaded_resource_init(res);
    return &res->base;
 }
 
@@ -1934,6 +1960,7 @@ static void native_resource_destroy(struct pipe_screen *base, struct pipe_resour
 {
    struct native_screen *screen = (struct native_screen *)base;
    struct native_resource *res = (struct native_resource *)resource;
+   threaded_resource_deinit(resource);
    const uint64_t address = res->bo.address;
    const size_t size = res->bo.size;
 #ifdef HAVE_POWERVR
@@ -2133,6 +2160,7 @@ static struct pipe_resource *native_resource_from_handle(struct pipe_screen *bas
    pipe_reference_init(&res->base.reference, 1);
    if (screen->ro)
       res->scanout = renderonly_create_gpu_import_for_resource(&res->base, screen->ro, NULL);
+   native_threaded_resource_init(res);
    return &res->base;
 }
 
@@ -2424,7 +2452,8 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
         res->twiddled && !res->compression_header));
    bool rename = rename_buffer || (direct_texture && !first_texture_upload);
    bool replaced = !screen->lost && rename && full_upload &&
-      !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT)) &&
+      !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT |
+                 TC_TRANSFER_MAP_NO_INVALIDATE)) &&
       !res->texture_maps && !res->write_maps &&
       native_replace_resource_storage_locked(screen, res);
    bool ready = !screen->lost;
@@ -4100,17 +4129,26 @@ static bool native_generate_layer_mipmap(struct pipe_context *ctx, struct pipe_r
    return true;
 }
 
+static bool native_can_generate_mipmap(struct pipe_screen *screen,
+                                       const struct pipe_resource *texture,
+                                       enum pipe_format format, unsigned base, unsigned last,
+                                       unsigned first_layer, unsigned last_layer)
+{
+   return native_owns_resource(screen, texture) &&
+          (texture->target == PIPE_TEXTURE_1D || texture->target == PIPE_TEXTURE_2D ||
+           texture->target == PIPE_TEXTURE_CUBE || native_texture_is_array(texture->target)) &&
+          texture->format == format && (native_blit_rgba8(format) ||
+             format == PIPE_FORMAT_Z24X8_UNORM || format == PIPE_FORMAT_Z24_UNORM_S8_UINT) &&
+          first_layer <= last_layer && last_layer < texture->array_size &&
+          base < last && last <= texture->last_level;
+}
+
 static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resource *texture,
                                    enum pipe_format format, unsigned base, unsigned last,
                                    unsigned first_layer, unsigned last_layer)
 {
-   if (!native_owns_resource(ctx->screen, texture) ||
-       (texture->target != PIPE_TEXTURE_1D && texture->target != PIPE_TEXTURE_2D &&
-        texture->target != PIPE_TEXTURE_CUBE && !native_texture_is_array(texture->target)) ||
-       texture->format != format || (!native_blit_rgba8(format) &&
-          format != PIPE_FORMAT_Z24X8_UNORM && format != PIPE_FORMAT_Z24_UNORM_S8_UINT) ||
-       first_layer > last_layer || last_layer >= texture->array_size ||
-       base >= last || last > texture->last_level)
+   if (!native_can_generate_mipmap(ctx->screen, texture, format, base, last,
+                                   first_layer, last_layer))
       return false;
    struct native_resource *res = (struct native_resource *)texture;
    if (texture->target == PIPE_TEXTURE_2D && (texture->bind & PIPE_BIND_RENDER_TARGET) &&
@@ -14863,6 +14901,72 @@ static void native_boost_thread(bool driver_thread)
 #endif
 }
 
+/* Resources are marked shared in native_threaded_resource_init(), so the
+ * threaded context never replaces buffer storage. */
+static void native_replace_buffer_storage(struct pipe_context *ctx, struct pipe_resource *dst,
+                                          struct pipe_resource *src, unsigned num_rebinds,
+                                          uint32_t rebind_mask, uint32_t delete_buffer_id)
+{
+   UNREACHABLE("threaded context replaced the storage of a shared buffer");
+}
+
+/* A threaded context asks this before it maps a buffer that none of its
+ * unflushed batches reference. Unsubmitted draws and unfinished GPU jobs
+ * may use any buffer, so only an idle device reports the buffer idle; the
+ * threaded context can then map it without waiting for its driver thread.
+ * Other processes may still use shared or scanout buffers.
+ */
+static bool native_is_resource_busy(struct pipe_screen *base, struct pipe_resource *resource,
+                                    unsigned usage)
+{
+   struct native_screen *screen = (struct native_screen *)base;
+#ifdef HAVE_POWERVR
+   const struct native_resource *res = (const struct native_resource *)resource;
+   if (res->shared || res->scanout)
+      return true;
+#endif
+   mtx_lock(&screen->mutex);
+   /* A finished job stays finished: skip the query until the next submission. */
+   const uint64_t serial = pvr_native_submit_serial();
+   bool busy = false;
+   if (screen->lost) {
+      busy = false;
+   } else if (screen->render.batch.count) {
+      busy = true;
+   } else if (!screen->idle_seen || screen->idle_submit_serial != serial) {
+      busy = !native_gpu_idle(screen);
+      screen->idle_seen = !busy;
+      screen->idle_submit_serial = serial;
+   }
+   mtx_unlock(&screen->mutex);
+   return busy;
+}
+
+/* The mask of the CPUs with the highest cpu_capacity, if the CPUs differ
+ * (big.LITTLE); 0 if they are all alike or capacities are not reported.
+ */
+static uint32_t native_fast_cpus(void)
+{
+   unsigned capacity[32], count = 0, highest = 0;
+   for (; count < ARRAY_SIZE(capacity); count++) {
+      char path[64];
+      snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpu_capacity", count);
+      FILE *file = fopen(path, "r");
+      if (!file)
+         break;
+      if (fscanf(file, "%u", &capacity[count]) != 1)
+         capacity[count] = 0;
+      fclose(file);
+      highest = MAX2(highest, capacity[count]);
+   }
+   uint32_t mask = 0;
+   for (unsigned cpu = 0; cpu < count; cpu++) {
+      if (capacity[cpu] == highest)
+         mask |= 1u << cpu;
+   }
+   return highest && mask != BITFIELD_MASK(count) ? mask : 0;
+}
+
 static struct pipe_context *native_context_create(struct pipe_screen *base, void *priv, unsigned flags)
 {
    native_boost_thread(false);
@@ -14982,6 +15086,26 @@ static struct pipe_context *native_context_create(struct pipe_screen *base, void
    ctx->base.buffer_subdata = u_default_buffer_subdata;
    ctx->base.texture_subdata = u_default_texture_subdata;
 #endif
+   /* Experimental: run the driver in a threaded context (PVR_THREADED=1). */
+   struct native_screen *screen = (struct native_screen *)base;
+   if (!(flags & PIPE_CONTEXT_COMPUTE_ONLY) && debug_get_bool_option("PVR_THREADED", false)) {
+      struct pipe_context *threaded =
+         threaded_context_create(&ctx->base, &screen->transfer_pool, native_replace_buffer_storage,
+                                 &(struct threaded_context_options){
+                                    .is_resource_busy = native_is_resource_busy,
+                                    .can_generate_mipmap = native_can_generate_mipmap,
+                                    .direct_buffer_subdata = true,
+                                 }, NULL);
+      /* The driver thread does this driver's CPU work for the application
+       * thread. On CPUs of different capacity, keep it on the fastest ones,
+       * where it can keep up; the scheduler still chooses among them.
+       */
+      if (threaded && threaded != &ctx->base && screen->fast_cpus &&
+          debug_get_bool_option("PVR_TC_FAST_CPUS", true))
+         util_set_thread_affinity(threaded_context(threaded)->queue.threads[0],
+                                  &screen->fast_cpus, NULL, 32);
+      return threaded;
+   }
    return &ctx->base;
 }
 
@@ -14990,6 +15114,7 @@ static void native_screen_destroy(struct pipe_screen *base)
    struct native_screen *screen = (struct native_screen *)base;
    native_finish_draws_locked(screen);
    native_compute_fini(screen);
+   slab_destroy_parent(&screen->transfer_pool);
    free(screen->idle_buffer_transfer);
    native_compute_free_buffer(screen, &screen->idle_timestamp_page);
    native_compute_free_buffer(screen, &screen->box_cache.bo);
@@ -15161,6 +15286,8 @@ struct pipe_screen *pvr_native_create_screen(int fd)
       goto fail;
    pvr_native_upload_clear_program(screen->pds.map, screen->usc.map);
 
+   slab_create_parent(&screen->transfer_pool, sizeof(struct native_transfer), 16);
+   screen->fast_cpus = native_fast_cpus();
    screen->base.destroy = native_screen_destroy;
    screen->base.get_name = native_get_name;
 #if HAVE_BUILD_ID && defined(ENABLE_SHADER_CACHE)
