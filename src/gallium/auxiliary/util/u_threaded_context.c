@@ -4770,6 +4770,21 @@ tc_flush_resource(struct pipe_context *_pipe, struct pipe_resource *resource)
    tc_set_resource_reference(&call->resource, resource);
 }
 
+/* Presentation returns whether the driver took over the end-of-frame flush,
+ * so it cannot be queued. Drain the driver thread, then let the driver
+ * submit the back buffer for presentation without waiting for the GPU.
+ */
+static bool
+tc_flush_resource_for_present(struct pipe_context *_pipe, struct pipe_resource *resource,
+                              bool implicit_sync, int *fd)
+{
+   struct threaded_context *tc = threaded_context(_pipe);
+   struct pipe_context *pipe = tc->pipe;
+
+   tc_sync(tc);
+   return pipe->flush_resource_for_present(pipe, resource, implicit_sync, fd);
+}
+
 static uint16_t ALWAYS_INLINE
 tc_call_invalidate_resource(struct pipe_context *pipe, void *call)
 {
@@ -5598,6 +5613,7 @@ threaded_context_create(struct pipe_context *pipe,
    CTX_INIT(clear_buffer);
    CTX_INIT(clear_texture);
    CTX_INIT(flush_resource);
+   CTX_INIT(flush_resource_for_present);
    CTX_INIT(generate_mipmap);
    CTX_INIT(render_condition);
    CTX_INIT(create_query);
