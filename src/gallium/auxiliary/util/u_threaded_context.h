@@ -566,6 +566,12 @@ struct threaded_context_options {
    bool unsynchronized_texture_subdata;
    /* if true, parse and track renderpass info during execution */
    bool parse_renderpass_info;
+   /* If true, a synchronized buffer_subdata too large for a batch waits for
+    * the driver thread and writes the buffer through the driver, instead of
+    * going through a staging upload and resource_copy_region. For drivers
+    * that copy buffers on the CPU from uncached staging memory.
+    */
+   bool direct_buffer_subdata;
    /* callbacks for drivers to read their DSA/FS state and update renderpass info accordingly
     * note: drivers must ONLY append to renderpass info using |=
     */

@@ -3208,6 +3208,7 @@ tc_buffer_subdata(struct pipe_context *_pipe,
 {
    struct threaded_context *tc = threaded_context(_pipe);
    struct threaded_resource *tres = threaded_resource(resource);
+   const unsigned requested_usage = usage;
 
    if (!size)
       return;
@@ -3219,6 +3220,18 @@ tc_buffer_subdata(struct pipe_context *_pipe,
       usage |= PIPE_MAP_DISCARD_RANGE;
 
    usage = tc_improve_map_buffer_flags(tc, tres, usage, offset, size);
+
+   if (tc->options.direct_buffer_subdata && size > TC_MAX_SUBDATA_BYTES &&
+       !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE)) &&
+       !tres->cpu_storage) {
+      tc_sync_msg(tc, "direct buffer_subdata");
+      tc_set_driver_thread(tc);
+      tc->pipe->buffer_subdata(tc->pipe, tres->latest ? tres->latest : resource,
+                               requested_usage, offset, size, data);
+      tc_clear_driver_thread(tc);
+      util_range_add(&tres->b, &tres->valid_buffer_range, offset, offset + size);
+      return;
+   }
 
    /* Unsychronized and big transfers should use transfer_map. Also handle
     * full invalidations, because drivers aren't allowed to do them.
