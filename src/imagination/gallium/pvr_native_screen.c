@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 /* Copyright (c) 2026 Shawn Chain (Expej modifications) */
+#include <sys/syscall.h>
 #include "pvr_native_screen.h"
 
 #include "../expej_version.h"
@@ -1539,6 +1540,8 @@ static int native_create_resource_bo_locked(struct native_screen *screen,
 }
 
 enum native_allocation_layout { native_implicit, native_explicit_linear, native_explicit_fbc };
+
+static void native_boost_thread(bool driver_thread);
 
 static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
                        const struct pipe_resource *templ, enum native_allocation_layout layout)
@@ -14300,6 +14303,7 @@ static void native_draw(struct pipe_context *base, const struct pipe_draw_info *
                          const struct pipe_draw_indirect_info *indirect,
                          const struct pipe_draw_start_count_bias *draws, unsigned count)
 {
+   native_boost_thread(true); /* The driver thread of a threaded context. */
    struct native_context *ctx = (struct native_context *)base;
    if (!native_render_condition_passes(ctx))
       return;
@@ -14819,8 +14823,49 @@ static void native_context_destroy(struct pipe_context *base)
    free(ctx);
 }
 
+/* Ask the scheduler to keep a GL rendering thread on a CPU and at a
+ * frequency that can serve it: a utilization clamp minimum (uclamp) of
+ * PVR_UCLAMP_MIN, 512 of 1024 by default, 0 to leave threads alone; the
+ * driver thread of a threaded context uses PVR_UCLAMP_DRIVER_MIN, which
+ * defaults to PVR_UCLAMP_MIN. Applied once per thread (the first call on a
+ * thread decides its role); kernels without CONFIG_UCLAMP_TASK reject the
+ * call and nothing changes.
+ */
+static void native_boost_thread(bool driver_thread)
+{
+#ifdef SYS_sched_setattr
+   static __thread bool done;
+   if (done)
+      return;
+   done = true;
+   static int application = -1, driver = -1;
+   if (application < 0) {
+      application = MIN2(debug_get_num_option("PVR_UCLAMP_MIN", 512), 1024);
+      driver = MIN2(debug_get_num_option("PVR_UCLAMP_DRIVER_MIN", application), 1024);
+   }
+   const int value = driver_thread ? driver : application;
+   if (!value)
+      return;
+   struct {
+      uint32_t size, sched_policy;
+      uint64_t sched_flags;
+      int32_t sched_nice;
+      uint32_t sched_priority;
+      uint64_t sched_runtime, sched_deadline, sched_period;
+      uint32_t sched_util_min, sched_util_max;
+   } attr = {
+      .size = sizeof(attr),
+      /* SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN */
+      .sched_flags = 0x08 | 0x10 | 0x20,
+      .sched_util_min = value,
+   };
+   syscall(SYS_sched_setattr, 0, &attr, 0);
+#endif
+}
+
 static struct pipe_context *native_context_create(struct pipe_screen *base, void *priv, unsigned flags)
 {
+   native_boost_thread(false);
    struct native_context *ctx = calloc(1, sizeof(*ctx));
    if (!ctx)
       return NULL;
