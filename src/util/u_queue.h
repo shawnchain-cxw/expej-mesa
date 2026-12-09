@@ -259,6 +259,8 @@ void util_queue_add_job(struct util_queue *queue,
                         const size_t job_size);
 void util_queue_drop_job(struct util_queue *queue,
                          struct util_queue_fence *fence);
+bool util_queue_take_job(struct util_queue *queue,
+                         struct util_queue_fence *fence);
 
 void util_queue_finish(struct util_queue *queue);
 

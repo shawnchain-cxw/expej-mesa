@@ -733,7 +733,32 @@ _tc_sync(struct threaded_context *tc, UNUSED const char *info, UNUSED const char
 
    /* Only wait for queued calls... */
    if (!util_queue_fence_is_signalled(&last->fence)) {
-      util_queue_fence_wait(&last->fence);
+      /* Batches the driver thread has not started (for example, because
+       * another task holds its CPU) are executed here instead of waiting for
+       * the thread to be scheduled. Take them back from the newest one, so
+       * that the thread cannot run a later batch before an earlier one, and
+       * stop at the first batch that has started. Wait for that one (and any
+       * before it), then execute the taken batches in order.
+       */
+      unsigned taken = 0;
+      while (taken < TC_MAX_BATCHES) {
+         unsigned index = (tc->last + TC_MAX_BATCHES - taken) % TC_MAX_BATCHES;
+         if (!util_queue_take_job(&tc->queue, &tc->batch_slots[index].fence))
+            break;
+         taken++;
+      }
+      for (unsigned i = taken; i < TC_MAX_BATCHES; i++) {
+         struct tc_batch *earlier =
+            &tc->batch_slots[(tc->last + TC_MAX_BATCHES - i) % TC_MAX_BATCHES];
+         if (!util_queue_fence_is_signalled(&earlier->fence))
+            util_queue_fence_wait(&earlier->fence);
+      }
+      for (unsigned i = taken; i > 0; i--) {
+         struct tc_batch *batch =
+            &tc->batch_slots[(tc->last + TC_MAX_BATCHES - (i - 1)) % TC_MAX_BATCHES];
+         tc_batch_execute(batch, NULL, 0);
+         util_queue_fence_signal(&batch->fence);
+      }
       synced = true;
    }
 

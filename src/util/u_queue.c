@@ -679,6 +679,34 @@ util_queue_drop_job(struct util_queue *queue, struct util_queue_fence *fence)
 }
 
 /**
+ * Remove a job that no thread has started, so that the caller can execute
+ * it. Returns false if the job has started or completed. When it returns
+ * true, the job's fence stays unsignalled and the caller signals it after
+ * executing the job; the job's cleanup callback is not called.
+ */
+bool
+util_queue_take_job(struct util_queue *queue, struct util_queue_fence *fence)
+{
+   bool removed = false;
+
+   if (util_queue_fence_is_signalled(fence))
+      return false;
+
+   mtx_lock(&queue->lock);
+   for (unsigned i = queue->read_idx; i != queue->write_idx;
+        i = (i + 1) % queue->max_jobs) {
+      if (queue->jobs[i].fence == fence) {
+         /* The threads will treat it as a no-op job. */
+         memset(&queue->jobs[i], 0, sizeof(queue->jobs[i]));
+         removed = true;
+         break;
+      }
+   }
+   mtx_unlock(&queue->lock);
+   return removed;
+}
+
+/**
  * Wait until all previously added jobs have completed.
  */
 void
